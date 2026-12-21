@@ -501,6 +501,21 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     reply(&out, id, ok(result)).await;
                 }));
             }
+            rpc_method::BRIDGE_REPORT_CHECK => {
+                // Same headless-session registration as native panels: never
+                // accept an agent ID or a role selected by the request body.
+                let result = (|| {
+                    let p: project::ReportCheckParams = params(req.params)?;
+                    let Some(t) = panel_registration.as_ref().map(|r| &r.target) else {
+                        return Err(refused("not a headless bridge"));
+                    };
+                    if p.launch != t.launch || !d.panels.current(t) {
+                        return Err(refused("stale report check"));
+                    }
+                    ok(d.report_check(&t.agent, t.launch).map_err(refused)?)
+                })();
+                reply(&out, id, result).await;
+            }
             rpc_method::BRIDGE_PANEL_REPLY => {
                 let result = (|| {
                     let t = &panel_registration
@@ -985,6 +1000,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
             }
         }
         capabilities.push(demi_protocol::topics::TOPICS_CAPABILITY.into());
+        capabilities.push(project::REPORTS_CAPABILITY.into());
         capabilities.push(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_PARK_CAPABILITY.into());
@@ -1567,6 +1583,7 @@ async fn call(
         rpc_method::PROJECT_TOPIC_HISTORY => topic(p).await,
         rpc_method::PROJECT_TOPIC_SEND => topic(p).await,
         rpc_method::PROJECT_UPDATE_CHECKPOINTS => topic(p).await,
+        rpc_method::PROJECT_REPORT => topic(p).await,
         rpc_method::PROJECT_ACK_UPDATES => topic(p).await,
         rpc_method::PROJECT_NEW_LEAD_REPLIES => {
             let p: NewLeadRepliesParams = params(p)?;
@@ -3168,7 +3185,19 @@ mod tests {
         server.await.unwrap();
     }
 
-    fn settle_chat_reply(d: &Daemon, lead: &crate::registry::AgentRecord, text: &str) {
+    fn settle_chat_reply(
+        d: &Daemon,
+        lead: &crate::registry::AgentRecord,
+        text: &str,
+        complete: bool,
+    ) {
+        let report = complete.then(|| {
+            d.reg.insert_launch(&lead.id, 1).unwrap();
+            demi_adapters::driver::ReportWitness {
+                authority: d.reg.authority(&lead.id).unwrap().unwrap(),
+                outcome: demi_protocol::agent::ReportOutcome::Complete,
+            }
+        });
         d.reg
             .settle(
                 lead,
@@ -3176,6 +3205,7 @@ mod tests {
                 1,
                 demi_protocol::ids::Timestamp(1),
                 demi_adapters::driver::Settlement {
+                    report,
                     source_message_id: Some("assistant-source".into()),
                     status: demi_protocol::delivery::TurnStatus::Done,
                     text: text.into(),
@@ -3185,6 +3215,57 @@ mod tests {
                 None,
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn report_preflight_is_bound_to_the_current_headless_lead_connection() {
+        use crate::daemon::test_support::{
+            director_record, install_handle, record, scratch_daemon,
+        };
+
+        let (temp, d) = scratch_daemon();
+        let root = director_record("root".into());
+        let mut lead = record("lead".into());
+        lead.parent_id = Some(root.id.clone());
+        lead.lifecycle = Lifecycle::Running;
+        d.reg.insert_agent(&root).unwrap();
+        d.reg.insert_agent(&lead).unwrap();
+        d.reg.insert_launch(&lead.id, 2).unwrap();
+        let (h, _rx) = crate::agent::Handle::stub_live_writer();
+        install_handle(&d, lead.id.clone(), h);
+        let hello = |launch: Option<u32>| {
+            json!({"jsonrpc":"2.0","id":1,"method":rpc_method::HELLO,
+            "params":{"client":"bridge","agentId":lead.id,"protocolVersion":PROTOCOL_VERSION,"panelLaunch":launch}})
+        };
+        let check = |params: Value| json!({"jsonrpc":"2.0","id":2,"method":rpc_method::BRIDGE_REPORT_CHECK,"params":params});
+        let request = check(json!({"launch":2}));
+        let (old_server, mut old) = connected_rpc(d.clone(), temp.path().join("old.sock")).await;
+        assert!(rpc(&mut old, hello(Some(2))).await.error.is_none());
+        assert!(
+            rpc(&mut old, check(json!({"launch":1})))
+                .await
+                .error
+                .is_some()
+        );
+        assert!(
+            rpc(&mut old, check(json!({"launch":2,"agentId":root.id})))
+                .await
+                .error
+                .is_some()
+        );
+        let result = rpc(&mut old, request.clone()).await.result.unwrap();
+        assert_eq!(result["authority"]["leadId"], lead.id.0);
+        assert_eq!(result["eligible"], true);
+
+        // An attached writer has no headless launch. It supersedes the old
+        // registration but cannot ask for a correction on its behalf.
+        let (new_server, mut new) = connected_rpc(d, temp.path().join("new.sock")).await;
+        assert!(rpc(&mut new, hello(None)).await.error.is_none());
+        assert!(rpc(&mut new, request.clone()).await.error.is_some());
+        assert!(rpc(&mut old, request).await.error.is_some());
+        drop((old, new));
+        old_server.await.unwrap();
+        new_server.await.unwrap();
     }
 
     #[tokio::test]
@@ -3199,7 +3280,7 @@ mod tests {
         lead.spec.parent_id.clone_from(&lead.parent_id);
         d.reg.insert_agent(&root).unwrap();
         d.reg.insert_agent(&lead).unwrap();
-        settle_chat_reply(&d, &lead, "result text that is not row metadata");
+        settle_chat_reply(&d, &lead, "result text that is not row metadata", false);
         // Simulate the next live turn starting without having settled yet.
         d.reg.set_lifecycle(&lead.id, &Lifecycle::Running).unwrap();
         d.reg.set_status(&lead.id, RunStatus::Thinking).unwrap();
@@ -3282,7 +3363,8 @@ mod tests {
         for agent in [&root, &lead] {
             d.reg.insert_agent(agent).unwrap();
         }
-        settle_chat_reply(&d, &lead, "display me");
+        let raw = "Outcome: complete\ndisplay me";
+        settle_chat_reply(&d, &lead, raw, true);
         let pending = d.reg.pending_deliveries().unwrap();
 
         for kind in ["cli", "tui", "bridge", "mcp"] {
@@ -3318,6 +3400,7 @@ mod tests {
                 rpc_method::PROJECT_TOPIC_HISTORY,
                 rpc_method::PROJECT_TOPIC_SEND,
                 rpc_method::PROJECT_UPDATE_CHECKPOINTS,
+                rpc_method::PROJECT_REPORT,
                 rpc_method::PROJECT_ACK_UPDATES,
             ] {
                 let response = rpc(
@@ -3415,6 +3498,21 @@ mod tests {
         .unwrap();
         assert_eq!(updates[0]["latest"], json!(pending[0].id));
         let observed = json!([{"leadId":lead.id,"deliveryId":pending[0].id}]);
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(project::REPORTS_CAPABILITY))
+        );
+        let excerpt = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0","id":120,"method":rpc_method::PROJECT_REPORT,
+                "params":{"directorId":root.id,"observed":observed}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(excerpt["replies"][0]["result"]["text"], "display me");
         let ack = rpc(
             &mut client,
             json!({"jsonrpc":"2.0","id":13,"method":rpc_method::PROJECT_ACK_UPDATES,
@@ -3480,10 +3578,7 @@ mod tests {
             assert_eq!(settlement.key.id, pending[0].id.0);
             assert_eq!(assistant.key.kind, chat::ChatBlockKind::Assistant);
             assert_eq!(assistant.key.id, "assistant-source");
-            for (block, passive_text) in [
-                (settlement, None),
-                (assistant, (!seen).then_some("display me")),
-            ] {
+            for (block, passive_text) in [(settlement, None), (assistant, (!seen).then_some(raw))] {
                 assert_eq!(block.seen, None);
                 let link = block.link.as_ref().unwrap();
                 assert_eq!(link.id, pending[0].id);
@@ -3733,7 +3828,7 @@ mod tests {
         lead.spec.parent_id = lead.parent_id.clone();
         d.reg.insert_agent(&root).unwrap();
         d.reg.insert_agent(&lead).unwrap();
-        settle_chat_reply(&d, &lead, "chat result");
+        settle_chat_reply(&d, &lead, "chat result", false);
         let delivery = d.reg.pending_deliveries().unwrap()[0].id.clone();
 
         let (server, mut client) = connected_rpc(d.clone(), temp.path().join("chat.sock")).await;

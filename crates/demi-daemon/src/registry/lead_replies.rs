@@ -2,6 +2,7 @@
 //! Rows point to canonical result payloads; neither agent messages nor open requests
 //! are settlements. A missing row is *not* evidence that the owner has read it.
 
+use demi_protocol::agent::ReportOutcome;
 use demi_protocol::project::{
     LeadRepliesParams, LeadReply, LeadReplyHistoryItem, LeadReplyHistoryPage, MAX_LEAD_REPLY_BATCH,
     SeeLeadRepliesParams,
@@ -10,7 +11,7 @@ use demi_protocol::project::{
 use super::result_sources::live_root;
 use super::{
     AgentId, ChatWriteError, Connection, DeliveryId, OptionalExtension, Registry, Result, Role,
-    from_json, params, to_json,
+    from_json, opt_json, params, to_json,
 };
 
 pub(super) const DDL: &str = "
@@ -63,6 +64,25 @@ pub(super) fn exact_reply(
         params![root.0, lead.0, delivery.0],
         decode_reply,
     )
+    .optional()
+}
+
+/// Only chat's exact, lane-verified links need report presentation metadata.
+pub(super) fn exact_reply_with_report(
+    c: &Connection,
+    root: &AgentId,
+    lead: &AgentId,
+    delivery: &DeliveryId,
+) -> rusqlite::Result<Option<(LeadReplyHistoryItem, Option<ReportOutcome>)>> {
+    c.prepare_cached(
+        "SELECT reply.id, reply.payload, reply.seen, report.outcome
+         FROM lead_reply_rows reply
+         LEFT JOIN project_report_receipts report ON report.result_id=reply.id
+         WHERE reply.root_id=?1 AND reply.lead_id=?2 AND reply.id=?3",
+    )?
+    .query_row(params![root.0, lead.0, delivery.0], |r| {
+        Ok((decode_reply(r)?, opt_json(r.get(3)?)?))
+    })
     .optional()
 }
 

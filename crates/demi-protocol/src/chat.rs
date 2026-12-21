@@ -170,6 +170,9 @@ pub struct ChatLeadState {
 pub struct ChatLeadLink {
     pub id: DeliveryId,
     pub turn: u32,
+    /// Display hint for this exact receipt. Never infer it from transcript text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_outcome: Option<crate::agent::ReportOutcome>,
     /// Full text for validating a passive read against the painted assistant
     /// block. Omitted for settlement keys or any ineligible assistant receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]

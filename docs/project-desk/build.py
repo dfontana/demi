@@ -760,7 +760,7 @@ def listing():
                 ("freshdraft", "General /new → review → fresh conversation"),
                 ("project", "Project Overview → discussion and commands"),
                 ("workers", "Desk → reveal and open a descendant chat"),
-                ("updates", "Triage project progress"),
+                ("updates", "Review one completed report per project"),
                 ("xbusy", "Who is working?"),
                 ("files", "Files, paste & external editing"),
                 ("xrestored", "Stash an unsent prompt"),
@@ -936,9 +936,15 @@ def keyref():
         (
             "Updates · Space u",
             [
-                ("a", "Acknowledge selected progress", "cedar"),
-                ("a", "Acknowledge project from detail", "source"),
-                ("b", "Acknowledge visible progress · list only", "updates"),
+                ("Enter", "Open selected report detail", "cedar"),
+                ("l", "Open selected Lead chat · no ack from list", "source"),
+            ],
+        ),
+        (
+            "Report detail",
+            [
+                ("a", "Acknowledge exact visible detail and advance", "beacon"),
+                ("l", "Lead & ack when exact detail is eligible", "sourceack"),
             ],
         ),
         (
@@ -1173,16 +1179,13 @@ def design():
         + a("take", "Transfer →"),
     )
     out += rule(
-        "05 · Three independent signals",
-        "<b>Inbox</b> holds decisions. <b>Updates</b> is the only progress count: one entry per project, regardless of message count. <b>Issues</b> holds local diagnostics and checks. None of them indicates who is working or promises a connection.",
-        "In <b>Space u</b>, <b>a</b> acknowledges the selected project’s displayed progress or the progress shown in its open detail. <b>b</b> acknowledges visible progress from the list only. Neither touches decisions, diagnostics or folds; newer progress remains. "
+        "05 · Inbox, Updates & Issues",
+        "<b>Inbox</b> holds decisions. <b>Updates</b> contains the latest unacknowledged, verified complete report for each project; its badge counts reports. <b>Issues</b> holds local diagnostics and checks. None of them indicates who is working or promises a connection.",
+        "A report is a successful direct-lead settlement whose exact first line is <code>Outcome: complete</code> and whose remaining body is nonblank. <code>Outcome: chat</code>, <code>Outcome: blocked</code>, malformed or unverifiable outcomes never become Updates. The verified header is hidden in the lead’s Quiet chat and report excerpts, but remains in All/raw and Pi’s transcript; delivered text is unchanged.",
+        "Open a report to its exact visible detail. <b>a</b> acknowledges only that detail and advances; frozen detail retains its original Turn N. <b>l Lead &amp; ack</b> or clicking the available <b>Lead &amp; ack</b> acknowledges only after navigation succeeds. Loading, unavailable or already-covered detail offers <b>l Lead</b> without acknowledgment. No bulk action is offered; a checkpoint does not mark chat read, acknowledge delivery, answer Inbox or change folds. "
         + a("updates", "Try Updates →"),
-        "Keep the transcript anchored during incoming work. <b>▾</b> means expanded and <b>▸</b> means collapsed. Folding, unfolding and browsing do not create or clear progress. A fold controls only the chosen block in General or the source chat; topic exchanges have no fold controls. "
-        + a("xscroll", "History →")
-        + " · "
-        + a("issues", "Triage →"),
-        "Render an Update detail body at the current terminal width with the same Markdown hierarchy and inline styling as chat, after sanitizing the normalized text. Keep the full detail scrollable and reflow it when the terminal width changes; never acknowledge a missing or empty excerpt. "
-        + a("source", "See the styled Update detail →"),
+        "The compatible headless bridge may request one formatting correction at Pi’s <code>agent_before_settle</code> hook when attribution is clear. Pi 1.10 documents that hook as a continuation request, not a veto; it cannot guarantee a reply or certify correctness. Older/unsupported bridges and interactive Attach without evidence do not guess. "
+        + a("reportraw", "See the All/raw outcome line →"),
     )
     out += rule(
         "06 · New projects, project discussions & history",
@@ -1231,7 +1234,7 @@ def plan():
         "3 · Desk & attention",
         "Keep General a conversation, not a feed. Use stable topic identity for history and drafts; title and project association are labels, not routing keys. Check the exact director and verified project when linking. Preserve independent states for progress, message folds, tool expansion and request answers. Topics do not create harness sessions.",
         "Use separate UI slots for active input, stash, known queue, held messages and unconfirmed operations. The Desk filter cannot pause or hide owner obligations. No replay on client restart.",
-        "Test acknowledgment against each displayed project cutoff: advance only after confirmation, keep newer progress, and leave decisions, issues and transcript folds unchanged.",
+        "Test acknowledgment against the exact displayed report ID and visible detail: advance only after confirmation, preserve the frozen Turn N when newer reports arrive, and leave decisions, transcript reads and delivery receipts unchanged. Loading, unavailable, stale or already-covered detail does not ack; Lead navigates without acknowledgment unless the exact visible detail is eligible. There is no bulk acknowledgment.",
     )
     out += rule(
         "4 · Coordination authority",

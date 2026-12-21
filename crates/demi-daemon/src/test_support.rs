@@ -196,6 +196,7 @@ pub(crate) fn settle(
         seq,
         Timestamp(seq),
         Settlement {
+            report: None,
             source_message_id: None,
             status,
             text: text.into(),

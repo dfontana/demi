@@ -32,6 +32,7 @@ pub const BRIDGE_METHODS: &[&str] = &[
     method::BRIDGE_PANEL_REPLY,
     method::BRIDGE_PANEL_SETTLE,
     method::BRIDGE_MODEL_SCOPE_REPLY,
+    method::BRIDGE_REPORT_CHECK,
     method::BOARDS_THREADS,
     method::BOARDS_THREAD,
     method::BOARDS_POST,

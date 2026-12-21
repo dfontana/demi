@@ -6,7 +6,8 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use demi_protocol::agent::{HarnessId, McpSel, Role, SessionRef, UsageSnapshot};
+use demi_protocol::agent::{HarnessId, McpSel, ReportOutcome, Role, SessionRef, UsageSnapshot};
+use demi_protocol::authority::ProjectAuthority;
 use demi_protocol::control::{AgentCommand, CompactResult, ModelInfo, SessionStats};
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::event::{AgentEvent, QueuedMessage, TranscriptEntry};
@@ -194,6 +195,13 @@ pub struct TopicReplyWitness {
     pub message_id: String,
 }
 
+/// Harness evidence only; the daemon must still verify live project authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportWitness {
+    pub authority: ProjectAuthority,
+    pub outcome: ReportOutcome,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settlement {
     /// Normalized assistant entry for this final message, when the live stream identified it.
@@ -203,6 +211,7 @@ pub struct Settlement {
     /// The error message of an `Error`/`RateLimited` turn.
     pub error: Option<String>,
     pub usage: Option<UsageSnapshot>,
+    pub report: Option<ReportWitness>,
 }
 
 pub trait Driver: Send {

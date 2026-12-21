@@ -27,6 +27,7 @@ fn overview_chat_scope_and_identity_do_not_depend_on_placement_kind_or_handler()
             agents[3].last_settled_turn = Some(SettledTurnSummary {
                 turn: 3,
                 status: TurnStatus::Done,
+                report_outcome: None,
             });
             let mut isolated = row("isolated");
             isolated.parent_id = Some(lead.clone());

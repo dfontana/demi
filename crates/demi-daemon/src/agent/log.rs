@@ -84,6 +84,7 @@ async fn external_review_does_not_set_or_replace_settled_owner_attribution() {
             })
             .collect();
         outputs.push(Output::Settled(Settlement {
+            report: None,
             source_message_id: None,
             status: TurnStatus::Done,
             text: "reviewed".into(),
@@ -292,6 +293,24 @@ impl Actor {
         self.d.push.live_boundary(&self.d, &self.id);
     }
 
+    fn report_still_eligible(&self, witness: &demi_adapters::driver::ReportWitness) -> bool {
+        // transfer_input reduces journaled frames through the adapter *before*
+        // adding them to the pipe. Competing commands already fence the
+        // witness there; an unflushed read-only turn stats probe must not.
+        // Staged input has not passed through the adapter yet.
+        let runtime = self.runtime();
+        !runtime.writer_in_transition()
+            && runtime.turn_input_clear()
+            && !runtime.compaction_queued
+            && self.conn.as_ref().is_some_and(|c| !c.has_staged_input())
+            && self
+                .d
+                .report_check(&self.id, self.launch)
+                .is_ok_and(|check| {
+                    check.is_some_and(|c| c.eligible && c.authority == witness.authority)
+                })
+    }
+
     async fn on_record(&mut self, r: Record) {
         self.begin_record();
         let Some(codec) = self.codec.as_mut() else {
@@ -363,7 +382,11 @@ impl Actor {
                         }
                         o @ (Output::Accepted { .. } | Output::Control { .. }) => receipts.push(o),
                         Output::TopicReply(witness) => topic_reply = Some(witness),
-                        Output::Settled(settlement) => {
+                        Output::Settled(mut settlement) => {
+                            // An outcome is optional metadata. Losing its witness must
+                            // never suppress the underlying result or its delivery.
+                            settlement.report =
+                                settlement.report.filter(|w| self.report_still_eligible(w));
                             let owner_prompt = self.owner_prompt.take();
                             // Persist before advancing the launch cursor.
                             let result = self.record().and_then(|a| {

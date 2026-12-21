@@ -236,13 +236,15 @@ pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
     });
     terminal.send(b" u");
     terminal.wait_for("empty Updates read completed in this TUI", WAIT, |t| {
-        t.shown("Updates ▾")
-            && t.shown("Project activity · director")
-            && t.shown("No new progress or pending decisions.")
+        t.screen_rows().iter().any(|row| {
+            row.trim()
+                .split_once("  ")
+                .is_some_and(|(title, action)| title == "Updates" && action.trim() == "Esc back")
+        }) && t.shown("No new reports.")
     });
     terminal.send(pty::ESC);
     terminal.wait_for("Updates closed without changing recipient", WAIT, |t| {
-        !t.shown("No new progress or pending decisions.") && t.shown("To director  ")
+        !t.shown("No new reports.") && t.shown("To director  ")
     });
     terminal.send(b" w");
     let desk_row = |t: &TuiPty, marker: char| {

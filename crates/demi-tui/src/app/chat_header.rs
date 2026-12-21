@@ -710,7 +710,9 @@ impl App {
                 badges.push((Some(Badge::Handler), label.to_owned(), theme::ATTENTION));
             }
         }
-        let updates = self.desk_update_count().filter(|count| *count > 0);
+        let updates = self
+            .desk_update_count()
+            .filter(|count| *count > 0 && !(self.desk_is_open() && self.desk_on_updates()));
         let update_label = updates.map(|count| format!("Updates {count}"));
         let count = self.inbox.requests.len();
         if count > 0 {

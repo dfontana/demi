@@ -5,7 +5,7 @@ use crate::app::message::RecoveryOrigin;
 use crate::worker::{ChatStateRequest, Work, Worker};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton::Left, MouseEventKind};
 use demi_protocol::acp::{ContentBlock, ContentChunk, MessageId, SessionUpdate, TextContent};
-use demi_protocol::agent::AgentRow;
+use demi_protocol::agent::{AgentRow, ReportOutcome};
 use demi_protocol::chat::{
     ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatStateV2 as ChatState,
     SetChatBlockSeenParams,
@@ -143,6 +143,7 @@ fn answer(request: &ChatStateRequest, replies: Vec<LeadReply>) -> ChatState {
                     turn: reply.result.turn,
                     passive_text: (key.kind == ChatBlockKind::Assistant && !reply.result.truncated)
                         .then(|| reply.result.text.clone()),
+                    report_outcome: None,
                 }),
             }
         })
@@ -199,6 +200,81 @@ fn explicit(app: &mut App) -> SetChatBlockSeenParams {
         panic!("expected exact explicit write");
     };
     action
+}
+
+#[test]
+fn quiet_hides_only_a_confirmed_report_header_without_changing_the_transcript() {
+    let mut app = rich_app("lead");
+    let report = "Outcome: complete\n\nVerified report body";
+    with_entries(
+        &mut app,
+        vec![
+            entry("report", report),
+            entry("other", "Outcome: complete\n\nUnverified opening line"),
+        ],
+    );
+    let request = chat_request(&mut app);
+    let mut state = answer(
+        &request,
+        vec![reply(1, "report-id", Some("report"), report, false)],
+    );
+    let exact = state
+        .blocks
+        .iter_mut()
+        .find(|block| block.key.id == "report")
+        .unwrap();
+    exact.link.as_mut().unwrap().report_outcome = Some(ReportOutcome::Complete);
+    app.chat_state_loaded(request, Ok(state));
+    let quiet = draw(&mut app, 54, 28);
+    assert_eq!(quiet.matches("Outcome: complete").count(), 1, "{quiet}");
+    assert!(quiet.contains("Verified report body") && quiet.contains("Unverified opening line"));
+    let SessionUpdate::AgentMessageChunk(chunk) = &app.transcript.model.entries()[0].update else {
+        panic!("expected original message");
+    };
+    assert!(matches!(&chunk.content, ContentBlock::Text(content) if content.text == report));
+
+    let mode = |all_activity| demi_protocol::chat::SetChatPresentationParams {
+        id: "lead".into(),
+        all_activity,
+    };
+    app.chat_presentation_done(mode(true), Ok(()));
+    let all = draw(&mut app, 54, 28);
+    assert_eq!(all.matches("Outcome: complete").count(), 2, "{all}");
+    app.chat_presentation_done(mode(false), Ok(()));
+    let request = chat_request(&mut app);
+    app.chat_state_loaded(request, Err("unavailable".into()));
+    let unconfirmed = draw(&mut app, 54, 28);
+    assert_eq!(
+        unconfirmed.matches("Outcome: complete").count(),
+        2,
+        "{unconfirmed}"
+    );
+}
+
+#[test]
+fn quiet_indexed_fallback_requires_its_own_receipt_before_hiding_a_report_header() {
+    let mut app = rich_app("lead");
+    with_entries(&mut app, vec![entry("other", "Ordinary follow-up")]);
+    let text = "Outcome: blocked\n\nWaiting on external input";
+    let older = reply(1, "fallback", Some("out-of-page"), text, false);
+    let request = chat_request(&mut app);
+    chat_baseline(&mut app, request, vec![older.clone()], false);
+    let raw = draw(&mut app, 54, 28);
+    assert!(raw.contains("Outcome: blocked"), "{raw}");
+    let request = chat_request(&mut app);
+    let mut state = answer(&request, vec![older]);
+    let fallback = state
+        .blocks
+        .iter_mut()
+        .find(|block| block.key.kind == ChatBlockKind::Settlement)
+        .unwrap();
+    fallback.link.as_mut().unwrap().report_outcome = Some(ReportOutcome::Blocked);
+    app.chat_state_loaded(request, Ok(state));
+    let quiet = draw(&mut app, 54, 28);
+    assert!(
+        !quiet.contains("Outcome: blocked") && quiet.contains("Waiting on external input"),
+        "{quiet}"
+    );
 }
 
 #[test]

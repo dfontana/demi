@@ -179,6 +179,15 @@ fn require_director_topics(client: &Client) -> CallResult<()> {
     }
 }
 
+fn require_reports(client: &Client) -> CallResult<()> {
+    if !client.has_capability(demi_protocol::project::REPORTS_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Verified Updates require a newer daemon",
+        ));
+    }
+    Ok(())
+}
+
 fn require_topics(client: &Client) -> CallResult<()> {
     if client.has_capability(demi_protocol::topics::TOPICS_CAPABILITY) {
         Ok(())
@@ -635,6 +644,9 @@ impl demi_tui::Host for TuiHost {
                     .map(R::HeldRecoveryStatus);
             }
             require_topics(c)?;
+            if matches!(request, Q::Updates(_) | Q::Excerpt { .. }) {
+                require_reports(c)?;
+            }
             match request {
                 Q::Updates(params) => c
                     .request(
@@ -643,11 +655,17 @@ impl demi_tui::Host for TuiHost {
                         "decode project updates",
                     )
                     .map(R::Updates),
-                Q::Excerpt { params, .. } => c
+                Q::Excerpt { params, id } => c
                     .request(
-                        PROJECT_LEAD_REPLY_HISTORY,
-                        &params,
-                        "decode project reply history",
+                        PROJECT_REPORT,
+                        &demi_protocol::topics::AckUpdatesParams {
+                            director_id: params.root_id,
+                            observed: vec![demi_protocol::topics::ObservedUpdate {
+                                lead_id: params.lead_id,
+                                delivery_id: id,
+                            }],
+                        },
+                        "decode exact project report",
                     )
                     .map(R::Excerpt),
                 Q::Topics(scope) => c
@@ -693,9 +711,11 @@ impl demi_tui::Host for TuiHost {
             }
             require_topics(c)?;
             match request {
-                Q::Acknowledge(params) => c
-                    .request(PROJECT_ACK_UPDATES, &params, "decode checkpoint receipt")
-                    .map(R::Acknowledged),
+                Q::Acknowledge(params) => {
+                    require_reports(c)?;
+                    c.request(PROJECT_ACK_UPDATES, &params, "decode checkpoint receipt")
+                        .map(R::Acknowledged)
+                }
                 Q::Create(params) => c
                     .request(
                         PROJECT_TOPIC_CREATE,

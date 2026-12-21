@@ -17,7 +17,6 @@ pub const MAX_TOPIC_TITLE_BYTES: usize = 160;
 pub const MAX_AUTO_TOPIC_TITLE_COLUMNS: usize = 48;
 pub const MAX_TOPIC_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_TOPIC_HISTORY: usize = 16;
-pub const MAX_UPDATE_ACK_BATCH: usize = 128;
 
 string_id!(
     /// Stable topic ULID, never reused for a new discussion.
@@ -271,7 +270,7 @@ pub struct ProjectUpdatesParams {
     pub director_id: AgentId,
 }
 
-/// One latest successful lead settlement for a project newer than its cutoff.
+/// One latest verified completed lead report for a project newer than its cutoff.
 /// This is only an index into canonical lead reply history, not a mail claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -295,7 +294,7 @@ pub struct ObservedUpdate {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AckUpdatesParams {
     pub director_id: AgentId,
-    /// Exact previously displayed cutoffs. The reply returns each resulting
-    /// cutoff (possibly beyond the input if another client already advanced it).
+    /// Exactly one displayed report. The acknowledgment reply returns the
+    /// resulting cutoff, possibly newer if another client already advanced it.
     pub observed: Vec<ObservedUpdate>,
 }

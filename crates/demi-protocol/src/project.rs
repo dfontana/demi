@@ -9,6 +9,24 @@ use crate::ids::{AgentId, DeliveryId};
 
 pub const CAPABILITY: &str = "project.lead-replies.v1";
 pub const HISTORY_CAPABILITY: &str = "project.lead-reply-history.v1";
+pub const REPORTS_CAPABILITY: &str = "project.reports.v1";
+
+/// The requesting headless bridge can only inspect its own current launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReportCheckParams {
+    pub launch: u32,
+}
+
+/// Advisory pre-settlement check. Not a completion receipt or permission to
+/// resume work. The writer rechecks the branch when it records the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportCheck {
+    pub authority: crate::authority::ProjectAuthority,
+    pub eligible: bool,
+}
+
 pub const LIGHTWEIGHT_PROJECTS_CAPABILITY: &str = "project.lightweight.v1";
 pub const PROJECT_LAUNCH_OPTIONS_CAPABILITY: &str = "project.launch-options.v1";
 pub const PROJECT_REPOSITORY_CAPABILITY: &str = "project.repository.v1";

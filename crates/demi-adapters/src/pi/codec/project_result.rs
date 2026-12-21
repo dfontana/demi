@@ -74,10 +74,25 @@ impl ProjectWitness {
     }
 
     pub(super) fn running(&self) -> bool {
+        self.running_identity().is_some()
+    }
+
+    pub(super) fn running_identity(&self) -> Option<(&str, u32)> {
+        match &self.state {
+            WitnessState::Active {
+                epoch,
+                attempt,
+                phase: WitnessPhase::Running,
+            } => Some((epoch, *attempt)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn settling(&self) -> bool {
         matches!(
             self.state,
             WitnessState::Active {
-                phase: WitnessPhase::Running,
+                phase: WitnessPhase::Settling,
                 ..
             }
         )

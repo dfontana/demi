@@ -7,6 +7,7 @@ pub use crate::project::{GeneralLink, fold_marker};
 use crate::selection::{CopyRow, Row, selected_text_from};
 use crate::theme;
 use crate::wrap::{truncate, wrap_rows, wrap_rows_indent};
+use demi_protocol::agent::ReportOutcome;
 use demi_protocol::chat::{ChatBlockKey, ChatTopicLinkV2};
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::AgentId;
@@ -95,6 +96,7 @@ struct Key {
     local_collapsed: Option<bool>,
     show_local_marker: bool,
     chat_seen: Option<Option<bool>>,
+    report: Option<ReportOutcome>,
     graphics: Option<Kitty>,
     projection: Projection,
     direct_excerpt: bool,
@@ -157,6 +159,7 @@ pub struct TranscriptView {
     /// `Some(true)` means collapsed and `Some(false)` means explicitly expanded.
     /// `None` is mapped but untouched, preserving native/local expansion state.
     chat_blocks: HashMap<ItemId, Option<bool>>,
+    report_outcomes: HashMap<ItemId, ReportOutcome>,
     defer_local_markers: bool,
     /// Presentation-only indexed excerpts appended after normalized items in Quiet.
     indexed_chat_blocks: Vec<Item>,
@@ -524,6 +527,14 @@ impl TranscriptView {
         self.general.as_ref().map(|scope| &scope.leads)
     }
 
+    /// Only an exact, verified chat receipt can hide an outcome header.
+    pub fn set_report_outcomes(&mut self, outcomes: HashMap<ItemId, ReportOutcome>) {
+        if self.report_outcomes != outcomes {
+            self.report_outcomes = outcomes;
+            self.stamp = None;
+        }
+    }
+
     /// Supply durable fold state for chat blocks. Both `HashMap<ItemId, bool>`
     /// and `HashMap<ItemId, Option<bool>>` are accepted: `true` means collapsed,
     /// `false` means explicitly expanded, and `None` means untouched while
@@ -716,6 +727,11 @@ impl TranscriptView {
                 local_collapsed,
                 show_local_marker: local_collapsed.is_some() && !self.defer_local_markers,
                 chat_seen: chat_state,
+                report: self
+                    .report_outcomes
+                    .get(&item.id)
+                    .copied()
+                    .filter(|_| quiet),
                 graphics: self.graphics,
                 projection,
                 direct_excerpt: scope.is_some() && excerpt,
@@ -733,6 +749,22 @@ impl TranscriptView {
                         kitty,
                         placed: &mut images,
                     });
+                    // Keep the original body for identity, passive-read validation,
+                    // and All. Never strip an unwitnessed or mismatched heading.
+                    let display;
+                    let item = if let (Some(outcome), ItemBody::Assistant(text)) =
+                        (key.report, &item.body)
+                        && let Some(body) = outcome.verified_display_body(text)
+                    {
+                        display = Item {
+                            id: item.id,
+                            rev: item.rev,
+                            body: ItemBody::Assistant(body.to_owned()),
+                        };
+                        &display
+                    } else {
+                        item
+                    };
                     let rendered = match (&key.projection, &item.body) {
                         (Projection::Native, ItemBody::AgentMail { name, markdown }) => {
                             project::agent_mail_rows(

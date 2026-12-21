@@ -181,6 +181,37 @@ fn v7_bridge_claims_are_one_typed_notification_and_wait_rendering_is_required() 
 }
 
 #[test]
+fn report_outcome_is_explicit_optional_and_not_a_turn_status() {
+    use demi_protocol::agent::{ReportOutcome, SettledTurnSummary};
+    let old: SettledTurnSummary = round_trip(json!({"turn":1, "status":"done"}));
+    assert_eq!(old.report_outcome, None);
+    let verified: SettledTurnSummary =
+        round_trip(json!({"turn":2, "status":"done", "reportOutcome":"complete"}));
+    assert_eq!(verified.report_outcome, Some(ReportOutcome::Complete));
+    assert_eq!(
+        ReportOutcome::parse("Outcome: complete\r\nReport\n"),
+        (ReportOutcome::Complete, "Report\n")
+    );
+    assert_eq!(
+        ReportOutcome::parse("Outcome: chat\nNo"),
+        (ReportOutcome::Chat, "No")
+    );
+    assert_eq!(
+        ReportOutcome::parse("Outcome: blocked\nPermission"),
+        (ReportOutcome::Blocked, "Permission")
+    );
+    for text in [
+        "Outcome: complete",
+        "Outcome: complete\n  \n",
+        "Outcome: Complete\nA",
+        " Outcome: complete\nA",
+        "header\nOutcome: complete\nA",
+    ] {
+        assert_eq!(ReportOutcome::parse(text), (ReportOutcome::Missing, text));
+    }
+}
+
+#[test]
 fn m1_send_without_origin_still_decodes() {
     use demi_protocol::daemon::{SendMode, SendParams};
     // M1's shape: no origin means the human.

@@ -1,7 +1,7 @@
 {
   "title": "Project desk",
   "caption": "Space w opens the Desk for this director. Enter opens the selected project’s Overview; Right expands its registered descendant tree and Left folds it. Rows without descendants have no disclosure triangle.",
-  "note": "Selection does not change the addressed chat or its draft. Current work, the last settled turn, and a last workspace diff sample are separate. None proves delivery, landing, integration, or safe deletion. Press n here for a new local project draft.",
+  "note": "Report missing means the last eligible lead run did not yield a verified completion report; it does not prove the work failed. A historical Last turn label is not proof of prompt delivery, landing, integration or safe deletion. Press n for a local project draft.",
   "actions": [
     [
       "Enter",
@@ -49,7 +49,7 @@
       "{ink-bold}  Beacon{}                                   {muted}Demi · Idle{}",
       "{ink-bold}  Cedar{}                                    {muted}Demi · Idle{}",
       "",
-      "{muted}Atlas · Waiting · Last turn: reported",
+      "{muted}Atlas · Waiting · Report missing",
       "{muted}Demi handling",
       "",
       "",
@@ -79,7 +79,7 @@
       "{ink-bold}  Beacon{}                     {muted}Demi · Idle{}",
       "{ink-bold}  Cedar{}                      {muted}Demi · Idle{}",
       "",
-      "{muted}Atlas · Waiting · Last turn: reported",
+      "{muted}Atlas · Waiting · Report missing",
       "{muted}Demi handling",
       "",
       "",
@@ -121,7 +121,7 @@
       "{ink-bold}  Beacon{}                     {muted}Demi · Idle{}",
       "{ink-bold}  Cedar{}                      {muted}Demi · Idle{}",
       "",
-      "{muted}Atlas · Waiting · Last turn: reported",
+      "{muted}Atlas · Waiting · Report missing",
       "{muted}Demi handling",
       "",
       "",
@@ -145,7 +145,7 @@
       "{ink-bold}  Beacon{}                                                             {muted}Demi · Idle{}",
       "{ink-bold}  Cedar{}                                                              {muted}Demi · Idle{}",
       "",
-      "{muted}Atlas · Waiting · Last turn: reported",
+      "{muted}Atlas · Waiting · Report missing",
       "{muted}Demi handling",
       "",
       "",
@@ -171,7 +171,7 @@
       "{ink-bold}  Beacon{}                                                                                                     {muted}Demi · Idle{}",
       "{ink-bold}  Cedar{}                                                                                                      {muted}Demi · Idle{}",
       "",
-      "{muted}Atlas · Waiting · Last turn: reported",
+      "{muted}Atlas · Waiting · Report missing",
       "{muted}Demi handling",
       "",
       "",
@@ -189,5 +189,6 @@
       "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open  {pine-bold:updates}Updates{}"
     ]
   },
-  "pair": "nowchooser"
+  "pair": "nowchooser",
+  "working_tree": true
 }

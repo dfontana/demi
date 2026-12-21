@@ -27,7 +27,7 @@ impl App {
                 && chat.row.role == Role::Worker)
                 .then(|| self.overview_chat_row(chat.row))
         }));
-        rows.extend(self.desk_requests(root, Some(lead)));
+        rows.extend(self.desk_requests(root, lead));
         rows.extend(
             self.local_held_checks(lead)
                 .map(|(params, status, number)| {
@@ -106,11 +106,13 @@ impl App {
                 context.push(preview);
             }
         }
-        if let Some(turn) = work.selection(row).and_then(|selection| selection.turn) {
+        if let Some(turn) = work.last_turn() {
             context.push(turn);
         }
         let status = if self.authoritative_snapshot_received && !self.telemetry_current() {
             "Status unknown".to_owned()
+        } else if work.report_issue() {
+            work.label.clone()
         } else {
             let status = super::super::chat_details::session_status(row);
             if status == "idle" {

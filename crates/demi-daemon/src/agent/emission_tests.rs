@@ -209,6 +209,60 @@ async fn live_record_publishes_in_order_checkpoints_and_requests_settlement_work
 }
 
 #[tokio::test]
+async fn report_survives_pending_stats_probe_but_not_staged_input() {
+    use crate::daemon::test_support::{director_record, install_handle};
+    use demi_adapters::driver::{ReportWitness, Settlement};
+    use demi_protocol::{agent::ReportOutcome, delivery::TurnStatus};
+
+    for staged in [false, true] {
+        let root = director_record("director".into());
+        let mut lead = record("lead".into());
+        lead.parent_id = Some(root.id.clone());
+        let mut connected = connected_actor::ConnectedActor::for_agent(lead);
+        let actor = &mut connected.actor;
+        actor.d.reg.insert_agent(&root).unwrap();
+        let (handle, _rx) = Handle::stub_live_writer();
+        install_handle(&actor.d, actor.id.clone(), handle);
+        let authority = actor.d.reg.authority(&actor.id).unwrap().unwrap();
+        actor.codec = Some(Box::new(FakeDriver {
+            outputs: vec![Output::Settled(Settlement {
+                source_message_id: Some("final".into()),
+                text: "Outcome: complete\nThe report.".into(),
+                status: TurnStatus::Done,
+                usage: None,
+                error: None,
+                report: Some(ReportWitness {
+                    authority,
+                    outcome: ReportOutcome::Complete,
+                }),
+            })],
+            ..Default::default()
+        }));
+        actor.write_cmd(HarnessCommand::GetStats).await.unwrap();
+        if staged {
+            actor
+                .queue_lines(
+                    vec!["next".into()],
+                    None,
+                    Some("next"),
+                    send::InputPolicy::Staged,
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(actor.runtime().pipe_pending);
+        read_record(actor).await;
+        let turn = actor.d.reg.last_settled_turn(&actor.id).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Done);
+        assert_eq!(
+            turn.report_outcome,
+            (!staged).then_some(ReportOutcome::Complete)
+        );
+        assert_eq!(actor.d.reg.pending_deliveries().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn newer_non_success_settlement_publishes_without_a_status_edge() {
     use demi_protocol::{agent::SettledTurnSummary, delivery::TurnStatus};
 
@@ -219,12 +273,14 @@ async fn newer_non_success_settlement_publishes_without_a_status_edge() {
     assert_eq!(
         d.owner_row(&rec).unwrap().last_settled_turn,
         Some(SettledTurnSummary {
+            report_outcome: None,
             turn: 1,
             status: TurnStatus::Done,
         })
     );
     a.codec = Some(Box::new(FakeDriver {
         outputs: vec![Output::Settled(demi_adapters::driver::Settlement {
+            report: None,
             source_message_id: None,
             status: TurnStatus::Aborted,
             text: String::new(),
@@ -244,6 +300,7 @@ async fn newer_non_success_settlement_publishes_without_a_status_edge() {
     assert_eq!(
         row.last_settled_turn,
         Some(SettledTurnSummary {
+            report_outcome: None,
             turn: 2,
             status: TurnStatus::Aborted,
         })

@@ -549,7 +549,13 @@ impl RuntimeFacts<'_> {
     }
 
     fn new_turn_barriers_clear(&self) -> bool {
-        !self.input_or_driver_busy()
+        !self.pipe_pending && self.turn_input_clear()
+    }
+
+    fn turn_input_clear(&self) -> bool {
+        !self.driver_busy
+            && !self.compacting
+            && !self.awaiting_input
             && !self.native_dialog
             && !self.receipts.controls.values().any(|p| {
                 matches!(

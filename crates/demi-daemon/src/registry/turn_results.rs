@@ -5,7 +5,8 @@ use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP};
 
 use super::{
     AgentId, AgentRecord, DeliveryId, DeliveryState, OptionalExtension, Registry, RequestState,
-    Result, RouteState, Timestamp, from_json, params, result_sources, to_json,
+    Result, RouteState, Timestamp, from_json, opt_json, params, project_updates, result_sources,
+    to_json,
 };
 
 pub(super) const DDL: &str = "
@@ -146,8 +147,11 @@ impl Registry {
                 ],
             )?;
             if inserted == 1 {
-                let private = super::authority::authority_on(tx, &a.id).map_err(super::TxError::Refused)?
-                    .filter(|a| a.handler == demi_protocol::authority::ProjectHandler::Owner);
+                let authority = super::authority::authority_on(tx, &a.id).map_err(super::TxError::Refused)?;
+                if let Some(witness) = &s.report {
+                    project_updates::record_report(tx, &id, &result, &s.text, authority.as_ref(), witness)?;
+                }
+                let private = authority.filter(|a| a.handler == demi_protocol::authority::ProjectHandler::Owner);
                 if let Some(authority) = &private {
                     tx.execute("INSERT INTO project_private_results(result_id,lead_id) VALUES (?1,?2)", params![id,authority.lead_id.0])?;
                 }
@@ -179,13 +183,15 @@ impl Registry {
     pub(crate) fn last_settled_turn(&self, id: &AgentId) -> Result<Option<SettledTurnSummary>> {
         self.with(|c| {
             c.prepare_cached(
-                "SELECT turn, payload -> '$.status' FROM turn_results
-                 WHERE worker_id=?1 ORDER BY turn DESC LIMIT 1",
+                "SELECT result.turn, result.payload -> '$.status', report.outcome FROM turn_results result
+                 LEFT JOIN project_report_receipts report ON report.result_id=result.id
+                 WHERE result.worker_id=?1 ORDER BY result.turn DESC LIMIT 1",
             )?
             .query_row([&id.0], |row| {
                 Ok(SettledTurnSummary {
                     turn: row.get(0)?,
                     status: from_json(&row.get::<_, String>(1)?)?,
+                    report_outcome: opt_json(row.get(2)?)?,
                 })
             })
             .optional()

@@ -36,10 +36,12 @@ use serde::Deserialize;
 mod driver;
 mod pending;
 mod project_reply;
+mod project_report;
 mod project_result;
 mod project_wait;
 use pending::PendingPrompts;
 use project_reply::{ProjectReply, ReplySource};
+use project_report::ProjectReport;
 use project_result::{ProjectOpening, ProjectPrompt, ProjectWitness};
 use project_wait::WaitSources;
 
@@ -219,6 +221,7 @@ pub struct PiCodec {
     pending_prompts: PendingPrompts,
     project_prompt: Option<ProjectPrompt>,
     project_reply: Option<ProjectReply>,
+    project_report: Option<ProjectReport>,
     project_witness: ProjectWitness,
     wait_sources: WaitSources,
     /// State requests written after all prompt receipts and the last run edge.
@@ -324,6 +327,7 @@ impl PiCodec {
             pending_prompts: PendingPrompts::default(),
             project_prompt: None,
             project_reply: None,
+            project_report: None,
             project_witness: ProjectWitness::default(),
             wait_sources: WaitSources::default(),
             idle_checks: HashSet::new(),
@@ -403,6 +407,9 @@ impl PiCodec {
             .map(|(id, _)| id.clone())
             .collect();
         for native in due {
+            // Pi times out silently; no correlated response proves how the
+            // dialog ended or whether a late answer reached the tool.
+            self.project_report = None;
             self.dialogs.remove(&native);
             self.close_dialog(&native, CloseOutcome::Expired, out);
             self.dialog_resolved(out);
@@ -478,6 +485,7 @@ impl PiCodec {
     fn fence_project_context(&mut self) {
         self.project_prompt = None;
         self.project_reply = None;
+        self.project_report = None;
         self.project_witness.disable();
         self.wait_sources.clear();
     }
@@ -545,6 +553,8 @@ impl PiCodec {
             // clear/abort, makes the proof fail open. Leave legacy accounting alone.
             self.project_prompt = None;
             self.project_reply = None;
+            let dialog = r["id"].as_str().and_then(|id| self.dialogs.get(id));
+            ProjectReport::input(&mut self.project_report, &r, dialog);
         }
         // Keep allocating past every id already sent, even after a restart.
         if let Some(n) = r["id"]
@@ -658,6 +668,15 @@ impl PiCodec {
             .marker(r, &mut self.project_prompt, &mut self.project_reply)
         {
             self.wait_sources.clear();
+            ProjectReport::origin_marker(&mut self.project_report, self.project_witness.settling());
+            return;
+        }
+        if ProjectReport::marker(
+            &mut self.project_report,
+            r,
+            &self.agent_id,
+            self.project_witness.running_identity(),
+        ) {
             return;
         }
         self.project_witness
@@ -669,6 +688,14 @@ impl PiCodec {
             return;
         }
         let wait_source = self.wait_sources.observe(r, self.project_witness.running());
+        if r["type"] != "agent_settled" {
+            ProjectReport::observe(
+                &mut self.project_report,
+                r,
+                self.message.as_deref(),
+                &self.final_text,
+            );
+        }
         let project_opening = ProjectPrompt::observe(&mut self.project_prompt, r);
         let project_reply = ProjectReply::observe(
             &mut self.project_reply,
@@ -812,7 +839,7 @@ impl PiCodec {
     }
 
     fn agent_settled(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
-        self.run_open = false;
+        let run_open = std::mem::take(&mut self.run_open);
         self.idle_confirmed = false;
         self.running = false;
         self.starting = false;
@@ -842,7 +869,15 @@ impl PiCodec {
             TurnStatus::Error => Some(errors.join("\n")),
             _ => None,
         };
+        let witnessed_status = (run_open && r["aborted"].is_boolean()).then_some(&status);
+        let report = ProjectReport::settle(
+            &mut self.project_report,
+            witnessed_status,
+            &mut self.final_message_id,
+            &mut self.final_text,
+        );
         out.push(Decoded::Settled(crate::driver::Settlement {
+            report,
             text: std::mem::take(&mut self.final_text),
             source_message_id: self.final_message_id.take(),
             status,
@@ -952,6 +987,9 @@ impl PiCodec {
                             opening.topic.clone(),
                             opening.notice.clone(),
                         );
+                        if self.dialogs.is_empty() {
+                            self.project_report = ProjectReport::from_opening(&opening, m);
+                        }
                         self.project_reply =
                             Some(ProjectReply::from_opening(opening, m, id.clone()));
                         sources

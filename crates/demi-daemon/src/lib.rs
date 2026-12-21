@@ -24,6 +24,7 @@ mod push;
 mod record;
 mod recovery;
 mod registry;
+mod reports;
 mod server;
 pub mod util;
 pub mod workspace;

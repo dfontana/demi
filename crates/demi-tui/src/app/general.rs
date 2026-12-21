@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
-use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus};
+use demi_protocol::agent::{AgentRow, Lifecycle, ReportOutcome, Role, RunStatus};
 use demi_protocol::chat::{
     ChatBlockKey, ChatBlockKind, ChatLeadState, ChatStateParams, ChatStateV2 as ChatState,
     ChatTopicLinkV2 as ChatTopicLink, SetChatBlockSeenParams, SetChatPresentationParams,
@@ -23,8 +23,13 @@ use crate::worker::{ChatStateRequest, Work};
 
 const INDEXED: ItemId = 1 << 63;
 
+struct ConfirmedLead {
+    receipt: DeliveryId,
+    report_outcome: Option<ReportOutcome>,
+}
+
 enum FoldState {
-    Confirmed(Option<bool>, Option<DeliveryId>),
+    Confirmed(Option<bool>, Option<ConfirmedLead>),
     /// Preserve the fold on screen without allowing another write from it.
     Uncertain(Option<bool>),
 }
@@ -33,6 +38,13 @@ impl FoldState {
     fn seen(&self) -> Option<bool> {
         match self {
             Self::Confirmed(seen, _) | Self::Uncertain(seen) => *seen,
+        }
+    }
+
+    fn report_outcome(&self) -> Option<ReportOutcome> {
+        match self {
+            Self::Confirmed(_, Some(lead)) => lead.report_outcome,
+            _ => None,
         }
     }
 }
@@ -213,6 +225,7 @@ impl App {
     }
 
     pub(super) fn reset_chat(&mut self) {
+        self.transcript.view.set_report_outcomes(HashMap::new());
         self.chat = Chat {
             visit: self.chat.visit.wrapping_add(1),
             refresh: true,
@@ -267,6 +280,9 @@ impl App {
     }
 
     pub(super) fn chat_tree_changed(&mut self) {
+        if self.chat.lead.is_some() && !self.quiet_report_lane() {
+            self.install_chat_blocks();
+        }
         if self.chat_transcript_selected()
             && self.transcript.agent.as_ref().is_some_and(|id| {
                 let children = self.chat_child_labels(id);
@@ -314,11 +330,31 @@ impl App {
         self.install_chat_blocks();
     }
 
+    fn quiet_report_lane(&self) -> bool {
+        self.chat_transcript_selected()
+            && !self.chat_all_activity()
+            && self.chat.lead.as_ref().is_some_and(|lead| {
+                self.selected
+                    .as_ref()
+                    .is_some_and(|id| self.project_lead_for(&lead.root_id, id).as_ref() == Some(id))
+            })
+    }
+
     fn install_chat_blocks(&mut self) {
         let mut folds = HashMap::new();
+        let mut report_outcomes = HashMap::new();
+        let quiet_report_lane = self.quiet_report_lane();
         self.chat.keys.retain(|id, _| *id < INDEXED);
         for (item, key) in &self.chat.keys {
-            folds.insert(*item, self.chat.states.get(key).and_then(FoldState::seen));
+            let state = self.chat.states.get(key);
+            folds.insert(*item, state.and_then(FoldState::seen));
+            if quiet_report_lane
+                && key.kind == ChatBlockKind::Assistant
+                && let Some(outcome) = state.and_then(FoldState::report_outcome)
+                && outcome != ReportOutcome::Missing
+            {
+                report_outcomes.insert(*item, outcome);
+            }
         }
         let mut indexed = Vec::new();
         // Only show an indexed copy after the pager has exhausted the source.
@@ -375,7 +411,18 @@ impl App {
                     continue;
                 };
                 self.chat.keys.insert(id, key.clone());
-                folds.insert(id, self.chat.states.get(&key).and_then(FoldState::seen));
+                let state = self.chat.states.get(&key);
+                folds.insert(id, state.and_then(FoldState::seen));
+                let mut text = result.text.as_str();
+                if quiet_report_lane
+                    && let Some(expected) = state.and_then(FoldState::report_outcome)
+                    && expected != ReportOutcome::Missing
+                {
+                    let (outcome, body) = ReportOutcome::parse(text);
+                    if outcome == expected {
+                        text = body;
+                    }
+                }
                 if !self.chat.states.contains_key(&key) {
                     self.chat.due.insert(key);
                 }
@@ -399,8 +446,7 @@ impl App {
                             result.turn
                         ),
                         reason: reason.into(),
-                        text: result
-                            .text
+                        text: text
                             .split('\n')
                             .map(safe_inline)
                             .collect::<Vec<_>>()
@@ -412,6 +458,7 @@ impl App {
         indexed.sort_by_key(|item| item.id);
         self.transcript.view.set_indexed_chat_blocks(indexed);
         self.transcript.view.set_chat_blocks(folds);
+        self.transcript.view.set_report_outcomes(report_outcomes);
         self.transcript.view.set_topic_links(&self.chat.topic_links);
     }
 
@@ -468,12 +515,9 @@ impl App {
                             self.notice(Severity::Info, "This topic is no longer available");
                         }
                     }
-                    GeneralLink::Updates { director }
-                        if self.selected.as_ref() == Some(&director) =>
-                    {
-                        self.open_project_updates();
+                    GeneralLink::Lead { director, lead } => {
+                        self.open_general_lead_link(&director, lead);
                     }
-                    GeneralLink::Updates { .. } => {}
                 }
             }
         } else if self.transcript.view.local_message_fold(item).is_some() {
@@ -782,7 +826,7 @@ impl App {
         {
             return None;
         }
-        let lead_receipt = link.clone();
+        let lead_receipt = link.as_ref().map(|lead| lead.receipt.clone());
         if key.kind == ChatBlockKind::Settlement && lead_receipt.is_none() {
             return None;
         }
@@ -905,7 +949,7 @@ impl App {
         }
         self.chat.topic_links = topic_links;
         let Ok(state) = result else {
-            self.transcript.view.set_topic_links(&self.chat.topic_links);
+            self.install_chat_blocks();
             return;
         };
         let first = !self.chat.ready;
@@ -934,7 +978,13 @@ impl App {
                 self.chat.due.remove(&block.key);
                 self.chat.states.insert(
                     block.key,
-                    FoldState::Confirmed(block.seen, block.link.map(|link| link.id)),
+                    FoldState::Confirmed(
+                        block.seen,
+                        block.link.map(|link| ConfirmedLead {
+                            receipt: link.id,
+                            report_outcome: link.report_outcome,
+                        }),
+                    ),
                 );
             }
         }
@@ -979,6 +1029,7 @@ impl App {
                 // A refusal can mean the painted link is stale even though
                 // this command definitely did not change it.
                 *state = FoldState::Uncertain(state.seen());
+                self.install_chat_blocks();
             }
             self.refresh_chat();
         }

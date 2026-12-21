@@ -1654,10 +1654,14 @@ fn composer_echo_animates_for_confirmed_tree_work_not_pending_requests() {
     terminal.wait_for("command catalog", Duration::from_secs(8), |_| {
         peer.call_count("agents.commands") > 0
     });
-    // Both startup reads must be applied before Send. Only the checkpoint
-    // query paints project progress even when the daemon supports legacy New.
-    terminal.wait_for("startup checkpoint and chat state applied", WAIT, |t| {
-        t.shown("Updates 1") && chat_mode(t, "All")
+    // Observe both startup reads before Send without fabricating a report
+    // as a synchronization signal. Opening Updates must not read legacy New.
+    terminal.wait_for("startup chat state applied", WAIT, |t| chat_mode(t, "All"));
+    terminal.key(b" u");
+    wait_shown(&mut terminal, "No new reports.");
+    terminal.key(pty::ESC);
+    terminal.wait_for("back to the loaded conversation", WAIT, |t| {
+        !t.shown("No new reports.") && chat_mode(t, "All")
     });
     assert_eq!(peer.call_count("project.newLeadReplies"), 0);
     assert_eq!(peer.call_count("project.seeLeadReplies"), 0);

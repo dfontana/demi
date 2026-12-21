@@ -70,10 +70,14 @@ pub(super) async fn dispatch(
             ok(ask(d, &director, |reply| Cmd::SendTopic { params: p, reply }).await?)
         }
         PROJECT_UPDATE_CHECKPOINTS => ok(d.reg.project_updates(params(input)?).map_err(refused)?),
+        PROJECT_REPORT => ok(d.reg.project_report(params(input)?).map_err(refused)?),
         PROJECT_ACK_UPDATES => {
             let p: AckUpdatesParams = params(input)?;
             let director = p.director_id.clone();
-            let receipt = d.reg.acknowledge_updates(p).map_err(refused)?;
+            let receipt = d
+                .reg
+                .acknowledge_updates(p)
+                .map_err(transaction_write_error)?;
             if !receipt.is_empty() {
                 d.publish_replayed_row(&director);
             }

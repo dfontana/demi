@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { AgentSession, ExtensionAPI, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext } from "@earendil-works/pi-ai";
-import { PROTOCOL_VERSION, type PriorSessions, type WaitResult } from "../src/protocol.ts";
+import { method, PROTOCOL_VERSION, type PriorSessions, type ReportCheck, type WaitResult } from "../src/protocol.ts";
 
 const PI_VERSION = "1.6.0";
 export const BRIDGE_TOOLS = [
@@ -36,6 +36,7 @@ export class JourneyPeer {
   private holdWaitReply = false;
   private nextWaitReply: WaitResult | undefined;
   private priorSessionsResult: PriorSessions = { paths: [] };
+  private reportCheck: ReportCheck | null = null;
   private listening = false;
 
   constructor(socketPath: string) {
@@ -57,6 +58,7 @@ export class JourneyPeer {
   holdNextWaitReply(): void { this.holdWaitReply = true; }
   replyToNextWait(result: WaitResult): void { this.nextWaitReply = result; }
   setPriorSessionsResult(result: PriorSessions): void { this.priorSessionsResult = result; }
+  setReportCheck(result: ReportCheck | null): void { this.reportCheck = result; }
   refuseAck(token: string): void { this.refusedAcks.add(token); }
   dropBridgeConnections(): void { for (const socket of this.bridges) socket.destroy(); }
 
@@ -136,6 +138,8 @@ export class JourneyPeer {
         this.reply(socket, request, result); return;
       }
       case "bridge.modelScopeReply": this.reply(socket, request, {}); return;
+      case method.BRIDGE_REPORT_CHECK:
+        this.reply(socket, request, this.reportCheck); return;
       case "bridge.ack": {
         const token = String(params.token ?? "<missing-token>"), accepted = !this.refusedAcks.has(token);
         this.acks.push({ token, accepted });
@@ -241,7 +245,9 @@ export interface PiJourneyHarness {
 
 export async function createPiJourneyHarness(
   role: "director" | "worker" = "director",
-  { setStatus, artifactStage = false }: { setStatus?: ExtensionUIContext["setStatus"]; artifactStage?: boolean } = {},
+  { setStatus, artifactStage = false, version = PI_VERSION, launch }: {
+    setStatus?: ExtensionUIContext["setStatus"]; artifactStage?: boolean; version?: string; launch?: number;
+  } = {},
 ): Promise<PiJourneyHarness> {
   const root = await mkdtemp(join(tmpdir(), "demi-pi-journey-"));
   const home = join(root, "home"), dataHome = join(root, "xdg-data"), agentDir = join(dataHome, "pi", "agent");
@@ -259,6 +265,8 @@ export async function createPiJourneyHarness(
     DEMI_AGENT_ID: agentId, DEMI_SOCKET: socketPath, DEMI_ROLE: role, DEMI_PARENT_ID: "",
     DEMI_DEPTH: role === "director" ? "0" : "1", DEMI_HEADLESS: "1", DEMI_RUNTIME_DIR: join(root, "runtime"),
   });
+  if (launch === undefined) delete process.env.DEMI_PANEL_LAUNCH;
+  else process.env.DEMI_PANEL_LAUNCH = String(launch);
   if (artifactStage) process.env.DEMI_ARTIFACT_STAGE = join(root, "stage");
   else delete process.env.DEMI_ARTIFACT_STAGE;
   (globalThis as Record<symbol, unknown>)[ENV_PROVIDERS] = new Map([["journey", () => ({ PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT: "journey-env-snapshot" })]]);
@@ -274,7 +282,7 @@ export async function createPiJourneyHarness(
     await peer.start();
     const installedIndex = await installBridge(dataHome);
     const sdk = await import("@earendil-works/pi-coding-agent");
-    assert.equal(sdk.VERSION, PI_VERSION, "unexpected Pi SDK version for the offline journeys");
+    assert.equal(sdk.VERSION, version, "unexpected Pi SDK version for the offline journey");
     const piAi = await import("@earendil-works/pi-ai");
     const script = new OfflineScript(), modelRuntime = await sdk.ModelRuntime.create({
       authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"), allowModelNetwork: false, refreshOnCreate: false,
@@ -341,7 +349,7 @@ async function installBridge(dataHome: string): Promise<string> {
 
 function saveEnvironment(): Map<string, string | undefined> {
   return new Map(["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "PI_CODING_AGENT_DIR",
-    "DEMI_AGENT_ID", "DEMI_SOCKET", "DEMI_ROLE", "DEMI_PARENT_ID", "DEMI_DEPTH", "DEMI_HEADLESS", "DEMI_RUNTIME_DIR", "DEMI_ARTIFACT_STAGE"]
+    "DEMI_AGENT_ID", "DEMI_SOCKET", "DEMI_ROLE", "DEMI_PARENT_ID", "DEMI_DEPTH", "DEMI_HEADLESS", "DEMI_RUNTIME_DIR", "DEMI_ARTIFACT_STAGE", "DEMI_PANEL_LAUNCH"]
     .map((name) => [name, process.env[name]]));
 }
 

@@ -42,6 +42,7 @@ fn settle(
             status: TurnStatus::Done,
             error: None,
             usage: None,
+            report: None,
         },
         None,
     )

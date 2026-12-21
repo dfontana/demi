@@ -147,6 +147,7 @@ fn desk_distinguishes_idle_settled_active_and_unverified_work_on_phones() {
     let done = SettledTurnSummary {
         turn: 7,
         status: TurnStatus::Done,
+        report_outcome: None,
     };
     for (width, height) in [(40, 22), (54, 28)] {
         let mut app = populated();
@@ -230,6 +231,7 @@ fn desk_distinguishes_idle_settled_active_and_unverified_work_on_phones() {
         app.agents[1].last_settled_turn = Some(SettledTurnSummary {
             turn: 8,
             status: TurnStatus::Error,
+            report_outcome: None,
         });
         let view = paint(&mut app, width, height);
         assert!(
@@ -256,6 +258,123 @@ fn desk_distinguishes_idle_settled_active_and_unverified_work_on_phones() {
         );
         assert!(app.pending.is_none());
     }
+}
+
+#[test]
+fn desk_report_issues_survive_an_older_report_but_do_not_mask_current_work() {
+    use demi_protocol::agent::{ReportOutcome, RunStatus, SettledTurnSummary};
+    use demi_protocol::delivery::TurnStatus;
+    use demi_protocol::ids::Timestamp;
+    use demi_protocol::topics::{ProjectUpdate, TopicScope};
+
+    for (outcome, label) in [
+        (ReportOutcome::Missing, "Report missing"),
+        (ReportOutcome::Blocked, "Report blocked"),
+    ] {
+        let mut app = populated();
+        let lead = AgentId::from("lead-a");
+        let root = AgentId::from("director");
+        app.desk_updates_loaded(
+            root.clone(),
+            Ok(vec![ProjectUpdate {
+                scope: TopicScope {
+                    director_id: root,
+                    lead_id: lead.clone(),
+                },
+                latest: "older".into(),
+                turn: 5,
+                settled_at: Timestamp(5),
+                checkpoint: None,
+            }]),
+        );
+        app.agents[1].last_settled_turn = Some(SettledTurnSummary {
+            turn: 6,
+            status: TurnStatus::Done,
+            report_outcome: Some(outcome),
+        });
+        app.open_project_desk();
+        app.desk.select(Some(RowId::Lead(lead.clone())));
+        for (width, height) in [(40, 22), (54, 28)] {
+            let screen = paint(&mut app, width, height);
+            let at = hit(&app, RowId::Lead(lead.clone()));
+            assert!(
+                screen.lines().nth(at.y.into()).unwrap().ends_with(label),
+                "{screen}"
+            );
+            assert_eq!(
+                app.desk_update_count(),
+                Some(1),
+                "previous report remains pending"
+            );
+        }
+        app.open_project_overview(lead.clone());
+        let screen = paint(&mut app, 40, 22);
+        assert!(screen.contains(label), "{screen}");
+        app.desk_back();
+        app.agents[1].status = RunStatus::Tool;
+        let screen = paint(&mut app, 54, 28);
+        assert!(!screen.contains(label), "{screen}");
+        assert_eq!(app.desk_update_count(), Some(1));
+    }
+}
+
+#[test]
+fn only_the_selected_direct_lead_explains_an_absent_report_witness() {
+    use demi_protocol::agent::SettledTurnSummary;
+    use demi_protocol::delivery::TurnStatus;
+
+    let mut app = populated();
+    let lead = AgentId::from("lead-a");
+    let proof = ProjectAuthority {
+        lead_id: lead.clone(),
+        director_id: "director".into(),
+        revision: 1,
+        handler: ProjectHandler::Owner,
+    };
+    for index in [1, 3] {
+        app.agents[index].project_authority = Some(proof.clone());
+        app.agents[index].last_settled_turn = Some(SettledTurnSummary {
+            turn: 7,
+            status: TurnStatus::Done,
+            report_outcome: None,
+        });
+    }
+    app.open_project_desk();
+    app.desk.expanded.insert(lead.clone());
+    for selected in [
+        RowId::General("director".into()),
+        RowId::Chat("worker".into()),
+    ] {
+        app.desk.select(Some(selected));
+        let view = paint(&mut app, 54, 28);
+        assert!(!view.contains("no verified report"), "{view}");
+    }
+    app.desk.select(Some(RowId::Lead(lead.clone())));
+    for (width, height) in [(40, 22), (54, 28)] {
+        let view = paint(&mut app, width, height);
+        let at = hit(&app, RowId::Lead(lead.clone()));
+        assert!(
+            view.lines()
+                .nth(at.y.into())
+                .unwrap()
+                .ends_with("Last turn done"),
+            "{view}"
+        );
+        assert!(
+            view.contains("Turn #7: done · no verified report"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("Report missing") && !view.contains("Report blocked"),
+            "{view}"
+        );
+    }
+    app.agents[1].last_settled_turn.as_mut().unwrap().status = TurnStatus::Error;
+    let view = paint(&mut app, 54, 28);
+    assert!(
+        view.contains("Last turn failed") && !view.contains("no verified report"),
+        "{view}"
+    );
 }
 
 #[test]

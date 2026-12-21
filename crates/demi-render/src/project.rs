@@ -34,7 +34,7 @@ pub(crate) struct Scope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GeneralLink {
     Topic(TopicLinkV2),
-    Updates { director: AgentId },
+    Lead { director: AgentId, lead: AgentId },
 }
 
 fn own_child(parent: &AgentId, project: &ProjectResultProvenance) -> bool {
@@ -334,12 +334,11 @@ impl<'a> Groups<'a> {
                     if conversation && !scope.raw && scope.leads.contains_key(&project.lead_id) =>
                 {
                     Projection::Link {
-                        label: format!(
-                            "Enter Updates · {} progress",
-                            scope.child_label(&project.lead_id)
-                        ),
-                        target: GeneralLink::Updates {
+                        // Verified correspondence is not evidence of a finished report.
+                        label: format!("Enter Lead · {}", scope.child_label(&project.lead_id)),
+                        target: GeneralLink::Lead {
                             director: scope.root.clone(),
+                            lead: project.lead_id.clone(),
                         },
                     }
                 }

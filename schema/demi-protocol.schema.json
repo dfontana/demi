@@ -187,6 +187,22 @@
         "$ref": "#/$defs/Empty"
       }
     },
+    "bridge.reportCheck": {
+      "constant": "BRIDGE_REPORT_CHECK",
+      "params": {
+        "$ref": "#/$defs/ReportCheckParams"
+      },
+      "result": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ReportCheck"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
     "boards.threads": {
       "constant": "BOARDS_THREADS",
       "params": {
@@ -2959,6 +2975,17 @@
         },
         "status": {
           "$ref": "#/$defs/TurnStatus"
+        },
+        "reportOutcome": {
+          "description": "Absent for legacy results and runs without verified report evidence.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReportOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -2994,6 +3021,16 @@
           "type": "string",
           "const": "interrupted"
         }
+      ]
+    },
+    "ReportOutcome": {
+      "description": "A verified disposition of one eligible project lead reply. Only `Complete`\nsupplies positive completion evidence. Never infer one from idle or Done.",
+      "type": "string",
+      "enum": [
+        "complete",
+        "chat",
+        "blocked",
+        "missing"
       ]
     },
     "LastActivity": {
@@ -5115,6 +5152,37 @@
       },
       "required": [
         "token"
+      ]
+    },
+    "ReportCheckParams": {
+      "description": "The requesting headless bridge can only inspect its own current launch.",
+      "type": "object",
+      "properties": {
+        "launch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "launch"
+      ]
+    },
+    "ReportCheck": {
+      "description": "Advisory pre-settlement check. Not a completion receipt or permission to\nresume work. The writer rechecks the branch when it records the result.",
+      "type": "object",
+      "properties": {
+        "authority": {
+          "$ref": "#/$defs/ProjectAuthority"
+        },
+        "eligible": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "authority",
+        "eligible"
       ]
     },
     "BoardThreadsParams": {

@@ -27,6 +27,40 @@ fn view(bodies: Vec<ItemBody>) -> TranscriptView {
 }
 
 #[test]
+fn only_verified_outcomes_are_hidden_in_quiet_chat() {
+    use demi_protocol::agent::ReportOutcome;
+    let original = "Outcome: chat\nA normal answer.";
+    let mut v = view(vec![ItemBody::Assistant(original.into())]);
+    general(&mut v, "Demi", "Atlas", false);
+    let screen = |v: &mut TranscriptView| plain(&v.snapshot_lines(64)).join("\n");
+    assert!(screen(&mut v).contains("Outcome: chat"));
+    v.set_report_outcomes([(0, ReportOutcome::Complete)].into());
+    assert!(screen(&mut v).contains("Outcome: chat"));
+    v.set_report_outcomes([(0, ReportOutcome::Chat)].into());
+    let quiet = screen(&mut v);
+    assert!(quiet.contains("A normal answer.") && !quiet.contains("Outcome: chat"));
+    assert!(matches!(&v.items[0].body, ItemBody::Assistant(md) if md == original));
+    general(&mut v, "Demi", "Atlas", true);
+    assert!(screen(&mut v).contains("Outcome: chat"));
+}
+
+#[test]
+fn verified_header_in_its_own_text_block_does_not_run_into_the_chat_body() {
+    use demi_protocol::agent::ReportOutcome;
+    // The adapter verifies the joined settlement, while transcript deltas
+    // have no implicit newline across the text block boundary.
+    let rendered = "Outcome: blockedWaiting for approval.";
+    assert_eq!(ReportOutcome::parse(rendered).0, ReportOutcome::Missing);
+    let mut v = view(vec![ItemBody::Assistant(rendered.into())]);
+    general(&mut v, "Demi", "Atlas", false);
+    v.set_report_outcomes([(0, ReportOutcome::Blocked)].into());
+    let quiet = plain(&v.snapshot_lines(64)).join("\n");
+    assert!(quiet.contains("Waiting for approval.") && !quiet.contains("Outcome:"));
+    general(&mut v, "Demi", "Atlas", true);
+    assert!(plain(&v.snapshot_lines(64)).join("\n").contains(rendered));
+}
+
+#[test]
 fn layout_follows_revision_width_focus_and_expansion() {
     let reversed = |line: &Line<'_>| line.style.add_modifier.contains(Modifier::REVERSED);
     let mut v = view(vec![ItemBody::Thinking {
@@ -488,7 +522,8 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
     for width in [38, 52, 78, 118] {
         let quiet = plain(&v.snapshot_lines(width)).join("\n");
         assert!(quiet.contains("Enter Topic · Atlas / CSV headers"));
-        assert_eq!(quiet.matches("Enter Updates · Atlas progress").count(), 2);
+        assert_eq!(quiet.matches("Enter Lead · Atlas").count(), 2);
+        assert!(!quiet.contains("Enter Updates"));
         assert_eq!(quiet.matches("Keep both headers.").count(), 1);
         assert!(
             quiet.contains("Release at noon?") && quiet.contains("Wait for the owner's decision.")
@@ -511,7 +546,7 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
     general(&mut v, "Demi", "Atlas", true);
     v.expanded.extend([1, 3, 8]);
     let all = plain(&v.snapshot_lines(78)).join("\n");
-    assert!(!all.contains("Enter Topic") && !all.contains("Enter Updates"));
+    assert!(!all.contains("Enter Topic") && !all.contains("Enter Lead"));
     assert!(all.contains("▸ Demi") && v.chat_heading_row(6).is_some());
     assert!(v.general_link(5).is_none());
     let mut tail = all.as_str();
@@ -684,7 +719,7 @@ fn coordination_notices_are_reversible_status_rows_not_receipts_or_links() {
             "{quiet}"
         );
         assert_eq!(quiet.matches("check mobile").count(), 2, "{quiet}");
-        assert!(!quiet.contains("▸ ") && !quiet.contains("Enter Updates"));
+        assert!(!quiet.contains("▸ ") && !quiet.contains("Enter Lead"));
     }
     for id in [0, 2] {
         assert!(v.general_link(id).is_none() && !v.chat_block_is_selectable(id));
@@ -750,7 +785,7 @@ fn coordination_notices_fail_open_outside_the_exact_unambiguous_quiet_user_sourc
     general(&mut v, "Demi", "Atlas", false);
     let quiet = plain(&v.snapshot_lines(78)).join("\n");
     assert!(
-        !quiet.contains("Space v for") && !quiet.contains("Enter Updates"),
+        !quiet.contains("Space v for") && !quiet.contains("Enter Lead"),
         "{quiet}"
     );
     assert_eq!(quiet.matches(raw).count(), 8, "{quiet}");

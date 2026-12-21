@@ -1,4 +1,5 @@
 use super::*;
+use crate::registry::project_updates::tests::settle_complete_for_test;
 use crate::{
     admission::{LaunchIntent, Prompt},
     daemon::test_support::{director_record, question, record, settle, temp_registry},
@@ -106,6 +107,7 @@ fn send_topic(
             text: format!("answer {suffix}"),
             error: None,
             usage: None,
+            report: None,
         },
         None,
         Some(&TopicReplyWitness {
@@ -166,10 +168,9 @@ fn rotation_preserves_identity_topics_verified_history_updates_and_receipts() {
     let board_page = reg.boards_thread(Some(&lead.id), thread.clone()).unwrap();
     reg.remember_repo(&root.id, Path::new("/an/exact/repo"))
         .unwrap();
-    let child_question = question("child-request", &lead.id, 10);
-    reg.open_request(&child_question, 1).unwrap();
-    let requests = reg.pending_request_routes().unwrap();
-    settle(&reg, &lead, 3, TurnStatus::Done, "acknowledged progress");
+    reg.set_lifecycle(&lead.id, &Lifecycle::Running).unwrap();
+    reg.insert_launch(&lead.id, 1).unwrap();
+    settle_complete_for_test(&reg, &lead, 3, "acknowledged progress");
     let updates = ProjectUpdatesParams {
         director_id: root.id.clone(),
     };
@@ -182,8 +183,11 @@ fn rotation_preserves_identity_topics_verified_history_updates_and_receipts() {
         }],
     })
     .unwrap();
-    settle(&reg, &lead, 4, TurnStatus::Done, "new progress");
+    settle_complete_for_test(&reg, &lead, 4, "new progress");
     let update_before = reg.project_updates(updates.clone()).unwrap();
+    let child_question = question("child-request", &lead.id, 10);
+    reg.open_request(&child_question, 1).unwrap();
+    let requests = reg.pending_request_routes().unwrap();
     let list = DirectorTopicsParams {
         director_id: root.id.clone(),
     };

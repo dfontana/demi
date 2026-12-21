@@ -1332,6 +1332,7 @@ async fn handback_refuses_held_queued_and_consumed_descendant_input_until_settle
             1,
             Timestamp(1),
             Settlement {
+                report: None,
                 source_message_id: None,
                 status: TurnStatus::Done,
                 text: "descendant-only answer".into(),

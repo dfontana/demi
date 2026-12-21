@@ -213,7 +213,7 @@ fn phone_header_keeps_mode_exact_address_metrics_and_distinct_count_hits() {
         assert!(!no_inbox.contains("Inbox"), "{no_inbox}");
         click_text(&mut app, &no_inbox, "Updates 1");
         assert!(app.desk_is_open());
-        assert!(screen(&mut app, width, height).contains("Progress · 1"));
+        assert!(screen(&mut app, width, height).contains("Turn 1"));
     }
 }
 

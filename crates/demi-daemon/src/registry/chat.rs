@@ -14,7 +14,7 @@ use demi_protocol::ids::{AgentId, DeliveryId};
 use demi_protocol::project::LeadReplyHistoryItem;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::lead_replies::{bounded_replies, exact_reply, mark_seen, receipt_in_lane};
+use super::lead_replies::{bounded_replies, exact_reply_with_report, mark_seen, receipt_in_lane};
 use super::result_sources::live_root;
 use super::{ChatWriteError, Registry};
 use crate::util::Result;
@@ -225,15 +225,18 @@ impl Registry {
                 let (seen, link) = if let Some(block) = resolve_lead_block(tx, &p.id, key)? {
                     let fold = block.seen(tx, &p.id)?;
                     let link = if let Some(root) = &root {
-                        exact_reply(tx, root, &p.id, &block.id())?.map(|reply| ChatLeadLink {
-                            passive_text: if key.kind == ChatBlockKind::Assistant {
-                                block.passive_text(&reply, fold).map(str::to_owned)
-                            } else {
-                                None
+                        exact_reply_with_report(tx, root, &p.id, &block.id())?.map(
+                            |(reply, report_outcome)| ChatLeadLink {
+                                passive_text: if key.kind == ChatBlockKind::Assistant {
+                                    block.passive_text(&reply, fold).map(str::to_owned)
+                                } else {
+                                    None
+                                },
+                                id: reply.reply.id,
+                                turn: reply.reply.result.turn,
+                                report_outcome,
                             },
-                            id: reply.reply.id,
-                            turn: reply.reply.result.turn,
-                        })
+                        )
                     } else {
                         None
                     };

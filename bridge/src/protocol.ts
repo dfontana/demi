@@ -1352,6 +1352,8 @@ export interface SettledTurnSummary {
   /** The agent's settled turns, counted from 1. */
   turn: number;
   status: TurnStatus;
+  /** Absent for legacy results and runs without verified report evidence. */
+  reportOutcome?: ReportOutcome | null;
 }
 
 /** How a worker's turn settled; the `status` of an `<agent-result>` block. */
@@ -1366,6 +1368,12 @@ export type TurnStatus =
   | "rate_limited"
   /** The harness process died mid-turn (lifecycle `interrupted`). */
   | "interrupted";
+
+/**
+ * A verified disposition of one eligible project lead reply. Only `Complete`
+ * supplies positive completion evidence. Never infer one from idle or Done.
+ */
+export type ReportOutcome = "complete" | "chat" | "blocked" | "missing";
 
 export interface LastActivity {
   at: Timestamp;
@@ -2099,6 +2107,20 @@ export interface ModelScopeReply {
   scope?: ScopedModels | null;
 }
 
+/** The requesting headless bridge can only inspect its own current launch. */
+export interface ReportCheckParams {
+  launch: number;
+}
+
+/**
+ * Advisory pre-settlement check. Not a completion receipt or permission to
+ * resume work. The writer rechecks the branch when it records the result.
+ */
+export interface ReportCheck {
+  authority: ProjectAuthority;
+  eligible: boolean;
+}
+
 /** `boards.threads`: a creation-ordered thread list for one parent node. */
 export interface BoardThreadsParams {
   parentId: AgentId;
@@ -2341,6 +2363,7 @@ export const method = {
   BRIDGE_PANEL_SETTLE: "bridge.panelSettle",
   BRIDGE_ACK: "bridge.ack",
   BRIDGE_MODEL_SCOPE_REPLY: "bridge.modelScopeReply",
+  BRIDGE_REPORT_CHECK: "bridge.reportCheck",
   BOARDS_THREADS: "boards.threads",
   BOARDS_THREAD: "boards.thread",
   BOARDS_POST: "boards.post",
@@ -2373,6 +2396,7 @@ export interface Methods {
   "bridge.panelSettle": { params: BridgePanelSettle; result: Empty };
   "bridge.ack": { params: BridgeAckParams; result: Empty };
   "bridge.modelScopeReply": { params: ModelScopeReply; result: Empty };
+  "bridge.reportCheck": { params: ReportCheckParams; result: ReportCheck | null };
   "boards.threads": { params: BoardThreadsParams; result: BoardPage };
   "boards.thread": { params: BoardThreadParams; result: BoardThreadPage };
   "boards.post": { params: BoardPostParams; result: BoardPostReceipt };

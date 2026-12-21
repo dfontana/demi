@@ -604,6 +604,8 @@ impl Registry {
             .map_err(ctx("turn result schema"))?;
         tx.execute_batch(lead_replies::DDL)
             .map_err(ctx("lead reply schema"))?;
+        tx.execute_batch(project_updates::DDL)
+            .map_err(ctx("project report schema"))?;
         topics::migrate(&tx, rotation_schema).map_err(ctx("topic schema"))?;
         tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
         tx.execute_batch(authority::DDL)
@@ -1522,6 +1524,14 @@ impl Registry {
                 .iter()
                 .any(|q| !q.follow_up && q.origin == Some(Origin::Human))
         })
+    }
+
+    pub(crate) fn has_queued_input(&self, id: &AgentId) -> bool {
+        self.live
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|live| !live.queued.is_empty() || !live.compaction_queue.is_empty())
     }
 
     pub(crate) fn set_live_compaction_queue(

@@ -1441,7 +1441,7 @@ impl App {
 
     fn open_topic_decision(&mut self, topic: &ActiveTopic, id: &RequestId) {
         if topic.lead.as_ref().is_some_and(|lead| {
-            self.desk_requests(&topic.director, Some(lead))
+            self.desk_requests(&topic.director, lead)
                 .iter()
                 .any(|row| row.id == RowId::Decision(id.clone()))
         }) {
@@ -1533,9 +1533,10 @@ impl App {
         self.desk_line(frame, take_rows(&mut area, 1), &title, &badge, false, None);
         let mut painted_decision = None;
         if area.height > 4 {
-            let decisions = topic.lead.as_ref().map_or_else(Vec::new, |lead| {
-                self.desk_requests(&topic.director, Some(lead))
-            });
+            let decisions = topic
+                .lead
+                .as_ref()
+                .map_or_else(Vec::new, |lead| self.desk_requests(&topic.director, lead));
             let label = match decisions.len() {
                 0 if topic.return_lead.is_none() => "Esc desk".into(),
                 0 => "Esc overview".into(),

@@ -877,6 +877,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                     vec![
                         demi_protocol::chat::CAPABILITY,
                         demi_protocol::project::CAPABILITY,
+                        demi_protocol::project::REPORTS_CAPABILITY,
                         demi_protocol::topics::TOPICS_CAPABILITY,
                     ]
                 } else if mode == "feedback-panel-late" {
@@ -972,10 +973,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                     lead: None,
                 })
             }
-            "project.updateCheckpoints" if mode == "spinner" => json!([{
-                "scope":{"directorId":"w1","leadId":"lead"},
-                "latest":"lead-settled-1","turn":1,"settledAt":1
-            }]),
+            "project.updateCheckpoints" if mode == "spinner" => json!([]),
             "agents.commands" => {
                 if mode == "spinner" {
                     json!([{"name":"name","source":"builtin","action":"name"}])

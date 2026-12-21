@@ -1,7 +1,8 @@
 use super::*;
 use crate::daemon::test_support::{director_record, record, temp_registry};
 use crate::registry::AgentRecord;
-use demi_adapters::driver::Settlement;
+use demi_adapters::driver::{ReportWitness, Settlement};
+use demi_protocol::agent::{Lifecycle, ReportOutcome};
 use demi_protocol::chat::{
     ChatBlockKind, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
@@ -31,6 +32,7 @@ fn result(seq: u64, source: Option<&str>) -> Settlement {
         status: TurnStatus::Done,
         error: None,
         usage: None,
+        report: None,
     }
 }
 
@@ -111,6 +113,7 @@ fn state_distinguishes_never_touched_from_explicit_unread_and_persists_alias_rec
                     id: delivery.clone(),
                     turn: 1,
                     passive_text: Some("reply 1".into()),
+                    report_outcome: None,
                 }),
             },
             ChatBlockState {
@@ -120,6 +123,7 @@ fn state_distinguishes_never_touched_from_explicit_unread_and_persists_alias_rec
                     id: delivery.clone(),
                     turn: 1,
                     passive_text: None,
+                    report_outcome: None,
                 }),
             },
             ChatBlockState {
@@ -416,6 +420,7 @@ fn retiring_a_director_preserves_local_folds_but_never_links_a_reused_source() {
                 id: new_result,
                 turn: 2,
                 passive_text: None,
+                report_outcome: None,
             }),
         }
     );
@@ -473,6 +478,69 @@ fn invalid_explicit_receipt_rolls_back_the_chat_block_change() {
 }
 
 #[test]
+fn exact_chat_links_carry_only_verified_outcome_and_preserve_passive_text() {
+    let (_dir, reg) = temp_registry();
+    let director = root(&reg, "director");
+    let lead = child(&reg, &director, "lead");
+    reg.set_lifecycle(&lead.id, &Lifecycle::Running).unwrap();
+    reg.insert_launch(&lead.id, 1).unwrap();
+    let authority = reg.authority(&lead.id).unwrap().unwrap();
+    for (seq, outcome, text) in [
+        (
+            1,
+            Some(ReportOutcome::Complete),
+            "Outcome: complete\r\nDone",
+        ),
+        (2, Some(ReportOutcome::Chat), "Outcome: chat\nA reply"),
+        (3, Some(ReportOutcome::Blocked), "Outcome: blocked\nWaiting"),
+        (4, Some(ReportOutcome::Missing), "No verified header"),
+        (
+            5,
+            None,
+            "Outcome: complete\nLooks complete but was not witnessed",
+        ),
+    ] {
+        let source = format!("outcome-{seq}");
+        let id = DeliveryId(format!("{}/1/{seq}", lead.id));
+        let settled = Settlement {
+            text: text.into(),
+            report: outcome.map(|outcome| ReportWitness {
+                authority: authority.clone(),
+                outcome,
+            }),
+            ..result(seq, Some(&source))
+        };
+        reg.settle(&lead, 1, seq, Timestamp(seq), settled, None)
+            .unwrap();
+        let projected = state(
+            &reg,
+            &lead.id,
+            vec![assistant(&source), settlement(&id), assistant("not-found")],
+        );
+        assert_eq!(
+            projected.blocks[0].link,
+            Some(ChatLeadLink {
+                id: id.clone(),
+                turn: seq as u32,
+                passive_text: Some(text.into()),
+                report_outcome: outcome,
+            })
+        );
+        assert_eq!(
+            projected.blocks[1].link,
+            Some(ChatLeadLink {
+                id,
+                turn: seq as u32,
+                passive_text: None,
+                report_outcome: outcome,
+            })
+        );
+        assert!(projected.blocks[2].link.is_none());
+        assert_eq!(projected.lead.unwrap().recent[0].reply.result.text, text);
+    }
+}
+
+#[test]
 fn explicit_local_intent_cannot_adopt_a_new_lead_receipt() {
     let (_dir, reg) = temp_registry();
     let director = root(&reg, "director");
@@ -512,6 +580,7 @@ fn exact_matches_and_recent_fallback_are_bounded_and_ambiguous_ids_do_not_link()
             id: DeliveryId(format!("{}/1/1", lead.id)),
             turn: 1,
             passive_text: Some("reply 1".into()),
+            report_outcome: None,
         })
     );
     assert_eq!(lead_state.recent.len(), MAX_CHAT_RECENT_LEAD_REPLIES);

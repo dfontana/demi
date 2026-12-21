@@ -1,0 +1,670 @@
+use demi_adapters::command::{HarnessCommand, SendMode};
+use demi_adapters::driver::{ReportWitness, Settlement};
+use demi_adapters::pi::{Decoded, PiCodec};
+use demi_protocol::acp::SessionUpdate;
+use demi_protocol::agent::ReportOutcome;
+use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
+use demi_protocol::delivery::TurnStatus;
+use demi_protocol::event::AgentEvent;
+use demi_protocol::ids::Timestamp;
+use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const EPOCH: &str = "report-fixture";
+const PROMPT: &str = "Finish integrating the patch";
+const FINISHED: &str = "Outcome: complete\nFixed the bug.";
+const CORRECTION: &str = "Restate your final answer now, without doing more work. Begin with exactly one first line: Outcome: complete, Outcome: chat, or Outcome: blocked. Use complete for a finished work report, chat for an ordinary reply, or blocked when work cannot finish. Follow that line with a nonempty answer. Do not claim unfinished work is complete.";
+
+fn out(c: &mut PiCodec, r: Value) -> Vec<Decoded> {
+    c.decode(r.to_string().as_bytes(), Timestamp(2))
+}
+
+fn set_status(key: &str, body: Value) -> Value {
+    json!({"type":"extension_ui_request","method":"setStatus","statusKey":key,"statusText":body.to_string()})
+}
+
+fn origin(c: &mut PiCodec, kind: &str, attempt: u32) {
+    assert!(
+        out(
+            c,
+            set_status(
+                "demi.project_origin.v1",
+                json!({"kind":kind,"epoch":EPOCH,"attempt":attempt})
+            )
+        )
+        .is_empty()
+    );
+}
+
+fn authority() -> ProjectAuthority {
+    ProjectAuthority {
+        lead_id: "lead".into(),
+        director_id: "director".into(),
+        revision: 7,
+        handler: ProjectHandler::Owner,
+    }
+}
+
+fn report_body(attempt: u32, text: &str) -> Value {
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    json!({"epoch":EPOCH,"attempt":attempt,"authority":authority(),"digest":digest})
+}
+
+fn report(c: &mut PiCodec, body: Value) {
+    assert!(out(c, set_status("demi.project_report.v1", body)).is_empty());
+}
+
+fn input(c: &mut PiCodec, text: &str) -> String {
+    submit(
+        c,
+        &HarnessCommand::Send {
+            text: text.into(),
+            mode: SendMode::FollowUp,
+            origin: Origin::Human,
+        },
+    )
+}
+
+fn submit(c: &mut PiCodec, command: &HarnessCommand) -> String {
+    let encoded = c.encode_with_responses(command).unwrap();
+    c.decode_input(encoded.lines[0].as_bytes(), Timestamp(1));
+    encoded.response_ids[0].clone()
+}
+
+fn opening(c: &mut PiCodec, attempt: u32, disposition: &str) -> Value {
+    let id = input(c, PROMPT);
+    begin(c, attempt, disposition, &id, PROMPT)
+}
+
+fn begin(c: &mut PiCodec, attempt: u32, disposition: &str, id: &str, text: &str) -> Value {
+    origin(c, "prepared", attempt);
+    out(
+        c,
+        json!({"type":"response","id":id,"command":"prompt","success":true,"data":{"disposition":disposition}}),
+    );
+    origin(c, "running", attempt);
+    start(c);
+    let user = json!({"role":"user","timestamp":attempt,"content":[{"type":"text","text":text}]});
+    out(c, json!({"type":"message_start","message":user}));
+    out(c, json!({"type":"message_end","message":user}));
+    user
+}
+
+fn ready() -> PiCodec {
+    let mut c = PiCodec::new("lead".into(), 4, "session", "/repo");
+    origin(&mut c, "ready", 0);
+    c
+}
+
+fn start(c: &mut PiCodec) {
+    out(c, json!({"type":"agent_start"}));
+    out(c, json!({"type":"turn_start"}));
+}
+
+fn stream(c: &mut PiCodec, timestamp: u64, stop: &str, blocks: &[&str]) -> Value {
+    let mut content = vec![json!({"type":"thinking","thinking":"not report text"})];
+    out(
+        c,
+        json!({"type":"message_start","message":{"role":"assistant","timestamp":timestamp,"content":[]}}),
+    );
+    for text in blocks {
+        out(
+            c,
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":text}}),
+        );
+        content.push(json!({"type":"text","text":text}));
+    }
+    let assistant =
+        json!({"role":"assistant","timestamp":timestamp,"content":content,"stopReason":stop});
+    out(c, json!({"type":"message_end","message":assistant}));
+    out(
+        c,
+        json!({"type":"turn_end","message":assistant,"toolResults":[]}),
+    );
+    assistant
+}
+
+fn manifest(c: &mut PiCodec, messages: &[Value], will_retry: bool) {
+    assert!(
+        out(
+            c,
+            json!({"type":"agent_end","messages":messages,"willRetry":will_retry})
+        )
+        .is_empty()
+    );
+}
+
+fn settle(c: &mut PiCodec, aborted: Option<bool>) -> Settlement {
+    let mut r = json!({"type":"agent_settled"});
+    if let Some(aborted) = aborted {
+        r["aborted"] = json!(aborted);
+    }
+    let settlements: Vec<_> = out(c, r)
+        .into_iter()
+        .filter_map(|output| match output {
+            Decoded::Settled(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let [settlement] = <[_; 1]>::try_from(settlements).unwrap();
+    settlement
+}
+
+#[test]
+fn exact_witnessed_text_is_unchanged_and_outcome_is_classified() {
+    for (blocks, outcome) in [
+        (
+            &["Outcome: complete\r", "", "Élan 🍵\n  "][..],
+            ReportOutcome::Complete,
+        ),
+        (&["Outcome: chat\nHere is the answer."], ReportOutcome::Chat),
+        (
+            &["Outcome: blocked", "Waiting for credentials."],
+            ReportOutcome::Blocked,
+        ),
+        (&["Outcome: complete", " \t"], ReportOutcome::Missing),
+        (
+            &[" Outcome: complete\nNot an exact header."],
+            ReportOutcome::Missing,
+        ),
+        (&[][..], ReportOutcome::Missing),
+    ] {
+        let mut c = ready();
+        let user = opening(&mut c, 1, "started");
+        let assistant = stream(&mut c, 101, "stop", blocks);
+        manifest(&mut c, &[user, assistant], false);
+        let expected = blocks.join("\n");
+        report(&mut c, report_body(1, &expected));
+        origin(&mut c, "settled", 1);
+        let settlement = settle(&mut c, Some(false));
+        assert_eq!(settlement.status, TurnStatus::Done);
+        assert_eq!(settlement.text, expected);
+        assert_eq!(settlement.source_message_id.as_deref(), Some("L4m2"));
+        assert_eq!(
+            settlement.report,
+            Some(ReportWitness {
+                authority: authority(),
+                outcome
+            })
+        );
+    }
+}
+
+fn correction(c: &mut PiCodec, content: &str) {
+    out(
+        c,
+        json!({"type":"entry_appended","entry":{"type":"custom_message","customType":"demi-project-report-correction","display":false,"content":content,"id":"draft"}}),
+    );
+}
+
+#[test]
+fn one_context_only_correction_stays_inside_the_original_settlement() {
+    for (scenario, expected) in [
+        ("corrected", Some(ReportOutcome::Complete)),
+        ("still missing", Some(ReportOutcome::Missing)),
+        ("changed reminder", None),
+        ("unmarked continuation", None),
+        ("second correction", None),
+        ("corrected a valid outcome", None),
+        ("extra user", None),
+        ("late input", None),
+        ("stale first marker", None),
+    ] {
+        let mut c = ready();
+        let user = opening(&mut c, 1, "started");
+        let first = if scenario == "corrected a valid outcome" {
+            FINISHED
+        } else {
+            "Unclassified reply"
+        };
+        let assistant = stream(&mut c, 101, "stop", &[first]);
+        manifest(&mut c, &[user.clone(), assistant], false);
+        match scenario {
+            "changed reminder" => correction(&mut c, "different text"),
+            "unmarked continuation" => {}
+            _ => correction(&mut c, CORRECTION),
+        }
+        start(&mut c);
+        let mut messages = vec![];
+        if scenario == "extra user" {
+            out(&mut c, json!({"type":"message_start","message":user}));
+            out(&mut c, json!({"type":"message_end","message":user}));
+            messages.push(user);
+        }
+        if scenario == "second correction" {
+            let intermediate = stream(&mut c, 102, "stop", &["Still malformed"]);
+            manifest(&mut c, &[intermediate], false);
+            correction(&mut c, CORRECTION);
+            start(&mut c);
+        }
+        let final_text = if scenario == "still missing" {
+            "No header again"
+        } else {
+            FINISHED
+        };
+        messages.push(stream(&mut c, 103, "stop", &[final_text]));
+        manifest(&mut c, &messages, false);
+        let marked_text = if scenario == "stale first marker" {
+            first
+        } else {
+            final_text
+        };
+        report(&mut c, report_body(1, marked_text));
+        if scenario == "late input" {
+            input(&mut c, "Stop, new instructions");
+        }
+        origin(&mut c, "settled", 1);
+        let settlement = settle(&mut c, Some(false));
+        assert_eq!(settlement.text, final_text, "{scenario}");
+        assert_eq!(settlement.status, TurnStatus::Done, "{scenario}");
+        assert_eq!(
+            settlement.report.map(|report| report.outcome),
+            expected,
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
+fn marker_must_bind_the_intact_successful_current_run() {
+    for scenario in [
+        "queued opening",
+        "previous attempt",
+        "changed epoch",
+        "wrong lead",
+        "lead is director",
+        "empty director",
+        "wrong digest",
+        "duplicate",
+        "malformed",
+        "missing",
+        "late marker",
+        "late input",
+        "missing origin settle",
+        "history gap",
+        "oversized",
+        "changed manifest",
+        "retry",
+        "length stop",
+        "provider error",
+        "aborted",
+        "missing aborted flag",
+    ] {
+        let mut c = ready();
+        let user = opening(
+            &mut c,
+            1,
+            if scenario == "queued opening" {
+                "queued"
+            } else {
+                "started"
+            },
+        );
+        let stop = match scenario {
+            "length stop" => "length",
+            "provider error" => "error",
+            _ => "stop",
+        };
+        let mut assistant = stream(&mut c, 101, stop, &[FINISHED]);
+        if scenario == "changed manifest" {
+            // Same concatenated text, but different blocks and display text.
+            assistant["content"] = json!([
+                {"type":"text","text":"Outcome: complete\n"},
+                {"type":"text","text":"Fixed the bug."}
+            ]);
+        }
+        manifest(&mut c, &[user, assistant], scenario == "retry");
+        let mut body = report_body(1, FINISHED);
+        match scenario {
+            "previous attempt" => body["attempt"] = json!(0),
+            "changed epoch" => body["epoch"] = json!("previous-epoch"),
+            "wrong lead" => body["authority"]["leadId"] = json!("not-lead"),
+            "lead is director" => body["authority"]["directorId"] = json!("lead"),
+            "empty director" => body["authority"]["directorId"] = json!(""),
+            "wrong digest" => body["digest"] = json!("bad-digest"),
+            "malformed" => body["authority"]["revision"] = json!("7"),
+            "late marker" => origin(&mut c, "settled", 1),
+            _ => {}
+        }
+        if scenario != "missing" {
+            report(&mut c, body.clone());
+        }
+        match scenario {
+            "duplicate" => report(&mut c, body),
+            "late input" => {
+                input(&mut c, PROMPT);
+            }
+            "history gap" => c.history_gap(),
+            "oversized" => {
+                c.decode_oversized(br#"{"type":"agent_end""#, 9_000_000, Timestamp(2));
+            }
+            _ => {}
+        }
+        if !matches!(scenario, "late marker" | "missing origin settle") {
+            origin(&mut c, "settled", 1);
+        }
+        let aborted = match scenario {
+            "aborted" => Some(true),
+            "missing aborted flag" => None,
+            _ => Some(false),
+        };
+        let settlement = settle(&mut c, aborted);
+        assert_eq!(settlement.text, FINISHED, "{scenario}");
+        assert_eq!(settlement.report, None, "{scenario}");
+        let legacy = match scenario {
+            "aborted" => TurnStatus::Aborted,
+            "provider error" => TurnStatus::Error,
+            _ => TurnStatus::Done,
+        };
+        assert_eq!(settlement.status, legacy, "{scenario}");
+    }
+}
+
+#[test]
+fn pushed_child_result_can_start_an_integration_report_without_losing_reply_provenance() {
+    let mut c = ready();
+    let child = ProjectResultProvenance {
+        root_id: "lead".into(),
+        lead_id: "child".into(),
+    };
+    let text = "<agent-result>Patch ready</agent-result>";
+    let id = submit(
+        &mut c,
+        &HarnessCommand::DeliverProjectResult {
+            text: text.into(),
+            provenance: child.clone(),
+        },
+    );
+    let user = begin(&mut c, 1, "started", &id, text);
+    let assistant = stream(&mut c, 101, "stop", &[FINISHED]);
+    manifest(&mut c, &[user, assistant], false);
+    report(&mut c, report_body(1, FINISHED));
+    origin(&mut c, "settled", 1);
+    let output = out(&mut c, json!({"type":"agent_settled","aborted":false}));
+    assert!(
+        output
+            .iter()
+            .any(|record| matches!(record, Decoded::Settled(s) if
+                s.report.as_ref().map(|report| report.outcome) == Some(ReportOutcome::Complete)
+            ))
+    );
+    assert!(output.iter().any(|record| matches!(record,
+        Decoded::Event(AgentEvent::Update(SessionUpdate::AgentMessageChunk(chunk))) if
+        DemiMeta::read(chunk.meta.as_ref()).project_reply_to.is_some_and(|context|
+            context.project == child && context.source_id == "L4u1"
+        )
+    )));
+}
+
+#[test]
+fn report_can_follow_a_completed_result_tool_turn() {
+    let mut c = ready();
+    let user = opening(&mut c, 1, "started");
+    let tool = json!({"role":"assistant","timestamp":101,"stopReason":"toolUse","content":[
+        {"type":"toolCall","id":"child-read","name":"result","arguments":{}}
+    ]});
+    let result = json!({"role":"toolResult","timestamp":102,"toolCallId":"child-read","toolName":"result","content":[
+        {"type":"text","text":"Child patch is ready"}
+    ]});
+    for message in [&tool, &result] {
+        out(&mut c, json!({"type":"message_start","message":message}));
+        out(&mut c, json!({"type":"message_end","message":message}));
+    }
+    out(
+        &mut c,
+        json!({"type":"turn_end","message":tool,"toolResults":[result]}),
+    );
+    out(&mut c, json!({"type":"turn_start"}));
+    let assistant = stream(&mut c, 103, "stop", &[FINISHED]);
+    manifest(&mut c, &[user, tool, result, assistant], false);
+    report(&mut c, report_body(1, FINISHED));
+    origin(&mut c, "settled", 1);
+    assert_eq!(
+        settle(&mut c, Some(false)).report.unwrap().outcome,
+        ReportOutcome::Complete
+    );
+}
+
+fn dialog_turn(c: &mut PiCodec, dialogs: impl FnOnce(&mut PiCodec)) -> [Value; 2] {
+    let tool = json!({"role":"assistant","timestamp":101,"stopReason":"toolUse","content":[
+        {"type":"toolCall","id":"call","name":"ask_user_question","arguments":{}}
+    ]});
+    let result = json!({"role":"toolResult","timestamp":102,"toolCallId":"call","toolName":"ask_user_question","content":[]});
+    out(c, json!({"type":"message_start","message":tool}));
+    out(c, json!({"type":"message_end","message":tool}));
+    out(
+        c,
+        json!({"type":"tool_execution_start","toolCallId":"call","toolName":"ask_user_question","args":{}}),
+    );
+    dialogs(c);
+    out(
+        c,
+        json!({"type":"tool_execution_end","toolCallId":"call","toolName":"ask_user_question","isError":false,"result":{"content":[]}}),
+    );
+    out(c, json!({"type":"message_start","message":result}));
+    out(c, json!({"type":"message_end","message":result}));
+    out(
+        c,
+        json!({"type":"turn_end","message":tool,"toolResults":[result]}),
+    );
+    out(c, json!({"type":"turn_start"}));
+    [tool, result]
+}
+
+fn dialog_response(c: &mut PiCodec, record: Value) -> Vec<AgentEvent> {
+    c.decode_input(record.to_string().as_bytes(), Timestamp(3))
+}
+
+#[test]
+fn resolved_native_dialog_allows_a_report_with_or_without_correction() {
+    for corrected in [false, true] {
+        let mut c = ready();
+        let user = opening(&mut c, 1, "started");
+        let [tool, result] = dialog_turn(&mut c, |c| {
+            out(
+                c,
+                json!({"type":"extension_ui_request","id":"permission","method":"confirm","title":"Proceed?","message":"Apply the inspected patch."}),
+            );
+            let closed = dialog_response(
+                c,
+                json!({"type":"extension_ui_response","id":"permission","confirmed":true}),
+            );
+            assert!(
+                closed
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::InteractionClose { .. }))
+            );
+            out(
+                c,
+                json!({"type":"extension_ui_request","id":"choice","method":"select","title":"Which?","options":["A","B"]}),
+            );
+            dialog_response(
+                c,
+                json!({"type":"extension_ui_response","id":"choice","value":"A"}),
+            );
+            out(
+                c,
+                json!({"type":"extension_ui_request","id":"text","method":"input","title":"A name?","placeholder":"name"}),
+            );
+            dialog_response(
+                c,
+                json!({"type":"extension_ui_response","id":"text","value":"Lily"}),
+            );
+            assert_eq!(c.open_dialogs().count(), 0);
+        });
+        let first = stream(
+            &mut c,
+            103,
+            "stop",
+            &[if corrected {
+                "Malformed answer"
+            } else {
+                FINISHED
+            }],
+        );
+        manifest(&mut c, &[user, tool, result, first], false);
+        if corrected {
+            correction(&mut c, CORRECTION);
+            start(&mut c);
+            let answer = stream(&mut c, 104, "stop", &[FINISHED]);
+            manifest(&mut c, &[answer], false);
+        }
+        report(&mut c, report_body(1, FINISHED));
+        origin(&mut c, "settled", 1);
+        let settlement = settle(&mut c, Some(false));
+        assert_eq!(settlement.text, FINISHED);
+        assert_eq!(settlement.report.unwrap().outcome, ReportOutcome::Complete);
+    }
+}
+
+#[test]
+fn uncertain_dialog_activity_never_qualifies_a_report() {
+    for scenario in [
+        "unknown UI",
+        "invalid request",
+        "wrong id",
+        "wrong type",
+        "wrong option",
+        "ambiguous response",
+        "duplicate request",
+        "duplicate answer",
+        "reused id",
+        "unresolved",
+        "expired",
+    ] {
+        let mut c = ready();
+        let user = opening(&mut c, 1, "started");
+        let [tool, result] = dialog_turn(&mut c, |c| {
+            let mut request = json!({"type":"extension_ui_request","id":"q","method":"select","title":"Which?","options":["A","B"]});
+            match scenario {
+                "unknown UI" => request = set_status("arbitrary.extension", json!("not a dialog")),
+                "invalid request" => request["options"] = json!(["A", false]),
+                "expired" => request["timeout"] = json!(1),
+                _ => {}
+            }
+            out(c, request.clone());
+            if scenario == "duplicate request" {
+                out(c, request.clone());
+            }
+            let mut response = json!({"type":"extension_ui_response","id":"q","value":"A"});
+            match scenario {
+                "wrong id" => response["id"] = json!("other"),
+                "wrong type" => response["value"] = json!(true),
+                "wrong option" => response["value"] = json!("C"),
+                "ambiguous response" => response["cancelled"] = json!(true),
+                _ => {}
+            }
+            if scenario != "unresolved" {
+                dialog_response(c, response.clone());
+            }
+            if scenario == "reused id" {
+                out(c, request);
+            }
+            if matches!(scenario, "duplicate answer" | "reused id") {
+                dialog_response(c, response);
+            }
+        });
+        let final_reply = stream(&mut c, 103, "stop", &[FINISHED]);
+        manifest(&mut c, &[user, tool, result, final_reply], false);
+        report(&mut c, report_body(1, FINISHED));
+        origin(&mut c, "settled", 1);
+        let settlement = settle(&mut c, Some(false));
+        assert_eq!(settlement.text, FINISHED, "{scenario}");
+        assert_eq!(settlement.status, TurnStatus::Done, "{scenario}");
+        assert_eq!(settlement.report, None, "{scenario}");
+    }
+}
+
+#[test]
+fn intact_empty_failed_correction_preserves_only_the_original_raw_answer() {
+    for scenario in [
+        "error",
+        "owner interrupt",
+        "partial error",
+        "competing input",
+        "unverified correction",
+        "retry",
+        "failed stop but done",
+    ] {
+        let mut c = ready();
+        let user = opening(&mut c, 1, "started");
+        let original = "The work is finished, but this answer is missing the report header.";
+        let first = stream(&mut c, 101, "stop", &[original]);
+        manifest(&mut c, &[user, first], false);
+        let prompt = if scenario == "unverified correction" {
+            "Untrusted continuation"
+        } else {
+            CORRECTION
+        };
+        correction(&mut c, prompt);
+        start(&mut c);
+        let aborted = scenario == "owner interrupt";
+        if aborted {
+            let interrupt = c.encode_with_responses(&HarnessCommand::Interrupt).unwrap();
+            for line in interrupt.lines {
+                c.decode_input(line.as_bytes(), Timestamp(3));
+                let command: Value = serde_json::from_str(&line).unwrap();
+                out(
+                    &mut c,
+                    json!({"type":"response","command":command["type"],"id":command["id"],"success":true}),
+                );
+            }
+        }
+        if scenario == "competing input" {
+            input(&mut c, "A competing request");
+        }
+        let stop = if aborted || scenario == "failed stop but done" {
+            "aborted"
+        } else {
+            "error"
+        };
+        let failed_text = if scenario == "partial error" {
+            "Keep this partial correction."
+        } else {
+            ""
+        };
+        let failed = stream(&mut c, 102, stop, &[failed_text]);
+        manifest(&mut c, &[failed], scenario == "retry");
+        origin(&mut c, "settled", 1);
+        let settlement = settle(&mut c, Some(aborted));
+        let fallback = matches!(scenario, "error" | "owner interrupt");
+        assert_eq!(
+            settlement.text,
+            if fallback { original } else { failed_text },
+            "{scenario}"
+        );
+        assert_eq!(
+            settlement.source_message_id.as_deref(),
+            Some(if fallback { "L4m2" } else { "L4m3" }),
+            "{scenario}"
+        );
+        assert_eq!(settlement.report, None, "{scenario}");
+        assert_eq!(
+            settlement.status,
+            match scenario {
+                "owner interrupt" => TurnStatus::Aborted,
+                "failed stop but done" => TurnStatus::Done,
+                _ => TurnStatus::Error,
+            },
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
+fn same_reply_text_cannot_reuse_a_report_marker_from_the_preceding_run() {
+    let mut c = ready();
+    for attempt in 1..=3 {
+        let user = opening(&mut c, attempt, "started");
+        let assistant = stream(&mut c, 101, "stop", &[FINISHED]);
+        manifest(&mut c, &[user, assistant], false);
+        report(
+            &mut c,
+            report_body(if attempt == 2 { 1 } else { attempt }, FINISHED),
+        );
+        origin(&mut c, "settled", attempt);
+        let settlement = settle(&mut c, Some(false));
+        assert_eq!(settlement.report.is_some(), attempt != 2);
+    }
+}

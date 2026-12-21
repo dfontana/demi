@@ -48,9 +48,10 @@ struct Reply {
     text_blocks: [u8; 32],
 }
 
-struct TerminalText {
-    stream: [u8; 32],
-    blocks: [u8; 32],
+pub(super) struct TerminalText {
+    pub(super) stream: [u8; 32],
+    pub(super) blocks: [u8; 32],
+    nonempty: bool,
 }
 
 impl ProjectReply {
@@ -131,7 +132,7 @@ impl ProjectReply {
                 match message["stopReason"].as_str()? {
                     "toolUse" => Phase::Open,
                     "stop" => {
-                        let terminal = terminal_text(message)?;
+                        let terminal = nonempty_terminal_text(message)?;
                         let observed: [u8; 32] = text.finalize().into();
                         if observed != terminal.stream {
                             return None;
@@ -189,14 +190,24 @@ impl ProjectReply {
     }
 }
 
-fn fingerprint(msg: &Value) -> [u8; 32] {
+pub(super) fn fingerprint(msg: &Value) -> [u8; 32] {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, msg).expect("writing JSON into SHA-256 cannot fail");
     hash.finalize().into()
 }
 
-fn terminal_text(message: &Value) -> Option<TerminalText> {
-    if message["role"] != "assistant" || message["stopReason"] != "stop" {
+fn nonempty_terminal_text(message: &Value) -> Option<TerminalText> {
+    terminal_text(message).filter(|text| text.nonempty)
+}
+
+pub(super) fn terminal_text(message: &Value) -> Option<TerminalText> {
+    (message["stopReason"] == "stop")
+        .then(|| assistant_text(message))
+        .flatten()
+}
+
+pub(super) fn assistant_text(message: &Value) -> Option<TerminalText> {
+    if message["role"] != "assistant" {
         return None;
     }
     let mut stream = Sha256::new();
@@ -218,9 +229,10 @@ fn terminal_text(message: &Value) -> Option<TerminalText> {
             _ => return None,
         }
     }
-    nonempty.then(|| TerminalText {
+    Some(TerminalText {
         stream: stream.finalize().into(),
         blocks: blocks.finalize().into(),
+        nonempty,
     })
 }
 
@@ -244,13 +256,13 @@ fn verify_manifest(
     };
     if fingerprint(user) != opening
         || assistant["timestamp"].as_u64() != Some(final_reply.timestamp)
-        || terminal_text(assistant)?.blocks != final_reply.text_blocks
+        || nonempty_terminal_text(assistant)?.blocks != final_reply.text_blocks
     {
         return None;
     }
     match (source, wait) {
-        (Some(source), None) if tool_turns(intermediate, None) => Some(source),
-        (None, Some(wait)) if tool_turns(intermediate, Some(&wait)) => {
+        (Some(source), None) if reply_tool_turns(intermediate, None) => Some(source),
+        (None, Some(wait)) if reply_tool_turns(intermediate, Some(&wait)) => {
             Some(ReplySource::Project(wait.context))
         }
         _ => None,
@@ -264,7 +276,20 @@ fn tool_calls(message: &Value) -> Option<impl Iterator<Item = &Value>> {
         .map(|blocks| blocks.iter().filter(|block| block["type"] == "toolCall"))
 }
 
-fn tool_turns(mut messages: &[Value], mut wait: Option<&Wait>) -> bool {
+pub(super) fn report_tool_turns(messages: &[Value]) -> bool {
+    // A report isn't a reply *to* one source: leads can read child results.
+    tool_turns(messages, None, |_| true)
+}
+
+fn reply_tool_turns(messages: &[Value], wait: Option<&Wait>) -> bool {
+    tool_turns(messages, wait, |name| !matches!(name, WAIT | "result"))
+}
+
+fn tool_turns(
+    mut messages: &[Value],
+    mut wait: Option<&Wait>,
+    allowed: impl Fn(&str) -> bool,
+) -> bool {
     while let Some((assistant, rest)) = messages.split_first() {
         if let Some(witness) = wait
             && let Some((result, more)) = rest.split_first()
@@ -284,7 +309,7 @@ fn tool_turns(mut messages: &[Value], mut wait: Option<&Wait>) -> bool {
             };
             if id.is_empty()
                 || name.is_empty()
-                || matches!(name, WAIT | "result")
+                || !allowed(name)
                 || expected.insert(id, name).is_some()
             {
                 return false;

@@ -344,6 +344,54 @@ pub struct Diffstat {
     pub removed: u32,
 }
 
+/// A verified disposition of one eligible project lead reply. Only `Complete`
+/// supplies positive completion evidence. Never infer one from idle or Done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ReportOutcome {
+    Complete,
+    Chat,
+    Blocked,
+    Missing,
+}
+
+impl ReportOutcome {
+    fn header(self) -> Option<&'static str> {
+        match self {
+            Self::Complete => Some("Outcome: complete"),
+            Self::Chat => Some("Outcome: chat"),
+            Self::Blocked => Some("Outcome: blocked"),
+            Self::Missing => None,
+        }
+    }
+
+    /// Remove only the marker already verified for this exact assistant
+    /// source. Unlike settlement text, streamed transcript chunks may omit
+    /// the separator between two adjacent text blocks. Never use for parsing.
+    pub fn verified_display_body(self, text: &str) -> Option<&str> {
+        let tail = text.strip_prefix(self.header()?)?;
+        let tail = tail.strip_prefix('\r').unwrap_or(tail);
+        let body = tail.strip_prefix('\n').unwrap_or(tail);
+        (!body.trim().is_empty()).then_some(body)
+    }
+
+    /// Parse the exact first line of a *witnessed* terminal reply, never prose
+    /// in general. Keep the original text when the envelope is malformed.
+    pub fn parse(text: &str) -> (Self, &str) {
+        let Some((line, body)) = text
+            .split_once('\n')
+            .filter(|(_, body)| !body.trim().is_empty())
+        else {
+            return (Self::Missing, text);
+        };
+        let header = line.strip_suffix('\r').unwrap_or(line);
+        [Self::Complete, Self::Chat, Self::Blocked]
+            .into_iter()
+            .find(|outcome| outcome.header() == Some(header))
+            .map_or((Self::Missing, text), |outcome| (outcome, body))
+    }
+}
+
 /// A historical turn settlement for this row's producer, not current activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -351,6 +399,9 @@ pub struct SettledTurnSummary {
     /// The agent's settled turns, counted from 1.
     pub turn: u32,
     pub status: TurnStatus,
+    /// Absent for legacy results and runs without verified report evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_outcome: Option<ReportOutcome>,
 }
 
 /// One row of the agent tree.

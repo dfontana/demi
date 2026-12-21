@@ -74,6 +74,7 @@ methods! {
     DIRECTOR_TOPIC_LINK: "director.topicLink", DirectorTopicLinkParams => DirectorTopic;
     PROJECT_UPDATE_CHECKPOINTS: "project.updateCheckpoints", ProjectUpdatesParams => Vec<ProjectUpdate>;
     PROJECT_ACK_UPDATES: "project.ackUpdates", AckUpdatesParams => Vec<ObservedUpdate>;
+    PROJECT_REPORT: "project.report", AckUpdatesParams => LeadReplyHistoryPage;
     CHAT_STATE: "chat.state", ChatStateParams => ChatState;
     CHAT_STATE_V2: "chat.stateV2", ChatStateParams => ChatStateV2;
     CHAT_SET_PRESENTATION: "chat.setPresentation", SetChatPresentationParams => Empty;
@@ -116,6 +117,7 @@ methods! {
     BRIDGE_PANEL_SETTLE: "bridge.panelSettle", BridgePanelSettle => Empty;
     BRIDGE_ACK: "bridge.ack", BridgeAckParams => Empty;
     BRIDGE_MODEL_SCOPE_REPLY: "bridge.modelScopeReply", ModelScopeReply => Empty;
+    BRIDGE_REPORT_CHECK: "bridge.reportCheck", ReportCheckParams => Option<ReportCheck>;
     MCP_CATALOG: "mcp.catalog", McpCatalogParams => Vec<McpCatalogEntry>;
     BOARDS_THREADS: "boards.threads", BoardThreadsParams => BoardPage<BoardThreadSummary>;
     BOARDS_THREAD: "boards.thread", BoardThreadParams => BoardThreadPage;

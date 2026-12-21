@@ -1,5 +1,5 @@
-//! Updates are an independent lane: the daemon indexes changes since its
-//! checkpoint, while the UI acknowledges only canonical IDs actually painted.
+//! The daemon indexes finished reports after each project's checkpoint.
+//! Only a painted exact excerpt arms an acknowledgment.
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use demi_protocol::ids::{AgentId, DeliveryId, Timestamp};
 use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage};
 use demi_protocol::topics::{
-    AckUpdatesParams, MAX_UPDATE_ACK_BATCH, ObservedUpdate, ProjectUpdate, ProjectUpdatesParams,
+    AckUpdatesParams, ObservedUpdate, ProjectUpdate, ProjectUpdatesParams,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -18,26 +18,33 @@ use unicode_width::UnicodeWidthChar;
 
 use super::{Action, App, Page, Row, RowId};
 use crate::app::host::{DeskRead, DeskReadResult, DeskWrite};
-use crate::app::message::Severity;
-use crate::app::{InputOwner, Link, OperationError, OperationResult, take_rows};
+use crate::app::{Focus, InputOwner, Link, OperationError, OperationResult};
 use crate::worker::Work;
+
+type ExcerptKey = (AgentId, AgentId, DeliveryId);
 
 #[derive(Default)]
 pub(super) struct Updates {
     cached: HashMap<AgentId, Result<Vec<ProjectUpdate>, String>>,
     due: BTreeSet<AgentId>,
-    excerpt_due: BTreeSet<(AgentId, AgentId, DeliveryId)>,
-    excerpts: HashMap<(AgentId, DeliveryId), Result<ExcerptContent, String>>,
+    excerpt_due: BTreeSet<ExcerptKey>,
+    excerpts: HashMap<ExcerptKey, Result<ExcerptContent, String>>,
     rendered_excerpt: Option<ExcerptLayout>,
-    detail: Option<ProjectUpdate>,
-    advance: Option<AfterAck>,
-    last_ack_press: [Option<Instant>; 2],
+    detail: Option<OpenReport>,
+    advance: Option<Advance>,
+    last_ack_press: Option<Instant>,
+    last_lead_press: Option<Instant>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct ExcerptContent {
     text: String,
     truncated: bool,
+}
+
+struct OpenReport {
+    update: ProjectUpdate,
+    acknowledged: bool,
 }
 
 struct ExcerptLayout {
@@ -48,35 +55,12 @@ struct ExcerptLayout {
     lines: Vec<Line<'static>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AckKind {
-    Selected,
-    Visible,
-}
-
 // A legacy terminal sends identical bytes for a tap and for a held key.
 // A real release immediately re-arms; otherwise require quiet between bursts.
 const LEGACY_ACK_QUIET: Duration = Duration::from_secs(1);
 
-impl AckKind {
-    fn label(self, compact: bool) -> &'static str {
-        match (self, compact) {
-            (Self::Selected, false) => "a ack one",
-            (Self::Selected, true) => "a one",
-            (Self::Visible, false) => "b ack visible",
-            (Self::Visible, true) => "b visible",
-        }
-    }
-}
-
-enum AfterAck {
-    Visible,
-    Selected(Advance),
-}
-
 struct Advance {
-    page: Page,
-    row: RowId,
+    report: ObservedUpdate,
     settled_at: Timestamp,
 }
 
@@ -86,14 +70,12 @@ impl Updates {
     }
 }
 
-fn observed(row: &RowId) -> Option<ObservedUpdate> {
-    let RowId::Progress(lead_id, delivery_id) = row else {
-        return None;
-    };
-    Some(ObservedUpdate {
-        lead_id: lead_id.clone(),
-        delivery_id: delivery_id.clone(),
-    })
+fn excerpt_key(update: &ProjectUpdate) -> ExcerptKey {
+    (
+        update.scope.director_id.clone(),
+        update.scope.lead_id.clone(),
+        update.latest.clone(),
+    )
 }
 
 fn visible_excerpt_glyph(line: &Line<'_>) -> bool {
@@ -158,12 +140,8 @@ impl App {
         let update = self
             .visible_project_updates()
             .find(|u| &u.scope.lead_id == lead)?;
-        let prefix = format!("Lead reply · turn {}", update.turn);
-        let text = self
-            .desk
-            .update
-            .excerpts
-            .get(&(lead.clone(), update.latest.clone()));
+        let prefix = format!("Report · turn {}", update.turn);
+        let text = self.desk.update.excerpts.get(&excerpt_key(update));
         Some(match text.and_then(|r| r.as_ref().ok()) {
             Some(text) => format!("{prefix} · {}", super::preview_line(&text.text)),
             None => prefix,
@@ -171,42 +149,35 @@ impl App {
     }
 
     pub(super) fn desk_updates_rows(&self) -> Vec<Row> {
-        let Some(root) = &self.desk.root else {
-            return Vec::new();
-        };
-        let mut rows = self.desk_requests(root, None);
-        for update in self.visible_project_updates() {
-            let lead = &update.scope.lead_id;
-            let result = self
-                .desk
-                .update
-                .excerpts
-                .get(&(lead.clone(), update.latest.clone()));
-            let excerpt = match result {
-                Some(Ok(text)) => {
-                    let line = super::preview_line(&text.text);
-                    if line.is_empty() {
-                        "Lead settled without text".into()
-                    } else {
-                        line
+        self.visible_project_updates()
+            .map(|update| {
+                let lead = &update.scope.lead_id;
+                let result = self.desk.update.excerpts.get(&excerpt_key(update));
+                let excerpt = match result {
+                    Some(Ok(text)) => {
+                        let line = super::preview_line(&text.text);
+                        if line.is_empty() {
+                            "No visible excerpt".into()
+                        } else {
+                            line
+                        }
                     }
-                }
-                Some(Err(_)) => "Canonical reply excerpt unavailable".into(),
-                None => "Loading canonical reply…".into(),
-            };
-            rows.push(Row::new(
-                RowId::Progress(lead.clone(), update.latest.clone()),
-                self.desk_agent_label(lead, 24),
-                format!("Progress · turn {}", update.turn),
-                excerpt,
-            ));
-        }
-        rows
+                    Some(Err(_)) => "Report excerpt unavailable.".into(),
+                    None => "Loading report…".into(),
+                };
+                Row::new(
+                    RowId::Report(lead.clone(), update.latest.clone()),
+                    self.desk_agent_label(lead, 24),
+                    format!("Turn {}", update.turn),
+                    excerpt,
+                )
+            })
+            .collect()
     }
 
     pub(super) fn desk_updates_empty(&self) -> &'static str {
         if self.link.state != Link::Up {
-            return "Offline · Updates checkpoint not available.";
+            return "Offline · Reports unavailable.";
         }
         match self
             .desk
@@ -214,9 +185,9 @@ impl App {
             .as_ref()
             .and_then(|root| self.desk.update.cached.get(root))
         {
-            None => "Loading progress and checkpoint…",
-            Some(Err(_)) => "Updates unavailable. Reopen Updates to refresh.",
-            Some(Ok(_)) => "No new progress or pending decisions.",
+            None => "Checking for reports…",
+            Some(Err(_)) => "Updates unavailable. Reopen to refresh.",
+            Some(Ok(_)) => "No new reports.",
         }
     }
 
@@ -242,7 +213,15 @@ impl App {
         root: AgentId,
         result: Result<Vec<ProjectUpdate>, String>,
     ) {
-        if self.link.state != Link::Up || !self.director_roots().iter().any(|row| row.id == root) {
+        if self.link.state != Link::Up {
+            return;
+        }
+        let roots = self
+            .director_roots()
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<BTreeSet<_>>();
+        if !roots.contains(&root) {
             return;
         }
         // A refresh can discard or replace the loaded source for this detail.
@@ -261,24 +240,23 @@ impl App {
         });
         if let Ok(rows) = &result {
             let page = self.desk.page().cloned();
-            self.desk.update.excerpts.retain(|(lead, id), _| {
-                rows.iter().any(|row| row.scope.lead_id == *lead && row.latest == *id)
-                    || matches!(page.as_ref(), Some(Page::Progress(project, reply)) if lead == project && id == reply)
-            });
-            if self.desk.page() == Some(&Page::Updates) && self.desk.root.as_ref() == Some(&root) {
+            let open_here = self.desk.root.as_ref() == Some(&root);
+            let keep = |(director, lead, id): &ExcerptKey| {
+                roots.contains(director)
+                    && (director != &root
+                        || rows
+                            .iter()
+                            .any(|row| row.scope.lead_id == *lead && row.latest == *id)
+                        || (open_here
+                            && matches!(page.as_ref(), Some(Page::Report(project, reply)) if lead == project && id == reply)))
+            };
+            self.desk.update.excerpts.retain(|key, _| keep(key));
+            self.desk.update.excerpt_due.retain(keep);
+            if open_here && page == Some(Page::Updates) {
                 for row in rows {
-                    let lead = &row.scope.lead_id;
-                    if !self
-                        .desk
-                        .update
-                        .excerpts
-                        .contains_key(&(lead.clone(), row.latest.clone()))
-                    {
-                        self.desk.update.excerpt_due.insert((
-                            root.clone(),
-                            lead.clone(),
-                            row.latest.clone(),
-                        ));
+                    let key = excerpt_key(row);
+                    if !self.desk.update.excerpts.contains_key(&key) {
+                        self.desk.update.excerpt_due.insert(key);
                     }
                 }
             }
@@ -311,16 +289,16 @@ impl App {
                         truncated: reply.truncated,
                     }
                 })
-                .ok_or_else(|| "Exact reply is no longer in the latest history page".into())
+                .ok_or_else(|| "Exact report was not returned".into())
         });
-        let key = (params.lead_id, id);
+        let key = (params.root_id, params.lead_id, id);
         let changed = self.desk.update.excerpts.get(&key) != Some(&result);
         if self
             .desk
             .update
             .rendered_excerpt
             .as_ref()
-            .is_some_and(|layout| layout.lead == key.0 && layout.id == key.1)
+            .is_some_and(|layout| layout.lead == key.1 && layout.id == key.2)
         {
             self.desk.update.rendered_excerpt = None;
         }
@@ -331,7 +309,7 @@ impl App {
     }
 
     pub(in crate::app) fn desk_on_updates(&self) -> bool {
-        matches!(self.desk.page(), Some(Page::Updates | Page::Progress(_, _)))
+        matches!(self.desk.page(), Some(Page::Updates | Page::Report(_, _)))
     }
 
     pub(in crate::app) fn desk_updates_help(
@@ -344,24 +322,19 @@ impl App {
             Page::Updates => Some((
                 "Updates",
                 &[
-                    ("j k", "Select a row"),
-                    ("Enter", "Open selected row"),
-                    ("s", "Open progress excerpt"),
-                    ("a", "Ack selected progress and advance"),
-                    ("b", "Ack visible progress only"),
+                    ("j k", "Select a report"),
+                    ("Enter / s", "Open report excerpt"),
                     ("Esc", "Back"),
                 ],
             )),
-            Page::Progress(lead, id) => {
+            Page::Report(lead, id) => {
                 const DETAIL_KEYS: &[(&str, &str)] = &[
-                    ("a", "Ack if footer shows a"),
+                    ("a", "Acknowledge if shown"),
                     ("j k", "Scroll excerpt"),
-                    ("l", "View lead chat"),
+                    ("l", "Open lead; ack if shown"),
                     ("Esc", "Back to Updates"),
                 ];
-                // Help owns input now; it cannot use the cleared footer hits
-                // as evidence. Omit `a` without a rendered body for this reply
-                // and defer to the current footer for viewport eligibility.
+                // Help owns input now; defer to the footer for viewport eligibility.
                 let no_body = self
                     .desk
                     .update
@@ -370,7 +343,7 @@ impl App {
                     .is_none_or(|layout| {
                         layout.lead != *lead || layout.id != *id || layout.content_rows == 0
                     });
-                Some(("Progress excerpt", &DETAIL_KEYS[usize::from(no_body)..]))
+                Some(("Report excerpt", &DETAIL_KEYS[usize::from(no_body)..]))
             }
             _ => None,
         }
@@ -380,7 +353,7 @@ impl App {
         self.desk_on_updates() && self.input_owner() == InputOwner::Desk
     }
 
-    fn desk_ack_context(&self) -> bool {
+    fn desk_report_context(&self) -> bool {
         self.visible
             && !self.terminal_blurred
             && self.link.state == Link::Up
@@ -405,16 +378,16 @@ impl App {
         {
             self.desk.press = None;
         }
-        self.desk
-            .hits
-            .retain(|hit| !matches!(hit.action, Action::Acknowledge(..)));
-        if !self.desk_ack_context() {
+        let report_action =
+            |action: &Action| matches!(action, Action::Acknowledge(_) | Action::ReportLead { .. });
+        self.desk.hits.retain(|hit| !report_action(&hit.action));
+        if !self.desk_report_context() {
             self.desk.update.cancel_advance();
             if self
                 .desk
                 .press
                 .as_ref()
-                .is_some_and(|hit| matches!(hit.action, Action::Acknowledge(..)))
+                .is_some_and(|hit| report_action(&hit.action))
             {
                 self.desk.press = None;
             }
@@ -428,199 +401,172 @@ impl App {
         page: &Page,
         excerpt_painted: bool,
     ) {
-        if let Some(director_id) = self.desk.root.clone()
-            && self.desk_ack_context()
-            && !self.mutation_pending()
-        {
-            let (one, batch) = match page {
-                Page::Updates => {
-                    let mut rows = self.desk.hits.iter().filter_map(|hit| match &hit.action {
-                        Action::Row(row) => observed(row),
-                        _ => None,
-                    });
-                    let batch = rows.by_ref().take(MAX_UPDATE_ACK_BATCH).collect::<Vec<_>>();
-                    let one =
-                        self.desk.selected().and_then(observed).filter(|item| {
-                            batch.contains(item) || rows.any(|other| &other == item)
-                        });
-                    (one, batch)
-                }
-                Page::Progress(lead, id)
-                    if excerpt_painted && self.ackable_desk_excerpt(lead, id).is_some() =>
-                {
-                    (
-                        Some(ObservedUpdate {
-                            lead_id: lead.clone(),
-                            delivery_id: id.clone(),
-                        }),
-                        Vec::new(),
-                    )
-                }
-                _ => (None, Vec::new()),
-            };
-            // Preserve two blank cells between independent action labels
-            // without extending either hit box. Narrow panes keep one action.
-            const ACK_GAP: u16 = 2;
-            let selected = one.is_some();
-            let both = |compact| {
-                AckKind::Visible.label(compact).len()
-                    + usize::from(ACK_GAP)
-                    + AckKind::Selected.label(compact).len()
-            };
-            let compact = one.is_some()
-                && !batch.is_empty()
-                && usize::from(area.width) < both(false)
-                || one.is_none() && usize::from(area.width) < AckKind::Visible.label(false).len();
-            let batch = if one.is_some() && usize::from(area.width) < both(compact) {
-                Vec::new()
-            } else {
-                batch
-            };
-            for (kind, rows) in [
-                (AckKind::Visible, batch),
-                (AckKind::Selected, one.into_iter().collect()),
-            ] {
-                let label = kind.label(compact);
-                let width = label.len() as u16;
-                if !rows.is_empty() && area.width >= width {
-                    let at = Rect::new(area.right() - width, area.y, width, 1);
-                    let params = AckUpdatesParams {
-                        director_id: director_id.clone(),
-                        observed: rows,
-                    };
-                    self.desk_line(
-                        frame,
-                        at,
-                        label,
-                        "",
-                        false,
-                        Some(Action::Acknowledge(kind, params)),
-                    );
-                    let gap = if kind == AckKind::Visible && selected {
-                        ACK_GAP
-                    } else {
-                        1
-                    };
-                    area.width = area.width.saturating_sub(width + gap);
-                }
-            }
-        }
-        if let Page::Progress(lead, _) = page {
-            let label = "l lead chat";
-            if area.width >= label.len() as u16 {
-                area.width = label.len() as u16;
-                self.desk_line(
-                    frame,
-                    area,
-                    label,
-                    "",
-                    false,
-                    Some(Action::Lead(lead.clone())),
-                );
-            }
-        } else {
-            let hint = if area.width >= 21 {
-                "Enter open · s source"
-            } else if area.width >= 13 {
-                "Enter · s src"
-            } else if area.width >= 10 {
-                "Enter open"
-            } else {
+        let Page::Report(lead, id) = page else {
+            if !self.desk.selection_visible {
                 return;
-            };
-            self.desk_line(frame, area, hint, "", false, None);
+            }
+            let label = "Enter open";
+            if usize::from(area.width) >= label.len() {
+                self.desk_line(frame, area, label, "", false, None);
+            }
+            return;
+        };
+        if !self.desk_report_context()
+            || !self
+                .desk
+                .root
+                .as_ref()
+                .is_some_and(|root| self.desk_verified_lead(root, lead))
+        {
+            return;
+        }
+        let report = ObservedUpdate {
+            lead_id: lead.clone(),
+            delivery_id: id.clone(),
+        };
+        const GAP: u16 = 2;
+        const LEAD: &str = "l Lead";
+        const LEAD_ACK: &str = "l Lead & ack";
+        const ACK: &str = "a acknowledge";
+        const ACK_SHORT: &str = "a ack";
+        let width = usize::from(area.width);
+        let can_ack = excerpt_painted
+            && !self.mutation_pending()
+            && self.ackable_desk_excerpt(&report).is_some();
+        let ack_label = if width >= ACK.len() + LEAD_ACK.len() + usize::from(GAP) {
+            ACK
+        } else {
+            ACK_SHORT
+        };
+        let lead_ack = can_ack && width >= ack_label.len() + LEAD_ACK.len() + usize::from(GAP);
+        if can_ack && width >= ack_label.len() {
+            let at = Rect::new(area.x, area.y, ack_label.len() as u16, 1);
+            self.desk_line(
+                frame,
+                at,
+                ack_label,
+                "",
+                false,
+                Some(Action::Acknowledge(report.clone())),
+            );
+            let used = area.width.min(at.width + GAP);
+            area.x += used;
+            area.width -= used;
+        }
+        let lead_label = if lead_ack { LEAD_ACK } else { LEAD };
+        if usize::from(area.width) >= lead_label.len() {
+            area.width = lead_label.len() as u16;
+            self.desk_line(
+                frame,
+                area,
+                lead_label,
+                "",
+                false,
+                Some(Action::ReportLead {
+                    report,
+                    acknowledge: lead_ack,
+                }),
+            );
         }
     }
 
     pub(in crate::app) fn desk_ack_key_released(&mut self, key: KeyEvent) {
-        let kind = match key.code {
-            KeyCode::Char('a') => AckKind::Selected,
-            KeyCode::Char('b') => AckKind::Visible,
-            _ => return,
-        };
-        self.desk.update.last_ack_press[kind as usize] = None;
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('a') => self.desk.update.last_ack_press = None,
+                KeyCode::Char('l') => self.desk.update.last_lead_press = None,
+                _ => {}
+            }
+        }
     }
 
-    pub(super) fn acknowledge_painted_desk_update(&mut self, kind: AckKind, now: Instant) {
-        let last = &mut self.desk.update.last_ack_press[kind as usize];
-        // A byte-only repeat begun before paint (e.g. a loading excerpt)
-        // must not become a fresh acknowledgment when that paint arrives.
+    pub(super) fn handle_desk_report_key(&mut self, code: KeyCode, now: Instant) {
+        if !self.desk_on_updates() {
+            return;
+        }
+        let last = match code {
+            KeyCode::Char('a') => &mut self.desk.update.last_ack_press,
+            KeyCode::Char('l') => &mut self.desk.update.last_lead_press,
+            _ => return,
+        };
+        // A key held during loading or navigation must not become a new
+        // acknowledgment when another eligible excerpt is painted.
         if let Some(previous) = last.replace(now)
             && now.duration_since(previous) < LEGACY_ACK_QUIET
         {
             return;
         }
-        if let Some(params) = self.desk.hits.iter().find_map(|hit| match &hit.action {
-            Action::Acknowledge(at, params) if *at == kind => Some(params.clone()),
-            _ => None,
+        if let Some(hit) = self.desk.hits.iter().find(|hit| {
+            matches!(
+                (&hit.action, code),
+                (Action::Acknowledge(_), KeyCode::Char('a'))
+                    | (Action::ReportLead { .. }, KeyCode::Char('l'))
+            )
         }) {
-            self.acknowledge_desk_updates(kind, params);
+            self.activate_desk_action(hit.action.clone());
         }
     }
 
-    fn ackable_desk_excerpt(&self, lead: &AgentId, id: &DeliveryId) -> Option<&ProjectUpdate> {
-        let opened = self.desk.update.detail.as_ref()?;
-        // We can't order opaque delivery IDs. An older excerpt remains
-        // eligible only while its original cutoff is unchanged. If another
-        // cutoff appeared, it may already cover this excerpt; reopen the list.
-        (&opened.scope.lead_id == lead
-            && &opened.latest == id
+    fn ackable_desk_excerpt(&self, report: &ObservedUpdate) -> Option<&ProjectUpdate> {
+        let detail = self.desk.update.detail.as_ref()?;
+        if detail.acknowledged {
+            return None;
+        }
+        let opened = &detail.update;
+        // Opaque IDs cannot be ordered. Keep an older displayed report
+        // eligible only while its original cutoff is unchanged.
+        (opened.scope.lead_id == report.lead_id
+            && opened.latest == report.delivery_id
             && self.visible_project_updates().any(|current| {
                 current.scope == opened.scope
-                    && (current.latest == *id || current.checkpoint == opened.checkpoint)
+                    && (current.latest == opened.latest || current.checkpoint == opened.checkpoint)
             }))
         .then_some(opened)
     }
 
-    pub(super) fn acknowledge_desk_updates(&mut self, kind: AckKind, params: AckUpdatesParams) {
-        if !self.desk_ack_context() || self.desk.root.as_ref() != Some(&params.director_id) {
-            return;
-        }
-        let Some(page) = self.desk.page().cloned() else {
+    fn desk_report_director(&self, report: &ObservedUpdate) -> Option<AgentId> {
+        let root = self.desk.root.as_ref()?;
+        (self.desk_report_context()
+            && matches!(self.desk.page(), Some(Page::Report(lead, id)) if lead == &report.lead_id && id == &report.delivery_id)
+            && self.desk_verified_lead(root, &report.lead_id))
+        .then(|| root.clone())
+    }
+
+    pub(super) fn acknowledge_desk_report(&mut self, report: ObservedUpdate) {
+        let Some(director_id) = self.desk_report_director(&report) else {
             return;
         };
-        let advance = match (&page, kind, params.observed.as_slice()) {
-            (Page::Updates, AckKind::Visible, rows)
-                if !rows.is_empty()
-                    && rows.iter().all(|item| {
-                        self.visible_project_updates().any(|row| {
-                            row.scope.lead_id == item.lead_id && row.latest == item.delivery_id
-                        })
-                    }) =>
-            {
-                AfterAck::Visible
-            }
-            (Page::Updates | Page::Progress(_, _), AckKind::Selected, [item]) => {
-                let row = RowId::Progress(item.lead_id.clone(), item.delivery_id.clone());
-                let detail = matches!(&page, Page::Progress(lead, id) if lead == &item.lead_id && id == &item.delivery_id);
-                if !detail
-                    && (page != Page::Updates
-                        || self.desk.selected() != Some(&row)
-                        || !self.desk.selection_visible)
-                {
-                    return;
-                }
-                let current = if detail {
-                    self.ackable_desk_excerpt(&item.lead_id, &item.delivery_id)
-                } else {
-                    self.visible_project_updates().find(|update| {
-                        update.scope.lead_id == item.lead_id && update.latest == item.delivery_id
-                    })
-                };
-                let Some(current) = current else {
-                    return;
-                };
-                AfterAck::Selected(Advance {
-                    page,
-                    row,
-                    settled_at: current.settled_at,
-                })
-            }
-            _ => return,
+        let Some(update) = self.ackable_desk_excerpt(&report) else {
+            return;
+        };
+        let settled_at = update.settled_at;
+        let params = AckUpdatesParams {
+            director_id,
+            observed: vec![report.clone()],
         };
         if self.queue(Work::DeskWrite(DeskWrite::Acknowledge(params))) {
-            self.desk.update.advance = Some(advance);
+            self.desk.update.advance = Some(Advance { report, settled_at });
             self.invalidate_desk_paint();
+        }
+    }
+
+    pub(super) fn desk_open_report_lead(&mut self, report: ObservedUpdate, acknowledge: bool) {
+        let Some(director_id) = self.desk_report_director(&report) else {
+            return;
+        };
+        // Keep the painted report ID before navigation clears the Desk.
+        let acknowledge = acknowledge && self.ackable_desk_excerpt(&report).is_some();
+        self.desk_open_chat(report.lead_id.clone());
+        if acknowledge
+            && self.selected.as_ref() == Some(&report.lead_id)
+            && self.desk.page().is_none()
+            && self.focus == Focus::Transcript
+            && self.topic_id().is_none()
+        {
+            self.queue(Work::DeskWrite(DeskWrite::Acknowledge(AckUpdatesParams {
+                director_id,
+                observed: vec![report],
+            })));
         }
     }
 
@@ -633,70 +579,42 @@ impl App {
         self.refresh_desk_updates(&params.director_id);
         match result {
             Ok(receipts)
-                if receipts.len() == params.observed.len()
-                    && params.observed.iter().all(|row| {
-                        receipts
-                            .iter()
-                            .filter(|result| row.lead_id == result.lead_id)
-                            .count()
-                            == 1
-                    }) =>
+                if matches!((params.observed.as_slice(), receipts.as_slice()),
+                ([report], [receipt]) if report.lead_id == receipt.lead_id) =>
             {
-                self.notice(Severity::Info, "Progress acknowledged · Inbox unchanged");
-                if self.desk.update.detail.as_ref().is_some_and(|opened| {
-                    opened.scope.director_id == params.director_id
-                        && params.observed.iter().any(|row| {
-                            row.lead_id == opened.scope.lead_id && row.delivery_id == opened.latest
-                        })
-                }) {
-                    // Remain in the excerpt if the owner navigated while the
-                    // write ran, but don't offer to acknowledge it twice.
-                    self.desk.update.detail = None;
+                let report = &params.observed[0];
+                if let Some(detail) = &mut self.desk.update.detail
+                    && detail.update.scope.director_id == params.director_id
+                    && detail.update.scope.lead_id == report.lead_id
+                    && detail.update.latest == report.delivery_id
+                {
+                    // Disarm immediately even if advancement was canceled while
+                    // the receipt was in flight. Keep the frozen turn visible.
+                    detail.acknowledged = true;
                 }
                 if let Some(Ok(cached)) = self.desk.update.cached.get_mut(&params.director_id) {
-                    // The durable cutoff can be ahead of our request if another
-                    // client acknowledged it. Leave all other IDs to the refresh.
+                    // A concurrent client can advance farther. Remove only
+                    // our exact report now; refresh the rest from the daemon.
                     cached.retain(|update| {
-                        !params.observed.iter().any(|r| {
-                            r.lead_id == update.scope.lead_id && r.delivery_id == update.latest
-                        })
+                        report.lead_id != update.scope.lead_id
+                            || report.delivery_id != update.latest
                     });
                 }
-                if self.desk_ack_context() && self.desk.root.as_ref() == Some(&params.director_id) {
-                    match advance {
-                        Some(AfterAck::Selected(advance))
-                            if self.desk.page() == Some(&advance.page)
-                                && (advance.page != Page::Updates
-                                    || self.desk.selected() == Some(&advance.row))
-                                && matches!(params.observed.as_slice(), [row]
-                                    if self.desk_verified_lead(&params.director_id, &row.lead_id)) =>
-                        {
-                            self.advance_desk_update(advance);
-                        }
-                        Some(AfterAck::Visible)
-                            if self.desk.page() == Some(&Page::Updates)
-                                && self
-                                    .desk
-                                    .selected()
-                                    .and_then(observed)
-                                    .is_some_and(|row| params.observed.contains(&row)) =>
-                        {
-                            // The selected progress was removed. Leave decisions (or
-                            // any still present highlight) alone.
-                            self.desk.select(None);
-                        }
-                        _ => {}
-                    }
+                if let Some(advance) = advance
+                    && &advance.report == report
+                    && self.desk_report_director(report).as_ref() == Some(&params.director_id)
+                {
+                    self.advance_desk_update(advance);
                 }
             }
             Ok(_) => self.desk_write_error(
-                "Updates checkpoint",
+                "Report acknowledgment",
                 params.director_id,
                 OperationError::Unconfirmed("Incomplete checkpoint receipt".into()),
                 "Refresh Updates to check the stored cutoff.",
             ),
             Err(error) => self.desk_write_error(
-                "Updates checkpoint",
+                "Report acknowledgment",
                 params.director_id,
                 error,
                 "Refresh Updates to check the stored cutoff.",
@@ -706,47 +624,53 @@ impl App {
     }
 
     fn advance_desk_update(&mut self, advance: Advance) {
-        let RowId::Progress(lead, _) = advance.row else {
-            return;
-        };
         let row_id = |update: &ProjectUpdate| {
-            RowId::Progress(update.scope.lead_id.clone(), update.latest.clone())
+            RowId::Report(update.scope.lead_id.clone(), update.latest.clone())
         };
         let after = self
             .visible_project_updates()
             .find(|update| {
                 update.settled_at < advance.settled_at
-                    || (update.settled_at == advance.settled_at && update.scope.lead_id > lead)
+                    || (update.settled_at == advance.settled_at
+                        && update.scope.lead_id > advance.report.lead_id)
             })
             .map(row_id);
-        if matches!(advance.page, Page::Progress(_, _)) {
-            if let Some(RowId::Progress(lead, id)) = after {
-                // Replace, not push: Esc always returns directly to the list.
-                self.load_desk_progress_source(&lead, &id);
-                self.desk.pages.pop();
-                self.desk
-                    .pages
-                    .push((Page::Progress(lead.clone(), id.clone()), None));
-                let index = self.desk.pages.len().saturating_sub(2);
-                if let Some((Page::Updates, selection)) = self.desk.pages.get_mut(index) {
-                    *selection = Some(RowId::Progress(lead, id));
-                }
-                self.desk.reset_render();
-                return;
+        if let Some(RowId::Report(lead, id)) = after {
+            // Replace, not push: Esc always returns directly to the list.
+            self.load_desk_report(&lead, &id, false);
+            self.desk.pages.pop();
+            self.desk
+                .pages
+                .push((Page::Report(lead.clone(), id.clone()), None));
+            let index = self.desk.pages.len().saturating_sub(2);
+            if let Some((Page::Updates, selection)) = self.desk.pages.get_mut(index) {
+                *selection = Some(RowId::Report(lead, id));
             }
+            self.desk.reset_render();
+        } else {
             self.desk_back();
-        }
-        let next = after.or_else(|| self.visible_project_updates().next().map(row_id));
-        self.desk.select(next);
-    }
-
-    pub(super) fn desk_open_progress_source(&mut self, lead: AgentId, id: DeliveryId) {
-        if self.load_desk_progress_source(&lead, &id) {
-            self.desk_open(Page::Progress(lead, id), None, true);
+            let next = self.visible_project_updates().next().map(row_id);
+            self.desk.select(next);
         }
     }
 
-    fn load_desk_progress_source(&mut self, lead: &AgentId, id: &DeliveryId) -> bool {
+    pub(super) fn desk_open_report(&mut self, lead: AgentId, id: DeliveryId) {
+        if self.load_desk_report(&lead, &id, true) {
+            self.desk_open(Page::Report(lead, id), None, true);
+        }
+    }
+
+    pub(super) fn desk_report_turn(&self, lead: &AgentId, id: &DeliveryId) -> Option<u32> {
+        self.desk.update.detail.as_ref().and_then(|detail| {
+            let report = &detail.update;
+            (self.desk.root.as_ref() == Some(&report.scope.director_id)
+                && &report.scope.lead_id == lead
+                && &report.latest == id)
+                .then_some(report.turn)
+        })
+    }
+
+    fn load_desk_report(&mut self, lead: &AgentId, id: &DeliveryId, retry_error: bool) -> bool {
         let Some(opened) = self
             .visible_project_updates()
             .find(|row| &row.scope.lead_id == lead && &row.latest == id)
@@ -754,29 +678,45 @@ impl App {
         else {
             return false;
         };
-        self.desk.update.detail = Some(opened);
-        let key = (lead.clone(), id.clone());
-        if let Some(root) = self.desk.root.clone()
-            && !self.desk.update.excerpts.contains_key(&key)
+        let key = excerpt_key(&opened);
+        self.desk.update.detail = Some(OpenReport {
+            update: opened,
+            acknowledged: false,
+        });
+        // Only deliberately entering the report again retries an excerpt
+        // read. Redraws, automatic refresh and auto-advance leave errors alone.
+        if retry_error
+            && self
+                .desk
+                .update
+                .excerpts
+                .get(&key)
+                .is_some_and(Result::is_err)
         {
-            self.desk.update.excerpt_due.insert((root, key.0, key.1));
+            self.desk.update.excerpts.remove(&key);
+        }
+        if !self.desk.update.excerpts.contains_key(&key) {
+            self.desk.update.excerpt_due.insert(key);
         }
         true
     }
 
-    pub(super) fn draw_desk_progress(
+    pub(super) fn draw_desk_report(
         &mut self,
         frame: &mut Frame<'_>,
-        mut area: Rect,
+        area: Rect,
         lead: &AgentId,
         id: &DeliveryId,
     ) -> bool {
-        let label = format!("{} · Lead reply excerpt", self.desk_agent_label(lead, 24));
-        self.desk_line(frame, take_rows(&mut area, 1), &label, "", false, None);
         if area.is_empty() {
             return false;
         }
-        let excerpt = self.desk.update.excerpts.get(&(lead.clone(), id.clone()));
+        let excerpt = self.desk.root.as_ref().and_then(|root| {
+            self.desk
+                .update
+                .excerpts
+                .get(&(root.clone(), lead.clone(), id.clone()))
+        });
         if let Some(Ok(text)) = excerpt {
             let width = usize::from(area.width);
             let needs_layout = self
@@ -796,14 +736,14 @@ impl App {
                         Line::styled("No visible excerpt", demi_render::theme::MUTED),
                         width,
                     );
-                    0 // Placeholder and truncation note are not reply evidence.
+                    0 // Placeholder and truncation note are not report evidence.
                 };
                 if text.truncated {
                     if !lines.is_empty() {
                         lines.push(Line::default());
                     }
                     lines.extend(demi_render::wrap::wrap_line(
-                        Line::styled("[Indexed excerpt truncated]", demi_render::theme::MUTED),
+                        Line::styled("[Report excerpt truncated]", demi_render::theme::MUTED),
                         width,
                     ));
                 }
@@ -826,23 +766,10 @@ impl App {
                 None,
             ),
             Some(Err(_)) => (
-                demi_render::wrap::wrap_line(
-                    Line::raw(
-                        "Exact indexed excerpt unavailable. Press l to view the lead's chat.",
-                    ),
-                    usize::from(area.width),
-                )
-                .len(),
-                Some("Exact indexed excerpt unavailable. Press l to view the lead's chat."),
+                0,
+                Some("Report excerpt unavailable. Reopen the report to retry."),
             ),
-            None => (
-                demi_render::wrap::wrap_line(
-                    Line::raw("Loading the exact reply…"),
-                    usize::from(area.width),
-                )
-                .len(),
-                Some("Loading the exact reply…"),
-            ),
+            None => (0, Some("Loading report…")),
         };
         let height = usize::from(area.height);
         self.desk.scroll = self.desk.scroll.min(line_count.saturating_sub(height));
@@ -860,7 +787,6 @@ impl App {
         } else if let Some(placeholder) = placeholder {
             demi_render::wrap::wrap_line(Line::raw(placeholder), usize::from(area.width))
                 .into_iter()
-                .skip(start)
                 .take(height)
                 .collect::<Vec<_>>()
         } else {
@@ -913,7 +839,7 @@ impl App {
                 id,
                 result.and_then(|r| match r {
                     R::Excerpt(page) => Ok(page),
-                    _ => Err("Wrong reply history response".into()),
+                    _ => Err("Wrong report excerpt response".into()),
                 }),
             ),
             Q::Topics(scope) => self.desk_topics_loaded(

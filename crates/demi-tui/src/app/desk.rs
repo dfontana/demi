@@ -1,7 +1,7 @@
 //! Project navigation. A row's identity is never the active chat recipient.
 //!
-//! Looking, selecting, filtering and acknowledging progress do not write
-//! transcript folds or project receipts. Actual mutations cross their own
+//! Looking, selecting, filtering and acknowledging reports do not write
+//! transcript folds or delivery receipts. Actual mutations cross their own
 //! command paths and are never inferred from a highlight.
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventK
 use demi_protocol::agent::{AgentRow, Lifecycle, Role};
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::InteractionRequest;
-use demi_protocol::topics::AckUpdatesParams;
+use demi_protocol::topics::ObservedUpdate;
 use demi_render::theme;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -50,7 +50,6 @@ use demi_protocol::authority::ProjectHandler;
 pub(super) use project_start::project_draft_slash;
 pub(super) use topics::DraftScope;
 use topics::TopicId;
-use updates::AckKind;
 use work_status::{BranchWork, DeskWork, WorkSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +57,7 @@ enum Page {
     Projects,
     Overview(AgentId),
     Updates,
-    Progress(AgentId, DeliveryId),
+    Report(AgentId, DeliveryId),
     ChooseCommand,
     NewTopic(AgentId),
     RenameTopic(TopicId, String),
@@ -81,7 +80,7 @@ enum RowId {
     HeldRecovery(demi_protocol::project::ProjectRecoverHeldParams, bool),
     Topic(TopicId),
     Decision(RequestId),
-    Progress(AgentId, DeliveryId),
+    Report(AgentId, DeliveryId),
 }
 
 struct Row {
@@ -147,7 +146,7 @@ impl Row {
     ) -> Self {
         let right_style = match id {
             RowId::Decision(_) => theme::ACCENT.bold(),
-            RowId::Progress(..) => theme::ACCENT,
+            RowId::Report(..) => theme::ACCENT,
             _ => theme::MUTED,
         };
         Self {
@@ -188,9 +187,12 @@ enum Action {
         capacity: usize,
     },
     Back,
-    Lead(AgentId),
+    ReportLead {
+        report: ObservedUpdate,
+        acknowledge: bool,
+    },
     Updates,
-    Acknowledge(AckKind, AckUpdatesParams),
+    Acknowledge(ObservedUpdate),
     NewProject(AgentId),
     ProjectPrompt(project_start::PromptAction),
     ProjectLaunch(AgentId, u64, super::PickerKind),
@@ -416,15 +418,13 @@ impl App {
         let root = self.desk_root()?;
         let lead = if self.desk_is_open() {
             match self.desk.page()? {
-                Page::Overview(lead) | Page::NewTopic(lead) | Page::Progress(lead, _) => {
-                    lead.clone()
-                }
+                Page::Overview(lead) | Page::NewTopic(lead) | Page::Report(lead, _) => lead.clone(),
                 Page::ChooseCommand
                 | Page::RenameTopic(_, _)
                 | Page::NewProject
                 | Page::RenameProject(..) => return None,
                 _ => match self.desk.selected()? {
-                    RowId::Lead(lead) | RowId::Progress(lead, _) => lead.clone(),
+                    RowId::Lead(lead) | RowId::Report(lead, _) => lead.clone(),
                     RowId::Chat(agent) => self.project_lead_for(&root, agent)?,
                     RowId::Decision(request) => {
                         let row = self.inbox.requests.iter().find(|r| &r.id == request)?;
@@ -487,10 +487,9 @@ impl App {
         }
         match self.desk.page().filter(|_| self.desk_is_open())? {
             Page::Projects => Some("Project desk".into()),
-            Page::Overview(lead) | Page::NewTopic(lead) | Page::Progress(lead, _) => {
-                Some(self.agent_name(lead))
-            }
-            Page::Updates => Some("Updates".into()),
+            Page::Overview(lead) | Page::NewTopic(lead) => Some(self.agent_name(lead)),
+            // Updates and its report page already have their own headings.
+            Page::Updates | Page::Report(..) => None,
             Page::ChooseCommand => Some("Choose target".into()),
             Page::RenameTopic(_, _) => Some("Rename topic".into()),
             Page::NewProject => Some("New project".into()),
@@ -641,24 +640,24 @@ impl App {
         }
     }
 
-    fn desk_requests(&self, root: &AgentId, lead: Option<&AgentId>) -> Vec<Row> {
+    pub(super) fn open_general_lead_link(&mut self, director: &AgentId, lead: AgentId) {
+        if self.selected.as_ref() == Some(director) && self.desk_verified_lead(director, &lead) {
+            self.desk_open_chat(lead);
+        }
+    }
+
+    fn desk_requests(&self, root: &AgentId, lead: &AgentId) -> Vec<Row> {
         self.inbox
             .requests
             .iter()
             .filter_map(|req| {
                 let branch = self.project_lead_for(root, &req.agent_id)?;
-                if lead.is_some_and(|lead| lead != &branch) {
+                if lead != &branch {
                     return None;
                 }
-                let requester = self.desk_agent_label(&req.agent_id, 20);
-                let label = if lead.is_some() || req.agent_id == branch {
-                    requester
-                } else {
-                    format!("{} / {requester}", self.desk_agent_label(&branch, 16))
-                };
                 Some(Row::new(
                     RowId::Decision(req.id.clone()),
-                    label,
+                    self.desk_agent_label(&req.agent_id, 20),
                     "Decision",
                     desk_request_cue(req),
                 ))
@@ -788,16 +787,22 @@ impl App {
             let gap = self.project_history_incomplete(&lead);
             let has_update = update.is_some();
             let work = self.desk_work_status(row, branch_work(&row.id), needs || has_update || gap);
-            let right = match (needs, has_update, gap) {
-                (true, true, _) => "Inbox · Update",
-                (true, false, _) => "Inbox",
-                (false, true, _) => "Update",
-                (false, false, true) => "History gap",
-                _ => &work.label,
+            let report_issue = work.report_issue() && !needs;
+            let right = if report_issue {
+                // A prior report remains in Updates. It must not obscure a
+                // newer missing or blocked outcome on this project.
+                &work.label
+            } else {
+                match (needs, has_update, gap) {
+                    (true, true, _) => "Inbox · Update",
+                    (true, false, _) => "Inbox",
+                    (false, true, _) => "Update",
+                    (false, false, true) => "History gap",
+                    _ => &work.label,
+                }
             };
-            // Don't hide the gap when this row also carries decision or
-            // progress cues.
-            let right = if gap && (needs || has_update) {
+            // Don't hide the gap when this row also carries an attention cue.
+            let right = if gap && (needs || has_update || report_issue) {
                 format!("{right} !")
             } else {
                 right.to_owned()
@@ -846,13 +851,15 @@ impl App {
                 .filter(|cue| !cue.is_empty() && cue != &right);
             rows.push(
                 Row::new(RowId::Lead(lead), name, right, cue.unwrap_or_default())
-                    .with_badge_style(if needs || gap || (emphasis && !has_update) {
-                        surface::CONSEQUENCE
-                    } else if has_update {
-                        theme::ACCENT
-                    } else {
-                        theme::MUTED
-                    })
+                    .with_badge_style(
+                        if needs || gap || report_issue || (emphasis && !has_update) {
+                            surface::CONSEQUENCE
+                        } else if has_update {
+                            theme::ACCENT
+                        } else {
+                            theme::MUTED
+                        },
+                    )
                     .with_compact(
                         CompactRow {
                             disclosure,
@@ -1006,7 +1013,7 @@ impl App {
                 self.finish_project_command_target();
             }
             RowId::Lead(lead) => self.open_project_overview(lead),
-            RowId::Progress(lead, id) => self.desk_open_progress_source(lead, id),
+            RowId::Report(lead, id) => self.desk_open_report(lead, id),
             RowId::Topic(id) => self.desk_activate_topic(&id),
             RowId::Decision(id) => {
                 self.open_desk_decision(&id);
@@ -1114,13 +1121,14 @@ impl App {
                 capacity,
             } => self.activate_desk_disclosure(lead, expand, capacity),
             Action::Back => self.desk_back(),
-            Action::Lead(lead) if self.desk_context_target().as_ref() == Some(&lead) => {
-                self.look_at_project_lead()
+            Action::ReportLead {
+                report,
+                acknowledge,
+            } => {
+                self.desk_open_report_lead(report, acknowledge);
             }
             Action::Updates => self.open_project_updates(),
-            Action::Acknowledge(kind, params) => {
-                self.acknowledge_desk_updates(kind, params);
-            }
+            Action::Acknowledge(report) => self.acknowledge_desk_report(report),
             Action::NewProject(root)
                 if self.desk.root.as_ref() == Some(&root)
                     && self.desk.page() == Some(&Page::Projects) =>
@@ -1176,7 +1184,7 @@ impl App {
             _ => None,
         };
         if let Some(step) = jump {
-            if matches!(self.desk.page(), Some(Page::Progress(_, _))) {
+            if matches!(self.desk.page(), Some(Page::Report(_, _))) {
                 self.desk.scroll = self.desk.scroll.saturating_add_signed(step);
                 self.desk.update.cancel_advance();
                 self.invalidate_desk_paint();
@@ -1209,9 +1217,6 @@ impl App {
                         self.activate_desk_row(id);
                     }
                 }
-                KeyCode::Char('l') if matches!(self.desk.page(), Some(Page::Progress(_, _))) => {
-                    self.look_at_project_lead()
-                }
                 KeyCode::Char('n') if self.desk.page() == Some(&Page::Projects) => {
                     self.open_project_prompt();
                     if self.project_prompt_page() {
@@ -1225,17 +1230,12 @@ impl App {
                         self.open_project_rename();
                     }
                 }
-                KeyCode::Char('a') => {
-                    self.acknowledge_painted_desk_update(AckKind::Selected, Instant::now())
-                }
-                KeyCode::Char('b') => {
-                    self.acknowledge_painted_desk_update(AckKind::Visible, Instant::now())
-                }
+                KeyCode::Char('a' | 'l') => self.handle_desk_report_key(key.code, Instant::now()),
                 KeyCode::Char('s')
                     if self.desk.page() == Some(&Page::Updates) && self.desk.selection_visible =>
                 {
-                    if let Some(RowId::Progress(lead, id)) = self.desk.selected().cloned() {
-                        self.desk_open_progress_source(lead, id);
+                    if let Some(RowId::Report(lead, id)) = self.desk.selected().cloned() {
+                        self.desk_open_report(lead, id);
                     }
                 }
                 _ => {}
@@ -1257,7 +1257,7 @@ impl App {
             if !self.desk.pane.contains(at) {
                 return;
             }
-            if matches!(self.desk.page(), Some(Page::Progress(_, _))) {
+            if matches!(self.desk.page(), Some(Page::Report(_, _))) {
                 self.desk.scroll = self.desk.scroll.saturating_add_signed(delta);
                 self.desk.update.cancel_advance();
                 self.invalidate_desk_paint();
@@ -1334,7 +1334,7 @@ impl App {
             Page::Projects => "Project desk".to_owned(),
             Page::Overview(lead) => format!("{} / Overview", self.agent_name(lead)),
             Page::Updates => "Updates".to_owned(),
-            Page::Progress(lead, _) => format!("Updates / {}", self.agent_name(lead)),
+            Page::Report(lead, _) => format!("Updates / {}", self.desk_agent_label(lead, 24)),
             Page::ChooseCommand => "Choose target for commands".to_owned(),
             Page::NewTopic(lead) => format!("{} / New discussion", self.agent_name(lead)),
             Page::RenameTopic(_, _) => "Rename discussion".into(),
@@ -1359,9 +1359,27 @@ impl App {
                     action: Action::Back,
                 });
             }
+            let title = if let Page::Report(lead, id) = &page
+                && let Some(turn) = self.desk_report_turn(lead, id)
+            {
+                let prefix = "Updates / ";
+                let suffix = format!(" · Turn {turn}");
+                let room =
+                    usize::from(heading.width).saturating_sub(prefix.width() + suffix.width());
+                if room >= 4 {
+                    format!("{prefix}{}{suffix}", self.desk_agent_label(lead, room))
+                } else {
+                    title
+                }
+            } else {
+                title
+            };
             surface::draw_row(frame, heading, surface::title(&title, theme::ACCENT));
         }
-        if standalone_heading && area.height >= 10 {
+        if standalone_heading
+            && area.height >= 10
+            && !matches!(page, Page::Updates | Page::Report(..))
+        {
             let deck = take_rows(&mut area, 1);
             let (label, scope) = match &page {
                 Page::Projects => (
@@ -1372,13 +1390,7 @@ impl App {
                         .map(|root| self.desk_agent_label(root, 20)),
                 ),
                 Page::Overview(lead) => ("Project", Some(self.desk_handler(lead))),
-                Page::Updates | Page::Progress(..) => (
-                    "Project activity",
-                    self.desk
-                        .root
-                        .as_ref()
-                        .map(|root| self.desk_agent_label(root, 20)),
-                ),
+                Page::Updates | Page::Report(..) => unreachable!(),
                 Page::ChooseCommand => ("General or this director’s projects", None),
                 Page::NewTopic(..) | Page::RenameTopic(..) => {
                     ("Discussion with the director", None)
@@ -1415,7 +1427,7 @@ impl App {
                 self.draw_project_prompt(frame, content, &page);
                 false
             }
-            Page::Progress(lead, id) => self.draw_desk_progress(frame, content, lead, id),
+            Page::Report(lead, id) => self.draw_desk_report(frame, content, lead, id),
             _ => {
                 self.draw_desk_rows(frame, content, &page);
                 false
@@ -1440,7 +1452,7 @@ impl App {
         if !area.is_empty() {
             match &page {
                 Page::Projects => self.draw_project_controls(frame, area, standalone_heading),
-                Page::Updates | Page::Progress(_, _) => {
+                Page::Updates | Page::Report(_, _) => {
                     self.draw_desk_update_footer(frame, area, &page, excerpt_painted);
                 }
                 Page::ChooseCommand => {
@@ -1515,27 +1527,6 @@ impl App {
     }
 
     fn draw_desk_rows(&mut self, frame: &mut Frame<'_>, mut area: Rect, page: &Page) {
-        // Show the two attention lanes before rows. Both counts reflect the
-        // current view and don't claim that an independently read result was seen.
-        if *page == Page::Updates && area.height > 3 {
-            let needs = self
-                .desk
-                .root
-                .as_ref()
-                .map_or(0, |root| self.desk_requests(root, None).len());
-            let progress = self.desk_update_count();
-            self.desk_line(
-                frame,
-                take_rows(&mut area, 1),
-                &format!("Needs you · {needs}"),
-                &progress.map_or_else(
-                    || "Progress · checking".into(),
-                    |count| format!("Progress · {count}"),
-                ),
-                false,
-                None,
-            );
-        }
         if let Page::Overview(lead) = page {
             self.draw_overview_notes(frame, &mut area, lead);
         }

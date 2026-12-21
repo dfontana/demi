@@ -20,6 +20,7 @@ fn settle_from_assistant(reg: &Registry, worker: &AgentRecord, seq: u64, text: &
             text: text.into(),
             error: None,
             usage: None,
+            report: None,
         },
         None,
     )

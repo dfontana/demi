@@ -3,7 +3,9 @@
 //! ownership, proves delivery, or says whether work is safe to delete.
 use std::collections::{HashMap, HashSet};
 
-use demi_protocol::agent::{AgentRow, Lifecycle, RunStatus, SettledTurnSummary, StopReason};
+use demi_protocol::agent::{
+    AgentRow, Lifecycle, ReportOutcome, RunStatus, SettledTurnSummary, StopReason,
+};
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::ids::AgentId;
 
@@ -136,6 +138,8 @@ impl DeskWork {
             )
         } else if let Some(label) = current.then(|| branch.label()).flatten() {
             (label.into(), P::Current)
+        } else if let Some(label) = turn.and_then(report_issue) {
+            (label.into(), P::History)
         } else if let Some(turn) = turn.filter(|turn| !attention || turn.status != TurnStatus::Done)
         {
             let label = match turn.status {
@@ -181,6 +185,10 @@ impl DeskWork {
         self.priority != Priority::Ordinary
     }
 
+    pub(super) fn report_issue(&self) -> bool {
+        self.priority == Priority::History && self.turn.and_then(report_issue).is_some()
+    }
+
     pub(super) fn qualifier(&self, row: &AgentRow) -> String {
         if self.priority == Priority::History && row.lifecycle != Lifecycle::Running {
             session_status(row)
@@ -196,18 +204,44 @@ impl DeskWork {
             } else {
                 session_status(row)
             },
-            turn: self.turn.map(turn_summary),
+            turn: self.turn.map(|turn| {
+                if turn.status == TurnStatus::Done
+                    && turn.report_outcome.is_none()
+                    && row
+                        .project_authority
+                        .as_ref()
+                        .is_some_and(|proof| proof.lead_id == row.id)
+                {
+                    format!("Turn #{}: done · no verified report", turn.turn)
+                } else {
+                    turn_summary(turn)
+                }
+            }),
         })
+    }
+
+    pub(super) fn last_turn(&self) -> Option<String> {
+        self.turn.map(turn_summary)
+    }
+}
+
+fn report_issue(turn: SettledTurnSummary) -> Option<&'static str> {
+    match (turn.status, turn.report_outcome) {
+        (TurnStatus::Done, Some(ReportOutcome::Missing)) => Some("Report missing"),
+        (TurnStatus::Done, Some(ReportOutcome::Blocked)) => Some("Report blocked"),
+        _ => None,
     }
 }
 
 fn turn_summary(turn: SettledTurnSummary) -> String {
-    let status = match turn.status {
-        TurnStatus::Done => "done",
-        TurnStatus::Aborted => "aborted",
-        TurnStatus::Error => "failed",
-        TurnStatus::Interrupted => "interrupted",
-        TurnStatus::RateLimited => "rate limited",
+    let status = match (turn.status, turn.report_outcome) {
+        (TurnStatus::Done, Some(ReportOutcome::Missing)) => "report missing",
+        (TurnStatus::Done, Some(ReportOutcome::Blocked)) => "report blocked",
+        (TurnStatus::Done, _) => "done",
+        (TurnStatus::Aborted, _) => "aborted",
+        (TurnStatus::Error, _) => "failed",
+        (TurnStatus::Interrupted, _) => "interrupted",
+        (TurnStatus::RateLimited, _) => "rate limited",
     };
     format!("Last turn #{}: {status}", turn.turn)
 }

@@ -1156,6 +1156,7 @@ pub(crate) mod tests {
                     seq,
                     Timestamp(seq),
                     Settlement {
+                        report: None,
                         source_message_id: Some(format!("assistant-{seq}")),
                         text: format!("result {seq}"),
                         status: TurnStatus::Done,
