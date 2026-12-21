@@ -6,6 +6,7 @@ use demi_protocol::{agent::Lifecycle, authority::ProjectHandler, daemon::SendMod
 fn intent(text: &str) -> LaunchIntent {
     LaunchIntent {
         prompt: Some(Prompt {
+            files: None,
             text: text.into(),
             mode: SendMode::Auto,
             origin: Origin::Human,
@@ -25,6 +26,7 @@ fn lead(id: &str, director_id: &AgentId) -> AgentRecord {
 
 fn creation(director_id: &AgentId, text: &str) -> ProjectCreateParams {
     ProjectCreateParams {
+        files: None,
         director_id: director_id.clone(),
         operation_id: crate::util::ulid(),
         text: text.into(),

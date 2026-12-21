@@ -1,3 +1,4 @@
+use super::attachments::{AttachmentSendError, Reply as AttachmentReply};
 use super::send::InputPolicy;
 use super::{AGENT_NOT_RUNNING, Actor, WriteTag, answer, reply_error};
 use crate::admission::Prompt;
@@ -13,14 +14,22 @@ use demi_protocol::control::{
     AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 
+#[cfg(test)]
+#[path = "control_tests.rs"]
+mod tests;
+
 #[allow(clippy::large_enum_variant)]
 pub(super) enum PendingControl {
     Prompt {
         reply: Option<oneshot::Sender<Result<Disposition>>>,
         disposition: Disposition,
     },
+    AttachmentPrompt(AttachmentReply, crate::attachments::Claim),
     /// A real prompt for this ordinal of the verified opening sequence.
-    ProjectOpening(usize),
+    ProjectOpening {
+        index: usize,
+        files: bool,
+    },
     CompactionPrompt(Prompt),
     Topic(super::topics::PendingTopic),
     Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
@@ -52,7 +61,10 @@ fn fail_control(pending: PendingControl, error: String) {
         PendingControl::Prompt { reply, .. } => {
             answer(reply, Err(error));
         }
-        PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening(_) => (),
+        PendingControl::AttachmentPrompt(reply, _) => {
+            let _ = reply.send(Err(AttachmentSendError::Unconfirmed(error)));
+        }
+        PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening { .. } => (),
         PendingControl::Topic(pending) => pending.unconfirmed(error),
         PendingControl::Commands(reply) => reply_error(reply, error),
         PendingControl::LaunchModel(reply) => reply_error(reply, error),
@@ -97,11 +109,15 @@ impl Actor {
         };
         if matches!(
             pending,
-            PendingControl::Topic(_) | PendingControl::ProjectOpening(_)
+            PendingControl::Topic(_)
+                | PendingControl::ProjectOpening { .. }
+                | PendingControl::AttachmentPrompt(..)
         ) && (encoded.lines.len() != 1 || encoded.response_ids.len() != 1)
         {
             let error = if matches!(pending, PendingControl::Topic(_)) {
                 "topic send requires one correlated prompt"
+            } else if matches!(pending, PendingControl::AttachmentPrompt(..)) {
+                "attachment send requires one correlated prompt"
             } else {
                 "project opening requires one correlated prompt"
             }
@@ -114,14 +130,39 @@ impl Actor {
             self.fail_unwritten_control(pending, error.clone());
             return Err(error);
         };
-        // Hold later staged lines until this slash preflight produces its prompt or refusal.
+        // Opening the new lead also requests its slash catalogue. Order that
+        // read behind the exact idle-only prompt receipt, without granting it
+        // the extra capacity reserved for already accepted launch input.
+        let policy = if matches!(pending, PendingControl::Commands(_))
+            && let Some(conn) = &self.conn
+            && let Some(id) = conn.staged_barrier()
+            && matches!(
+                self.receipts.controls.get(id),
+                Some(PendingControl::ProjectOpening { files: true, .. })
+            ) {
+            if let Err(error) = conn.check_input(&encoded.lines) {
+                self.fail_unwritten_control(pending, error.message().into());
+                return Err(error.message().into());
+            }
+            InputPolicy::Staged
+        } else {
+            policy
+        };
+        // Pi can process consecutive commands concurrently. Neither a slash
+        // preflight nor an idle-only opening can let the next line race it.
         let barrier = (policy == InputPolicy::Staged
-            && matches!(pending, PendingControl::SendPreflight { .. }))
+            && matches!(
+                pending,
+                PendingControl::SendPreflight { .. }
+                    | PendingControl::ProjectOpening { files: true, .. }
+            ))
         .then(|| request_id.clone());
         self.receipts.controls.insert(request_id.clone(), pending);
         let prompt = matches!(
             cmd,
-            HarnessCommand::Send { .. } | HarnessCommand::SendTopic { .. }
+            HarnessCommand::Send { .. }
+                | HarnessCommand::SendTopic { .. }
+                | HarnessCommand::SendIdle { .. }
         )
         .then_some(request_id.as_str());
         let result = self.queue_lines(
@@ -132,10 +173,11 @@ impl Actor {
             barrier,
         );
         if let Err(error) = &result {
-            if let Some(PendingControl::Topic(_)) = self.receipts.controls.get(&request_id)
+            if let Some(PendingControl::Topic(_) | PendingControl::AttachmentPrompt(..)) =
+                self.receipts.controls.get(&request_id)
                 && let Some(pending) = self.receipts.controls.remove(&request_id)
             {
-                // The encoded topic is exactly one line. queue_lines can
+                // This prompt is exactly one line. queue_lines can
                 // fail before staging it, not after handing it to the pipe.
                 self.fail_unwritten_control(pending, error.clone());
             } else {
@@ -148,6 +190,9 @@ impl Actor {
     fn fail_unwritten_control(&self, pending: PendingControl, error: String) {
         match pending {
             PendingControl::Topic(pending) => self.refuse_topic(pending, error),
+            PendingControl::AttachmentPrompt(reply, _) => {
+                let _ = reply.send(Err(AttachmentSendError::Refused(error)));
+            }
             pending => fail_control(pending, error),
         }
     }
@@ -272,6 +317,20 @@ impl Actor {
         let Some(pending) = self.receipts.controls.remove(&request_id) else {
             return;
         };
+        if matches!(pending, PendingControl::ProjectOpening { files: true, .. }) {
+            // The opening was already journaled: even an explicit refusal is
+            // not permission to retry it. Hold only the still-unwritten tail.
+            if !matches!(
+                result,
+                Ok(ControlResponse::Prompt {
+                    started: true,
+                    handled: false
+                })
+            ) {
+                self.fail_transport("Pi did not confirm starting the project with its files; check the lead before sending again".into());
+            }
+            return;
+        }
         let response = match result {
             Ok(response) => response,
             Err(error) => {
@@ -294,7 +353,7 @@ impl Actor {
         };
         match (pending, response) {
             (
-                PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening(_),
+                PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening { .. },
                 ControlResponse::Prompt { .. },
             ) => {}
             (PendingControl::Topic(pending), ControlResponse::TopicPrompt(receipt)) => {
@@ -308,6 +367,18 @@ impl Actor {
                 // `handled` says only that this prompt did not start a run.
                 // Extension-triggered work is tracked by normal lifecycle events.
                 answer(reply, Ok(disposition));
+            }
+            (
+                PendingControl::AttachmentPrompt(reply, claim),
+                ControlResponse::Prompt { started: true, .. },
+            ) => {
+                claim.sent();
+                let _ = reply.send(Ok(Disposition::Sent));
+            }
+            (PendingControl::AttachmentPrompt(reply, _), _) => {
+                let _ = reply.send(Err(AttachmentSendError::Unconfirmed(
+                    "Pi did not confirm that the attachment prompt started".into(),
+                )));
             }
             (PendingControl::LaunchModel(reply), ControlResponse::SessionState { model, .. }) => {
                 let _ = reply.send(Ok(model));

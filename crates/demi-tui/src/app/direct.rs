@@ -318,14 +318,21 @@ impl App {
         }
     }
 
+    pub(super) fn direct_current_send_authority(
+        &self,
+        id: &AgentId,
+    ) -> Result<Option<ProjectAuthority>, &'static str> {
+        if let Some(reason) = self.direct_send_block(id) {
+            return Err(reason);
+        }
+        Ok(self.direct_ready_authority(id))
+    }
+
     pub(super) fn direct_send_admission(
         &self,
         id: &AgentId,
     ) -> Result<Option<AuthorityFence>, &'static str> {
-        if let Some(reason) = self.direct_send_block(id) {
-            return Err(reason);
-        }
-        let current = self.direct_ready_authority(id);
+        let current = self.direct_current_send_authority(id)?;
         if let Some(current) = &current
             && !self
                 .direct
@@ -379,12 +386,8 @@ impl App {
     }
 
     pub(super) fn direct_valid_send_fence(&self, submission: &Submission) -> bool {
-        self.direct_send_block(&submission.id).is_none()
-            && self
-                .direct_ready_authority(&submission.id)
-                .as_ref()
-                .map(fence)
-                == submission.authority
+        self.direct_current_send_authority(&submission.id)
+            .is_ok_and(|current| current.as_ref().map(fence) == submission.authority)
     }
 
     pub(super) fn direct_transfer_dispatchable(&self, lead: &AgentId, operation_id: &str) -> bool {

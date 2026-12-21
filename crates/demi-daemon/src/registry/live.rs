@@ -10,6 +10,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{AgentRecord, Registry, RequestState, authority, live_schema};
 use crate::util::Result;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) fn protect_on(
     c: &Connection,
     project: &ProjectAuthority,
@@ -159,11 +162,19 @@ impl Registry {
 
     /// Reusing a writer for new delegated work does not grant raw history
     /// access. A page can interleave old and new messages; don't guess cuts.
+    /// A file opening can leave its caption and paths in a journal without
+    /// a settlement, even on clean exit. Launch precedes journal creation;
+    /// after that, neither today's lifecycle nor an earlier held recovery
+    /// proves the history stayed empty. Even a refused launch can therefore
+    /// withhold raw history, never active work or later public results.
     pub(crate) fn protected_history(&self, id: &AgentId) -> Result<bool> {
         self.with(|c| c.query_row(
             "SELECT EXISTS(SELECT 1 FROM project_live_work WHERE agent_id=?1)
              OR EXISTS(SELECT 1 FROM turn_results r JOIN project_private_results p ON p.result_id=r.id WHERE r.worker_id=?1)
-             OR EXISTS(SELECT 1 FROM requests r JOIN project_private_requests p ON p.request_id=r.id WHERE r.agent_id=?1)",
+             OR EXISTS(SELECT 1 FROM requests r JOIN project_private_requests p ON p.request_id=r.id WHERE r.agent_id=?1)
+             OR EXISTS(SELECT 1 FROM lightweight_leads l JOIN lightweight_creates c USING(lead_id)
+                       WHERE l.lead_id=?1 AND c.intent_digest GLOB 'files:*'
+                         AND EXISTS(SELECT 1 FROM launches WHERE agent_id=?1))",
             [&id.0],|r|r.get(0)))
     }
 

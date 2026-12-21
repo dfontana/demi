@@ -27,7 +27,7 @@ use super::message::RecoveryOrigin;
 use super::message::Severity;
 use super::surface;
 use super::{App, Focus, InputOwner, OperationError, OperationResult, scroll_into_view};
-use crate::worker::{Work, Worker};
+use crate::worker::Work;
 
 #[cfg(test)]
 mod compact_tests;
@@ -1059,7 +1059,8 @@ impl App {
             Ok(Some(receipt)) => {
                 self.message.open_notice_snapshot(super::message::message_text(&format!(
                     "Recovered input for {}\n\nHistorical read-only copy. Nothing was added to the draft or sent. Check the chat and current draft before reusing this text.\n\n{}",
-                    self.agent_name(&params.id), receipt.cleared.join("\n\n")
+                    self.agent_name(&params.id),
+                    super::held_recovery::recovered_input_copy(receipt)
                 )));
                 self.dirty = true;
             }
@@ -1152,11 +1153,11 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn handle_project_key(&mut self, key: KeyEvent, worker: Option<&Worker>) -> bool {
+    pub(super) fn handle_project_key(&mut self, key: KeyEvent) -> bool {
         if !self.desk_is_open() {
             return false;
         }
-        if self.project_prompt_key(key, worker) {
+        if self.project_prompt_key(key) {
             return true;
         }
         if self.desk_topic_entry_active() {
@@ -1972,7 +1973,8 @@ impl App {
             self.drafts
                 .get(id)
                 .is_some_and(|draft| !draft.editor.text().is_empty())
-        }) || self.prompt_stashes.contains_key(id)
+        }) || self.has_attachment_refs(id)
+            || self.prompt_stashes.contains_key(id)
     }
 
     fn desk_authority_token(&self, lead: &AgentId) -> String {

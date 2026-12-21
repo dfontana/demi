@@ -173,7 +173,7 @@ fn reject(client: &mut Client, method: &str, params: Value) -> Value {
     }
 }
 
-fn hold(world: &World, text: &str, output: &str) -> PiGate {
+pub(super) fn hold(world: &World, text: &str, output: &str) -> PiGate {
     let gate = world.pi_gate(text);
     let mut exchange = pi_text_exchange(text, output);
     exchange["emit"]

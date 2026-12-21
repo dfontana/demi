@@ -29,6 +29,8 @@ mod jj;
 mod lightweight;
 mod panels;
 mod project_conversations;
+mod terminal_doctor;
+mod terminal_imports;
 mod test_support;
 mod transcript_selection;
 mod tui;

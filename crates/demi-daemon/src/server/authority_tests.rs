@@ -75,6 +75,331 @@ impl Peer {
 }
 
 #[tokio::test]
+async fn attachments_commit_requires_original_authority_and_send_never_wakes() {
+    let (_tmp, d) = scratch_daemon();
+    let root = director_record("attachment-test-director".into());
+    let mut lead = record(AgentId(crate::util::ulid()));
+    lead.parent_id = Some(root.id.clone());
+    lead.spec.parent_id = Some(root.id.clone());
+    d.reg.insert_agent(&root).unwrap();
+    d.reg.insert_agent(&lead).unwrap();
+    let mut owner = Peer::new(&d, "tui", None).await;
+    let mut bound = Peer::new(&d, "tui", Some(&lead.id)).await;
+    let draft = json!({"id":lead.id,"draftId":crate::util::ulid(),"cacheGeneration":d.attachments.generation,"authority":{"leadId":lead.id,"revision":1}});
+    let begin = json!({"writerLaunch":1,"conversationGeneration":0,"draft":draft,"files":[{"name":"report.txt"}]});
+    bound
+        .refusal(rpc_method::ATTACHMENTS_BEGIN, begin.clone())
+        .await;
+    owner
+        .refusal(rpc_method::ATTACHMENTS_BEGIN, begin.clone())
+        .await;
+    let _: TransferReceipt = owner.result(rpc_method::PROJECT_TAKE_QUIET, json!({
+        "leadId":lead.id,"directorId":root.id,"expectedRevision":0,"operationId":crate::util::ulid(),
+    })).await;
+    // Even a current owner fence cannot admit an import to a dormant actor.
+    owner
+        .refusal(rpc_method::ATTACHMENTS_BEGIN, begin.clone())
+        .await;
+    assert!(d.existing_handle(&lead.id).is_none());
+    d.reg.set_lifecycle(&lead.id, &Lifecycle::Running).unwrap();
+    d.reg.insert_launch(&lead.id, 1).unwrap();
+    let (handle, mut commands) = crate::agent::Handle::stub_live_writer();
+    install_handle(&d, lead.id.clone(), handle);
+    let stage = || crate::attachments::Hub::begin(&d, params(begin.clone()).unwrap()).unwrap();
+    let batch = stage();
+    let _: Value = owner
+        .result(
+            rpc_method::ATTACHMENTS_WRITE,
+            json!({"importId":batch.import_id,"file":0,"data":"eA=="}),
+        )
+        .await;
+    let refs: Vec<attachment::AttachmentRef> = owner
+        .result(rpc_method::ATTACHMENTS_COMMIT, json!(batch))
+        .await;
+    let partial = stage();
+    d.reg
+        .set_lifecycle(&lead.id, &Lifecycle::Parked { auto: None })
+        .unwrap();
+    owner
+        .refusal(
+            rpc_method::ATTACHMENTS_SEND,
+            json!({"writerLaunch":1,"conversationGeneration":0,"draft":draft,"text":"","attachments":[refs[0].id]}),
+        )
+        .await;
+    assert!(
+        commands.try_recv().is_err(),
+        "Send must not wake a parked writer"
+    );
+    d.reg.set_lifecycle(&lead.id, &Lifecycle::Running).unwrap();
+
+    let _: TransferReceipt = owner.result(rpc_method::PROJECT_HANDBACK_QUIET, json!({
+        "leadId":lead.id,"directorId":root.id,"expectedRevision":1,"operationId":crate::util::ulid(),
+    })).await;
+    assert!(
+        owner
+            .call(rpc_method::ATTACHMENTS_COMMIT, json!(partial))
+            .await
+            .error
+            .is_some()
+    );
+    assert!(
+        !d.cfg
+            .paths
+            .cache
+            .join("terminal-imports-v1")
+            .join(&lead.id.0)
+            .join(partial.import_id)
+            .exists()
+    );
+    owner
+        .refusal(
+            rpc_method::ATTACHMENTS_SEND,
+            json!({"writerLaunch":1,"conversationGeneration":0,"draft":draft,"text":"","attachments":[refs[0].id]}),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn director_attachments_require_an_unbound_tui_and_exact_attempt_before_the_actor() {
+    let (_tmp, d) = scratch_daemon();
+    let mut root = director_record(AgentId(crate::util::ulid()));
+    root.lifecycle = Lifecycle::Running;
+    d.reg.insert_agent(&root).unwrap();
+    d.reg.insert_launch(&root.id, 1).unwrap();
+    let (handle, mut commands) = crate::agent::Handle::stub_live_writer();
+    install_handle(&d, root.id.clone(), handle);
+    let mut owner = Peer::new(&d, "tui", None).await;
+    let mut cli = Peer::new(&d, "cli", None).await;
+    let mut bound = Peer::new(&d, "tui", Some(&root.id)).await;
+    let draft = json!({"id":root.id,"draftId":crate::util::ulid(),"cacheGeneration":d.attachments.generation});
+    for (method, mut p) in [
+        (
+            rpc_method::ATTACHMENTS_BEGIN,
+            json!({"draft":draft,"files":[{"name":"report.txt"}]}),
+        ),
+        (
+            rpc_method::ATTACHMENTS_SEND,
+            json!({"draft":draft,"text":"","attachments":["ref"]}),
+        ),
+    ] {
+        p["writerLaunch"] = json!(1);
+        assert!(
+            owner.call(method, p.clone()).await.error.is_some(),
+            "missing generation"
+        );
+        p["conversationGeneration"] = json!(0);
+        drop(admit_rpc(&d, method, &p, None, Some(ClientKind::Tui)).unwrap());
+        cli.refusal(method, p.clone()).await;
+        bound.refusal(method, p.clone()).await;
+        p["conversationGeneration"] = json!(1);
+        owner.refusal(method, p.clone()).await;
+        p["conversationGeneration"] = json!(0);
+        p["writerLaunch"] = json!(2);
+        owner.refusal(method, p).await;
+    }
+    assert!(commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn terminal_tui_notifications_cannot_begin_an_import_or_hand_back_live() {
+    let (_tmp, d) = scratch_daemon();
+    let root = director_record("notification-test-director".into());
+    let mut lead = record(AgentId(crate::util::ulid()));
+    lead.parent_id = Some(root.id.clone());
+    lead.spec.parent_id = Some(root.id.clone());
+    d.reg.insert_agent(&root).unwrap();
+    lead.lifecycle = Lifecycle::Running;
+    d.reg.insert_agent(&lead).unwrap();
+    d.reg.insert_launch(&lead.id, 1).unwrap();
+    let (handle, mut commands) = crate::agent::Handle::stub_live_writer();
+    install_handle(&d, lead.id.clone(), handle);
+
+    let (server, client) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(connection(d.clone(), server));
+    let mut owner = Peer(BufReader::new(client));
+    let _: DaemonInfo = owner
+        .result(
+            rpc_method::HELLO,
+            json!({
+                "client":"terminal_tui","protocolVersion":PROTOCOL_VERSION,
+            }),
+        )
+        .await;
+    let taken: TransferReceipt = owner.result(rpc_method::PROJECT_TAKE_QUIET, json!({
+        "leadId":lead.id,"directorId":root.id,"expectedRevision":0,"operationId":crate::util::ulid(),
+    })).await;
+    assert_eq!(taken.disposition, TransferDisposition::Applied);
+
+    let op = crate::util::ulid();
+    let begin = json!({"writerLaunch":1,"conversationGeneration":0,"draft":{
+        "id":lead.id,"draftId":crate::util::ulid(),"cacheGeneration":d.attachments.generation,
+        "authority":{"leadId":lead.id,"revision":1},
+    },"files":[{"name":"report.txt"}]});
+    // Verify the draft would pass the daemon's socket admission if sent as a request.
+    drop(
+        admit_rpc(
+            &d,
+            rpc_method::ATTACHMENTS_BEGIN,
+            &begin,
+            None,
+            Some(ClientKind::Tui),
+        )
+        .unwrap(),
+    );
+    for (method, params) in [
+        (rpc_method::ATTACHMENTS_BEGIN, begin),
+        (
+            rpc_method::PROJECT_HANDBACK_LIVE,
+            json!({
+                "leadId":lead.id,"directorId":root.id,"expectedRevision":1,"operationId":op,
+            }),
+        ),
+    ] {
+        let notice = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":method,"params":params})
+        );
+        owner
+            .0
+            .get_mut()
+            .write_all(notice.as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(owner);
+    task.await.unwrap();
+    // An erroneously dispatched mutation outlives the connection. Drain its
+    // daemon reference before reading the receipt, or fail if it reached the actor.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while Arc::strong_count(&d) > 1 {
+            assert!(
+                commands.try_recv().is_err(),
+                "notification reached the actor"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        commands.try_recv().is_err(),
+        "notification reached the actor"
+    );
+    let status = d.reg.authority_status(&lead.id, Some(&op)).unwrap();
+    assert_eq!(status.authority, Some(taken.authority));
+    assert!(status.receipt.is_none());
+}
+
+// Observe the actor's durable launch intent without ever invoking a harness.
+fn fill_capacity(d: &Daemon) {
+    for n in 0..d.cfg.limits.current().max_running.get() {
+        let mut blocker = record(AgentId(format!("blocker-{n}")));
+        blocker.lifecycle = Lifecycle::Starting;
+        d.reg.insert_agent(&blocker).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_owner_resume_can_release_a_held_file_opening_into_the_fifo() {
+    for (kind, caption, guarded) in [("cli", "", false), ("tui", "private caption", true)] {
+        let (tmp, d) = scratch_daemon();
+        let (id, _) = crate::agent::queued_file_opening(&d, caption);
+        let lifecycle = if guarded {
+            Lifecycle::Interrupted { reason: None }
+        } else {
+            Lifecycle::Failed {
+                message: "session mismatch".into(),
+            }
+        };
+        {
+            let _gate = d.admission.lock().unwrap();
+            assert!(
+                d.reg
+                    .hold_opening(&id, &Lifecycle::Queued, &lifecycle)
+                    .unwrap()
+            );
+        }
+        let token = d.reg.held_batch_token(&id).unwrap().unwrap();
+        drop(d);
+        let d = crate::daemon::test_support::daemon(tmp.path());
+        let mut bound = Peer::new(&d, kind, Some(&id)).await;
+        // A bound lead may ordinarily resume itself. Neither the client kind
+        // nor a repair request gives that operation the owner's authority.
+        bound
+            .refusal(rpc_method::AGENTS_RESUME, json!({"id":id,"repair":true}))
+            .await;
+        assert_eq!(d.reg.held_batch_token(&id).unwrap(), Some(token));
+        assert_eq!(d.reg.require_agent(&id).unwrap().lifecycle, lifecycle);
+        assert!(d.reg.latest_launch(&id).unwrap().is_none());
+        assert!(d.reg.queue().unwrap().is_empty());
+
+        fill_capacity(&d);
+        let mut owner = Peer::new(&d, kind, None).await;
+        let _: Value = owner
+            .result(
+                rpc_method::AGENTS_RESUME,
+                json!({"id":id,"repair":!guarded,"requireEligible":guarded}),
+            )
+            .await;
+        assert!(d.reg.held_prompts(&id).unwrap().is_empty());
+        let queue = d.reg.queue().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].0, id);
+        assert!(d.reg.matches_opening(&id, &queue[0].2).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn bound_resume_still_admits_a_text_only_opening() {
+    let (_tmp, d) = scratch_daemon();
+    let (lead, _) = crate::daemon::test_support::lightweight_opening(&d, "planning", "text");
+    let id = lead.id;
+    assert!(d.cancel_queued(&id, StopMode::Park).unwrap());
+    fill_capacity(&d);
+    let mut bound = Peer::new(&d, "cli", Some(&id)).await;
+    let _: Value = bound
+        .result(rpc_method::AGENTS_RESUME, json!({"id":id}))
+        .await;
+    let queue = d.reg.queue().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert!(d.reg.matches_opening(&id, &queue[0].2).unwrap());
+}
+
+#[tokio::test]
+async fn child_send_cannot_claim_held_project_files_before_or_after_unpark() {
+    let (_tmp, d) = scratch_daemon();
+    let (id, _) = crate::agent::queued_file_opening(&d, "");
+    d.reg.insert_launch(&id, 1).unwrap();
+    d.reg.set_launch_exit(&id, 1, &json!({})).unwrap();
+    assert!(d.cancel_queued(&id, StopMode::Park).unwrap());
+    // The recovery token is intentionally hidden while a wake is queued.
+    let held = json!(d.reg.held_prompts(&id).unwrap());
+    let mut child = record("child".into());
+    child.parent_id = Some(id.clone());
+    child.spec.parent_id = child.parent_id.clone();
+    child.depth = 2;
+    d.reg.insert_agent(&child).unwrap();
+    fill_capacity(&d);
+    let mut bound = Peer::new(&d, "cli", Some(&child.id)).await;
+    let mut owner = Peer::new(&d, "tui", None).await;
+    for queued in [false, true] {
+        if queued {
+            let _: Value = owner
+                .result(rpc_method::AGENTS_UNPARK, json!({"id":id}))
+                .await;
+        }
+        let reply = bound
+            .call(rpc_method::AGENTS_SEND, json!({"id":id,"text":"follow-up"}))
+            .await;
+        assert!(reply.error.unwrap().message.contains("held project"));
+        assert_eq!(json!(d.reg.held_prompts(&id).unwrap()), held);
+    }
+    let queue = d.reg.queue().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert!(queue[0].2.prompt.is_none() && queue[0].2.followups.is_empty());
+}
+
+#[tokio::test]
 async fn dormant_owner_recovery_is_exact_non_replaying_and_separate_from_live_dequeue() {
     use crate::admission::Prompt;
     use crate::daemon::test_support::{daemon, lightweight_opening};
@@ -132,6 +457,7 @@ async fn dormant_owner_recovery_is_exact_non_replaying_and_separate_from_live_de
     drop(lock);
 
     let prompt = |text: &str, origin| Prompt {
+        files: None,
         text: text.into(),
         mode: SendMode::Auto,
         origin,
@@ -761,6 +1087,7 @@ async fn quiet_take_requires_fresh_exact_empty_or_reviewed_branch_and_preserves_
     // at the global queue head that could be admitted if a transfer drained it.
     let queued = LaunchIntent {
         prompt: Some(Prompt {
+            files: None,
             text: "unrelated input".into(),
             mode: demi_protocol::daemon::SendMode::Auto,
             origin: Origin::Human,
@@ -920,6 +1247,7 @@ async fn retired_noted_handback_is_read_only_and_requires_the_exact_historical_i
     assert_eq!(old.note_status, Some(ReturnNoteStatus::Queued));
     let unrelated = LaunchIntent {
         prompt: Some(Prompt {
+            files: None,
             text: "leave this queued".into(),
             mode: demi_protocol::daemon::SendMode::Auto,
             origin: Origin::Human,
@@ -1074,6 +1402,7 @@ async fn quiet_handback_keeps_branch_fences_without_draining_or_disclosing_work(
     d.reg.open_request(&pending, 1).unwrap();
     let queued = LaunchIntent {
         prompt: Some(Prompt {
+            files: None,
             text: "branch input awaiting admission".into(),
             mode: demi_protocol::daemon::SendMode::Auto,
             origin: Origin::Human,
@@ -1387,6 +1716,7 @@ async fn handback_refuses_held_queued_and_consumed_descendant_input_until_settle
         .set_held_prompts(
             &t.worker.id,
             &[Prompt {
+                files: None,
                 text: sent,
                 mode,
                 origin,
@@ -1722,6 +2052,7 @@ async fn descendant_capacity_staging_and_exit_drain_fence_handback() {
     install_handle(&d, t.worker.id.clone(), h);
     let intent = LaunchIntent {
         prompt: Some(Prompt {
+            files: None,
             text: "already queued owner input".into(),
             mode: demi_protocol::daemon::SendMode::FollowUp,
             origin: Origin::Human,

@@ -32,6 +32,8 @@ pub enum ControlResponse {
     /// (an extension command handled it), so no run events will follow.
     Prompt {
         handled: bool,
+        /// Affirmative native evidence, not inferred from absence of a queue.
+        started: bool,
     },
     /// Only explicit dispositions for a known topic prompt. A startup
     /// failure/malformed response must not masquerade as native refusal.

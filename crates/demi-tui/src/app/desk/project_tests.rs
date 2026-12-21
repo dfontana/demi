@@ -1,3 +1,5 @@
+mod files;
+
 use super::tests::{key, paint, populated};
 use super::*;
 use crate::app::host::{DeskRead, DeskReadResult};
@@ -306,7 +308,6 @@ fn local_shared_pickers_freeze_options_on_enter_not_selection() {
             page.contains("Inherit") && page.contains("fake/default") && page.contains("Thinking"),
             "{page}"
         );
-        assert!(app.presence().focused_agent_id.is_none());
         keys(&mut app, "/model");
         assert!(paint(&mut app, cols, rows).contains("Choose a project launch model"));
         enter(&mut app);
@@ -1566,7 +1567,7 @@ fn dormant_held_prompt_recovers_into_only_its_exact_draft_at_phone_sizes() {
         let lead = dormant_lead(&mut app, "batch-one");
         app.editor.set_text("My existing lead draft");
         let view = paint(&mut app, cols, rows);
-        assert!(view.contains("Alt+↑ recover"), "{view}");
+        assert!(view.contains("Alt+↑ recover text only"), "{view}");
         alt_up(&mut app);
         let Some(Work::RecoverHeld(params)) = app.pending.take() else {
             panic!("expected guarded dormant recovery, not dequeue")
@@ -1590,6 +1591,121 @@ fn dormant_held_prompt_recovers_into_only_its_exact_draft_at_phone_sizes() {
             app.drafts.get(&lead).unwrap().editor.text(),
             "  Original  \n\nMy existing lead draft"
         );
+        assert!(app.pending.is_none());
+    }
+}
+
+fn recovered_files(text: &[&str]) -> demi_protocol::daemon::InterruptResult {
+    demi_protocol::daemon::InterruptResult {
+        cleared: text.iter().map(|s| (*s).into()).collect(),
+        held_queue_warning: Some("Re-attach files before sending.".into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn file_recovery_is_read_only_even_with_held_enter_in_insert() {
+    for (cols, rows, caption, draft) in [
+        (40, 22, None, ""),
+        (40, 22, Some("Original caption"), ""),
+        (54, 28, Some("/tmp/image"), "Keep this draft"),
+        (120, 24, None, "Keep this draft"),
+    ] {
+        let mut app = app();
+        let lead = dormant_lead(&mut app, "with-files");
+        if caption.is_some() {
+            let row = app.agents.iter_mut().find(|r| r.id == lead).unwrap();
+            row.lifecycle = Lifecycle::Parked { auto: None };
+        }
+        app.focus_input();
+        app.editor.set_text(draft);
+        let view = paint(&mut app, cols, rows);
+        assert!(view.contains("Alt+↑ recover text only"), "{view}");
+        alt_up(&mut app);
+        let Some(Work::RecoverHeld(params)) = app.pending.take() else {
+            panic!("expected dormant recovery")
+        };
+        app.recover_held_done(params, Ok(recovered_files(caption.as_slice())));
+        for _ in 0..8 {
+            enter(&mut app); // legacy terminals report fresh presses, even before paint
+        }
+        app.key(KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key(KeyCode::Enter)
+        });
+        let view = paint(&mut app, cols, rows);
+        assert!(app.input_owner() == InputOwner::Message, "{view}");
+        for expected in [
+            "Read-only · not sent",
+            "Draft unchanged",
+            "Re-attach files",
+            "Space a r",
+            "Once running",
+            caption.unwrap_or("No caption to recover"),
+        ] {
+            assert!(view.contains(expected), "{view}");
+        }
+        esc(&mut app);
+        assert!(app.composer_owns_input());
+        assert_eq!(app.editor.text(), draft);
+        assert!(app.pending.is_none());
+
+        // After the held batch is gone the advertised Resume chord targets
+        // this lead without submitting a prompt or disturbing its draft.
+        let row = app.agents.iter_mut().find(|r| r.id == lead).unwrap();
+        row.held = 0;
+        row.held_recovery = None;
+        app.link.lists_due = false;
+        esc(&mut app);
+        keys(&mut app, " ar");
+        assert!(matches!(app.pending, Some(Work::Resume { ids, .. }) if ids == [lead]));
+        assert_eq!(app.editor.text(), draft);
+    }
+}
+
+#[test]
+fn checked_file_recovery_keeps_followups_without_taking_over_another_chat() {
+    for navigate in [false, true] {
+        let mut app = app();
+        let lead = dormant_lead(&mut app, "files");
+        let params = held_params(&lead, "files");
+        app.editor.set_text("Keep the lead draft");
+        app.recover_held_done(
+            params.clone(),
+            Err(OperationError::Unconfirmed("Lost reply".into())),
+        );
+        app.link.lists_due = false;
+        app.open_project_desk();
+        app.open_project_overview(lead.clone());
+        assert!(app.start_held_status_check(params.clone(), false));
+        let read = read_status(&mut app, &params, false);
+        if navigate {
+            app.desk_open_chat("director".into());
+            app.editor.set_text("Keep General");
+        }
+        app.desk_read_done(
+            read,
+            Ok(DeskReadResult::HeldRecoveryStatus(Some(recovered_files(
+                &["The caption", "Later input"],
+            )))),
+        );
+        assert!(app.exit_held_recovery_checks().is_empty());
+        if navigate {
+            assert!(app.input_owner() == InputOwner::Pane);
+            assert_eq!(app.editor.text(), "Keep General");
+            assert_eq!(app.drafts[&lead].editor.text(), "Keep the lead draft");
+            assert!(!paint(&mut app, 40, 22).contains("The caption"));
+            app.open_issues();
+        } else {
+            assert_eq!(app.editor.text(), "Keep the lead draft");
+            assert!(app.input_owner() == InputOwner::Message);
+        }
+        let view = paint(&mut app, 120, 40);
+        assert!(
+            view.contains("The caption") && view.contains("Later input"),
+            "{view}"
+        );
+        assert!(view.contains("Space a r"), "{view}");
         assert!(app.pending.is_none());
     }
 }
@@ -1985,6 +2101,7 @@ fn historical_director_scope_opens_read_only_even_if_display_linked() {
     let root = AgentId::from("director");
     app.set_director_topics_available(true);
     let id = TopicId::from("old-discussion");
+    let (_feed, target) = super::tests::attach_in_general(&mut app);
     let general = "Keep this General draft";
     app.editor.set_text(general);
     app.agents
@@ -2021,6 +2138,10 @@ fn historical_director_scope_opens_read_only_even_if_display_linked() {
     );
     assert!(app.live_composer_address().is_none());
     assert!(app.current_prompt_scope().is_none());
+    assert!(app.attachment_import_target().is_none());
+    assert!(app.current_attachment_refs().is_empty());
+    assert!(app.has_attachment_draft_identity(&target.draft));
+    assert!(!page.contains("general-only.png"));
     assert!(app.interrupt_target().is_none());
     assert!(!app.request_catalog());
     keys(&mut app, "i");

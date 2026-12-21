@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::project_reply::ProjectReply;
-use super::project_report::{ReportPath, report_prompt, threshold_succeeded};
+use super::project_report::{ReportPath, ReportPrompt, report_prompt, threshold_succeeded};
 use super::wire;
 
 const STATUS_KEY: &str = "demi.project_origin.v1";
@@ -256,22 +256,26 @@ impl ProjectPrompt {
         hydrating: bool,
     ) -> Option<Self> {
         let text = r["message"].as_str()?;
-        let eligible = !hydrating && report_prompt(r).is_some();
+        let report = if hydrating { None } else { report_prompt(r) };
+        let attachment = matches!(report, Some(ReportPrompt::Attachment));
+        if !attachment && r["_meta"]["demi"].get("attachmentPromptExcerpt").is_some() {
+            return None;
+        }
         let (phase, report_path) = match witness.state {
             // The shim can write stdin before Pi binds session_start. Hold
             // just this one prompt; require the real ready/0 marker
             // before preparation/1, never infer an epoch from later traffic.
-            WitnessState::New if eligible => (Phase::Ready, ReportPath::ReportOnly),
+            WitnessState::New if report.is_some() => (Phase::Ready, ReportPath::ReportOnly),
             WitnessState::Active {
                 attempt,
                 phase: WitnessPhase::Idle,
                 ..
             } => (
                 Phase::Prepared(attempt.checked_add(1)?),
-                if eligible {
-                    ReportPath::Eligible
-                } else {
-                    ReportPath::Strict
+                match report {
+                    Some(ReportPrompt::Attachment) => ReportPath::ReportOnly,
+                    Some(_) => ReportPath::Eligible,
+                    None => ReportPath::Strict,
                 },
             ),
             _ => return None,
@@ -283,6 +287,7 @@ impl ProjectPrompt {
         }
         if !r["images"].is_null()
             || (topic.is_none()
+                && !attachment
                 && !matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp")))
         {
             return None;

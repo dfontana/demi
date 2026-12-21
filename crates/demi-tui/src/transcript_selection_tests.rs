@@ -23,7 +23,7 @@ fn fixture(body: ItemBody) -> (App, FakeClipboard) {
     let clipboard = FakeClipboard::default();
     let mut app = app();
     app.focus = Focus::Transcript;
-    app.clipboard = Box::new(clipboard.clone());
+    app.clipboard = Some(Box::new(clipboard.clone()));
     app.transcript.view = TranscriptView::new(vec![Item {
         id: 0,
         rev: 0,
@@ -328,10 +328,10 @@ fn reviewed_table_drag_copies_logical_cell_without_border_highlighting() {
 #[test]
 fn clipboard_failure_is_nonfatal_and_never_shows_success() {
     let (mut app, _) = text_fixture("hello world");
-    app.clipboard = Box::new(FakeClipboard {
+    app.clipboard = Some(Box::new(FakeClipboard {
         fail: true,
         ..FakeClipboard::default()
-    });
+    }));
     screen(&mut app, 60, 15);
     press(&mut app, 0, 0);
     release(&mut app, 0, 4, Instant::now());

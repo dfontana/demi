@@ -488,6 +488,16 @@ impl App {
         let Some(scope) = self.current_prompt_scope() else {
             return;
         };
+        if let DraftScope::Chat(id) = &scope {
+            if self.has_attachment_refs(id) {
+                self.notice(
+                    Severity::Warning,
+                    "Remove attachments before stashing or restoring this draft",
+                );
+                return;
+            }
+            self.forget_empty_attachment_draft(id);
+        }
         fn toggle<K>(
             slot: Entry<'_, K, StashedPrompt>,
             editor: &mut Editor,

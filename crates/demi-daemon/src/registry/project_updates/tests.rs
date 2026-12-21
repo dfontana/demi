@@ -391,6 +391,7 @@ fn durable_branch_blockers_refuse_report_without_affecting_normal_delivery() {
     reg.set_held_prompts(
         &child.id,
         &[crate::admission::Prompt {
+            files: None,
             text: "Held input".into(),
             origin: demi_protocol::meta::Origin::Human,
             mode: demi_protocol::daemon::SendMode::Auto,

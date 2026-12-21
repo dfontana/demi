@@ -53,7 +53,7 @@ pub fn valid_project_model(value: &str) -> bool {
 }
 
 /// Create a direct lead under the exact selected director. Opening a draft
-/// is entirely local; only its first explicit ordinary prompt reaches here.
+/// does not create a lead. Only its explicit first submission reaches here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectCreateParams {
@@ -61,6 +61,9 @@ pub struct ProjectCreateParams {
     /// Fresh client-generated ULID. Never reuse it for a different intent.
     pub operation_id: String,
     pub text: String,
+    /// Never paths. Only the resulting owner-held lead can receive these files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<crate::attachment::ProjectAttachments>,
     /// Explicit provider/id for the new writer only. Requires the
     /// launch-options capability. Absent keeps the daemon's normal default.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,16 +1,15 @@
 //! Export an allowlisted summary, never the Issue reader's display text.
 
-use super::{App, Worker, message::RecoveryOrigin, with_terminal_suspended};
+use super::{App, message::RecoveryOrigin, with_terminal_suspended};
 use std::{env::VarError, fmt::Write as _, io::Write as _, process::Command};
 
 impl App {
-    pub(super) fn export_issues(&mut self, worker: Option<&Worker>) -> Result<(), String> {
-        self.export_issues_with(worker, || std::env::var("EDITOR"))
+    pub(super) fn export_issues(&mut self) -> Result<(), String> {
+        self.export_issues_with(|| std::env::var("EDITOR"))
     }
 
     fn export_issues_with(
         &mut self,
-        worker: Option<&Worker>,
         read_editor: impl FnOnce() -> Result<String, VarError>,
     ) -> Result<(), String> {
         if self.action.is_some() {
@@ -33,10 +32,9 @@ impl App {
             .map_err(|_| "Could not locate the temporary issue summary.")?;
         editor.arg(path);
 
-        self.begin_terminal_handoff(worker);
+        self.begin_terminal_handoff();
         let result = with_terminal_suspended(|| editor.status());
         self.finish_terminal_handoff();
-        self.title_request_count = None;
         self.redraw_after_external = true;
 
         // Never reopen the path: it may now contain edited bytes or no longer
@@ -181,7 +179,6 @@ mod tests {
             app.recovery(origin, Severity::Error, PRIVATE, PRIVATE);
         }
         app.open_issues();
-        app.title_request_count = Some(5);
         app
     }
 
@@ -203,7 +200,7 @@ mod tests {
         let unused = || panic!("EDITOR should not be consulted");
         let mut empty = App::default();
         assert_eq!(
-            empty.export_issues_with(None, unused).unwrap_err(),
+            empty.export_issues_with(unused).unwrap_err(),
             "No unresolved issues to export."
         );
         assert!(!empty.redraw_after_external);
@@ -217,46 +214,30 @@ mod tests {
             let mut app = app_with_issues_and_drafts();
             app.start_action(action.clone());
             assert_eq!(
-                app.export_issues_with(None, unused).unwrap_err(),
+                app.export_issues_with(unused).unwrap_err(),
                 "Finish the pending attach or review before opening an editor."
             );
             assert_eq!(app.action.as_ref().unwrap().request.as_ref(), Some(&action));
-            assert_eq!(app.title_request_count, Some(5));
             assert!(!app.redraw_after_external);
             check_preserved(&app);
         }
     }
 
     #[test]
-    fn full_worker_mailbox_does_not_block_opening_the_editor() {
-        use crate::worker::Work;
-        use std::{sync::mpsc, thread, time::Duration};
+    fn editor_handoff_retires_pending_alert_negotiation() {
+        use crate::terminal::alerts::Support;
 
-        let (commands, queued) = mpsc::sync_channel(1);
-        assert!(commands.try_send(Work::Snapshot).is_ok());
-        let (_reply_tx, replies) = mpsc::channel();
-        let worker = Worker::command_channels(commands, replies);
-        let (done, finished) = mpsc::channel();
-        let export = thread::spawn(move || {
-            let mut app = app_with_issues_and_drafts();
-            let result = app.export_issues_with(Some(&worker), || {
-                Ok("/bin/sh -c 'test -s \"$1\"' fake-editor".into())
-            });
-            check_preserved(&app);
-            assert!(app.redraw_after_external);
-            let _ = done.send(result);
-        });
-
-        // Keep the only slot occupied until the export returns. On timeout the
-        // receiver drops during unwinding, unblocking a regressed blocking send.
-        assert_eq!(
-            finished
-                .recv_timeout(Duration::from_secs(3))
-                .expect("export blocked on a full worker mailbox"),
-            Ok(())
-        );
-        assert!(matches!(queued.try_recv(), Ok(Work::Snapshot)));
-        export.join().unwrap();
+        let mut app = app_with_issues_and_drafts();
+        app.tty
+            .alerts
+            .acquire(&mut std::io::sink(), true, std::time::Instant::now())
+            .unwrap();
+        assert_eq!(app.tty.alerts.support(), Support::Unverified);
+        app.export_issues_with(|| Ok("/bin/sh -c 'test -s \"$1\"' fake-editor".into()))
+            .unwrap();
+        assert_eq!(app.tty.alerts.support(), Support::NotChecked);
+        check_preserved(&app);
+        assert!(app.redraw_after_external);
     }
 
     #[test]
@@ -277,12 +258,8 @@ mod tests {
             (Ok("  ".into()), "$EDITOR does not specify a program."),
             (Ok("'' arg".into()), "$EDITOR does not specify a program."),
         ] {
-            assert_eq!(
-                app.export_issues_with(None, || setting).unwrap_err(),
-                message
-            );
+            assert_eq!(app.export_issues_with(|| setting).unwrap_err(), message);
             assert!(!app.redraw_after_external);
-            assert_eq!(app.title_request_count, Some(5));
             check_preserved(&app);
         }
     }
@@ -324,7 +301,7 @@ esac
                 shlex::try_quote(capture.to_str().unwrap()).unwrap(),
             );
             let mut app = app_with_issues_and_drafts();
-            assert_eq!(app.export_issues_with(None, || Ok(setting)), result);
+            assert_eq!(app.export_issues_with(|| Ok(setting)), result);
             let path = fs::read_to_string(capture.join("path")).unwrap();
             assert!(
                 !std::path::Path::new(&path).exists(),
@@ -337,7 +314,6 @@ esac
                 EXPECTED.as_bytes()
             );
             assert!(app.redraw_after_external);
-            assert_eq!(app.title_request_count, None);
             check_preserved(&app);
         }
 
@@ -347,11 +323,10 @@ esac
             .unwrap()
             .into_owned();
         assert_eq!(
-            app.export_issues_with(None, || Ok(setting)).unwrap_err(),
+            app.export_issues_with(|| Ok(setting)).unwrap_err(),
             "Could not start $EDITOR for the issue summary."
         );
         assert!(app.redraw_after_external);
-        assert_eq!(app.title_request_count, None);
         check_preserved(&app);
     }
 }

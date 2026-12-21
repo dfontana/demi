@@ -3,7 +3,7 @@
 //! Managed generated data lives under the versioned `cache/scopes/v1` namespace.
 
 pub(crate) mod fs;
-mod witness;
+pub(crate) mod witness;
 
 use std::ffi::OsStr;
 use std::os::fd::OwnedFd;

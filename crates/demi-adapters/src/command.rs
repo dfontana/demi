@@ -12,6 +12,14 @@ pub enum HarnessCommand {
         mode: SendMode,
         origin: Origin,
     },
+    /// Start from idle only; never enqueue if the native writer became busy.
+    SendIdle {
+        text: String,
+        origin: Origin,
+        /// The owner's original words only, separate from the recipient's
+        /// rendered attachment references. A blank draft uses a generic label.
+        attachment_prompt_excerpt: String,
+    },
     /// Same follow-up prompt as `Send`; the adapter may journal display-only
     /// provenance if it can also prove which transcript message consumed it.
     DeliverProjectResult {

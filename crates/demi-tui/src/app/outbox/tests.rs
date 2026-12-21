@@ -65,7 +65,7 @@ fn offline_enter_and_dismissing_issue_do_not_rearm_exact_submission() {
     app.stash_current_prompt();
     assert!(!app.has_current_stash());
     app.external_editor = |_, text| Ok(text.to_owned());
-    app.edit_externally(ExternalEditorTarget::Input, None);
+    app.edit_externally(ExternalEditorTarget::Input);
     assert!(
         app.chat_draft_is_unconfirmed(),
         "no-op editor return is not new text"

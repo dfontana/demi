@@ -1,5 +1,16 @@
 //! Terminal lifecycle and the reusable inline-suspend boundary.
 
+pub(crate) mod alerts;
+pub(crate) mod clipboard;
+pub(crate) mod drop;
+mod input;
+mod path;
+pub(crate) mod probe;
+mod status;
+
+pub(crate) use input::Input;
+pub(crate) use path::{Screen, TerminalPath};
+
 use std::io::{self, Write};
 use std::panic::{self, PanicHookInfo};
 use std::sync::Once;
@@ -39,7 +50,7 @@ pub(crate) fn report_all_key_events(out: &mut impl Write, enabled: bool) -> io::
     Ok(())
 }
 
-pub(crate) fn set_title(out: &mut impl Write, title: &str) -> io::Result<()> {
+fn set_title(out: &mut impl Write, title: &str) -> io::Result<()> {
     write!(out, "\x1b]2;{title}\x1b\\")
 }
 
@@ -99,6 +110,7 @@ fn initialize_terminal() -> io::Result<()> {
         PushKeyboardEnhancementFlags(BASE_KEYS)
     )?;
     ALL_KEY_EVENTS.store(false, Ordering::Relaxed);
+    set_title(&mut out, "demi")?;
     out.flush()
 }
 

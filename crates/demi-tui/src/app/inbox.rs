@@ -5,7 +5,7 @@ use super::message::{RecoveryOrigin, Severity};
 use super::surface;
 use super::{App, ExternalEditorTarget, Focus, InputOwner, scroll_into_view};
 use crate::editor::{self, Editor, Outcome};
-use crate::worker::{Work, Worker};
+use crate::worker::Work;
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::acp::{
@@ -664,12 +664,7 @@ impl App {
         }
     }
 
-    pub(super) fn inbox_key(
-        &mut self,
-        key: KeyEvent,
-        worker: Option<&Worker>,
-        inferred_arrow: bool,
-    ) {
+    pub(super) fn inbox_key(&mut self, key: KeyEvent, inferred_arrow: bool) {
         if matches!(key.code, CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab)
             && self.shared_key(key)
         {
@@ -685,7 +680,7 @@ impl App {
             // An inferred arrow tap can navigate, even to another request,
             // but isn't evidence that the Enter used to open it was released.
             let review_enter = self.inbox.forms.last_review_enter;
-            self.inbox_detail_key(key, worker);
+            self.inbox_detail_key(key);
             if inferred_arrow {
                 self.inbox.forms.last_review_enter = review_enter;
             }
@@ -787,7 +782,7 @@ impl App {
         }
     }
 
-    fn inbox_detail_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
+    fn inbox_detail_key(&mut self, key: KeyEvent) {
         if let Some(ended) = &self.inbox.forms.ended {
             if key.kind == KeyEventKind::Press {
                 match key.code {
@@ -903,7 +898,7 @@ impl App {
                 Outcome::Submit(_) => {}
                 Outcome::Escape => self.inbox_escape(),
                 Outcome::ExternalEditor => {
-                    self.edit_externally(ExternalEditorTarget::Inbox, worker);
+                    self.edit_externally(ExternalEditorTarget::Inbox);
                 }
                 Outcome::Yank(text) => self.yank(text),
                 Outcome::Handled => {}

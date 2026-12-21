@@ -299,7 +299,7 @@
   },
   "$defs": {
     "Notification": {
-      "description": "Server push after `events.subscribe`, or claims for a bridge.",
+      "description": "Server push on a subscription or a live bridge connection.",
       "oneOf": [
         {
           "description": "The subscriber fell too far behind and this subscription ended:\nsubscribe again `since` the last cursor seen.",
@@ -2556,6 +2556,15 @@
             }
           ]
         },
+        "attachmentWriter": {
+          "description": "Owner-only headless launch eligible for terminal file transfer.\nMissing or zero must never arm a file drop or clipboard image read.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "usage": {
           "anyOf": [
             {
@@ -3389,7 +3398,7 @@
           ]
         },
         "desktopEnvironment": {
-          "description": "Desktop-session variables from a TUI only. Demid captures the first\nTUI hello and uses them only for notification delivery.",
+          "description": "Legacy TUI field, accepted for wire compatibility only. Modern clients\nnever send it and demid does not use or store it.",
           "anyOf": [
             {
               "$ref": "#/$defs/DesktopEnvironment"
@@ -3415,6 +3424,11 @@
           ]
         },
         {
+          "description": "Modern TUI, recognized before registration. Older daemons must reject\nthis kind instead of registering it for native desktop delivery.",
+          "type": "string",
+          "const": "terminal_tui"
+        },
+        {
           "description": "`demi-bridge` inside a Pi process Demi launched (M2-03).",
           "type": "string",
           "const": "bridge"
@@ -3427,7 +3441,7 @@
       ]
     },
     "DesktopEnvironment": {
-      "description": "Environment needed by the cross-Unix desktop notification API.\nValues are transient and are never written to logs or the registry.",
+      "description": "Legacy desktop notifier environment; ignored by current daemons.",
       "type": "object",
       "properties": {
         "dbusSessionBusAddress": {

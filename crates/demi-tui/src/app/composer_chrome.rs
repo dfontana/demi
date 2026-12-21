@@ -194,7 +194,7 @@ impl App {
             return;
         }
         let width = usize::from(area.width);
-        let stashed = self.has_current_stash();
+        let stashed = self.has_current_stash() && !self.tty.drops.hovering();
         let stash = if stashed && width >= 32 {
             " ● Stashed "
         } else if stashed && width >= 10 {
@@ -204,12 +204,15 @@ impl App {
         };
         let room = width.saturating_sub(stash.width());
         let needs_check = self.send_needs_check(&agent.id);
+        let attachment = self.import_label(agent, room.saturating_sub(2));
         let activity = self.confirmed_composer_activity();
         // A local progress label isn't evidence of work, but it also doesn't
         // erase fresh work evidence. Leave it whole; only spare rule cells move.
         let working = completion.is_none() && activity.is_some();
         let ink_reserve = usize::from(working && room >= 20) * 4;
-        let message = if needs_check && feedback.input.is_none() {
+        let message = if let Some(label) = attachment {
+            label
+        } else if needs_check && feedback.input.is_none() {
             let room = room.saturating_sub("Check: send to ".width() + 2);
             Line::styled(
                 format!(
@@ -300,6 +303,23 @@ impl App {
         };
         let mut left = mode.spans;
         let current = self.telemetry_current();
+        // An outstanding terminal transfer consumes Enter and Esc before
+        // project actions. Keep the audience visible, not a false Send hint.
+        let cancel = if (owner == InputOwner::Pane
+            && self.focus == Focus::Input
+            && self.editor.is_inserting())
+            || self.painted_project_input().is_some()
+        {
+            if self.import_pending() {
+                Some("Esc cancel copy")
+            } else if self.paste_pending() {
+                Some("Esc cancel paste")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if owner == InputOwner::Pane
             && current
             && self.direct.live_supported
@@ -310,6 +330,14 @@ impl App {
         {
             let shared = (authority.handler == ProjectHandler::Director)
                 .then_some("Shared reply + prompt excerpt");
+            let used = left.iter().map(Span::width).sum::<usize>();
+            if cancel.is_some()
+                && shared.is_some_and(|s| used + s.width() + "    Esc cancel".width() > width)
+            {
+                // At 40 columns keep both the sharing disclosure and the
+                // escape route; the ordinary mode badge can wait.
+                left.clear();
+            }
             let used = left.iter().map(Span::width).sum::<usize>();
             let gap = usize::from(used != 0) * 2;
             if self.chat_header.authority_painted(&id)
@@ -324,6 +352,23 @@ impl App {
             } else {
                 self.direct.send_paint_clipped = Some(id);
             }
+        }
+        if let Some(hint) = cancel {
+            let used = left.iter().map(Span::width).sum::<usize>();
+            let gap = if used == 0 {
+                ""
+            } else if used + 2 + hint.width() <= width {
+                "  "
+            } else {
+                " "
+            };
+            let hint = if used + gap.len() + hint.width() <= width {
+                hint
+            } else {
+                "Esc cancel"
+            };
+            left.push(Span::raw(gap));
+            left.push(Span::styled(hint, theme::MUTED));
         }
         if owner == InputOwner::Pane
             && self.focus != Focus::Inbox
@@ -345,14 +390,14 @@ impl App {
             .and_then(|row| row.extension_status.get(MCP_STATUS_KEY))
             .map(|raw| safe_inline(&plain_text(raw)))
             .unwrap_or_default();
-        let direct = (owner == InputOwner::Pane && current)
+        let direct = (owner == InputOwner::Pane && current && cancel.is_none())
             .then(|| self.direct_footer_hints(width))
             .flatten();
         let hints: &[&str] = if self.chat_header.detail.is_some() {
             &["Esc back"]
         } else if self.panels.active() {
             &["Esc panel close"]
-        } else if owner != InputOwner::Pane || direct.is_some() {
+        } else if owner != InputOwner::Pane || direct.is_some() || cancel.is_some() {
             &[]
         } else if !current && self.link.problem.is_some() {
             if self.issue_categories().next().is_some() {
@@ -420,6 +465,13 @@ impl App {
                 }
             });
         let mut hints = Vec::new();
+        if !transcript
+            && !blocked
+            && self.editor.is_inserting()
+            && let Some(hint) = self.attachment_footer_hint(id)
+        {
+            return Some(vec![(hint, theme::ATTENTION)]);
+        }
         if !blocked && self.direct.send_paint_clipped.as_ref() == Some(id) {
             hints.push(("Enlarge to send", theme::ATTENTION));
         }

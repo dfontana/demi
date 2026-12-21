@@ -1074,7 +1074,6 @@ fn stale_refusal_refreshes_the_link_but_does_not_replay_the_fold_choice() {
 fn a_dead_command_worker_retires_a_queued_chat_view_change() {
     let mut app = rich_app("lead");
     app.editor.set_text("keep this draft");
-    app.link.reported_presence = Some(app.presence());
     app.commands_due = true;
     let (commands, rx) = mpsc::sync_channel(1);
     let (tx, replies) = mpsc::sync_channel(1);
@@ -1120,7 +1119,6 @@ fn chat_mailbox_rejection_is_not_attempted_for_either_write() {
                     false,
                 )],
             );
-            app.link.reported_presence = Some(app.presence());
             app.commands_due = false;
             draw(&mut app, 80, 24);
             match operation {

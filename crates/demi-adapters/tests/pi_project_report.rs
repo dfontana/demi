@@ -455,6 +455,84 @@ fn steer_input(c: &mut PiCodec, text: &str, origin: Origin) -> Value {
     serde_json::from_str(&encoded.lines[0]).unwrap()
 }
 
+fn attachment_input(c: &mut PiCodec) -> Value {
+    let encoded = c
+        .encode_with_responses(&HarnessCommand::SendIdle {
+            text: "Check sample\n\nAttached files (local paths):\n- \"/cache/sample.txt\"".into(),
+            origin: Origin::Human,
+            attachment_prompt_excerpt: "Check sample".into(),
+        })
+        .unwrap();
+    serde_json::from_str(&encoded.lines[0]).unwrap()
+}
+
+#[test]
+fn only_a_started_idle_attachment_can_open_a_fresh_report() {
+    for case in [
+        "idle",
+        "early",
+        "queued",
+        "absent",
+        "empty",
+        "wrong origin",
+        "mixed meta",
+        "mixed input",
+        "streamed",
+        "null mode",
+        "changed opening",
+        "command",
+    ] {
+        let mut c = PiCodec::new("lead".into(), 4, "session", "/repo");
+        if case != "early" {
+            origin(&mut c, "ready", 0);
+        }
+        let mut prompt = attachment_input(&mut c);
+        assert!(prompt.get("streamingBehavior").is_none());
+        let meta = &mut prompt["_meta"]["demi"];
+        match case {
+            "absent" => {
+                meta.as_object_mut()
+                    .unwrap()
+                    .remove("attachmentPromptExcerpt");
+            }
+            "empty" => meta["attachmentPromptExcerpt"] = json!(""),
+            "wrong origin" => meta["origin"] = json!("director"),
+            "mixed meta" => meta["other"] = json!(true),
+            "mixed input" => prompt["images"] = json!([]),
+            "streamed" => prompt["streamingBehavior"] = json!("steer"),
+            "null mode" => prompt["streamingBehavior"] = Value::Null,
+            "command" => prompt["message"] = json!("!echo do not run"),
+            _ => {}
+        }
+        record_input(&mut c, &prompt);
+        if case == "early" {
+            origin(&mut c, "ready", 0);
+        }
+        let disposition = if case == "queued" {
+            "queued"
+        } else {
+            "started"
+        };
+        let text = if case == "changed opening" {
+            "Other text"
+        } else {
+            prompt["message"].as_str().unwrap()
+        };
+        let user = begin(&mut c, 1, disposition, prompt["id"].as_str().unwrap(), text);
+        let assistant = stream(&mut c, 101, "stop", &[FINISHED]);
+        manifest(&mut c, &[user, assistant], false);
+        report(&mut c, report_body(1, FINISHED));
+        origin(&mut c, "settled", 1);
+        let s = settle(&mut c, Some(false));
+        assert_eq!(s.text, FINISHED);
+        assert_eq!(
+            s.report.map(|r| r.outcome),
+            matches!(case, "idle" | "early").then_some(ReportOutcome::Complete),
+            "{case}"
+        );
+    }
+}
+
 fn record_input(c: &mut PiCodec, r: &Value) {
     c.decode_input(r.to_string().as_bytes(), Timestamp(1));
 }
@@ -716,6 +794,7 @@ fn incomplete_or_competing_steer_evidence_keeps_settlement_raw() {
         "extra user",
         "extra queue lane",
         "extra queue row",
+        "attachment",
         "followUp",
         "Demi mail",
         "harness",
@@ -745,6 +824,7 @@ fn incomplete_or_competing_steer_evidence_keeps_settlement_raw() {
         out(&mut c, metadata::custom(1, "todo"));
         let mut steer = steer_input(&mut c, STEER1, Origin::Director);
         match scenario {
+            "attachment" => steer = attachment_input(&mut c),
             "followUp" => steer["streamingBehavior"] = json!("followUp"),
             "Demi mail" => steer["_meta"]["demi"]["origin"] = json!("demi"),
             "harness" => steer["_meta"]["demi"]["origin"] = json!("harness"),

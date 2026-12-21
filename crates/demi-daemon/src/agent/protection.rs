@@ -67,7 +67,7 @@ impl Actor {
                         matches!(
                             receipt,
                             PendingControl::Prompt { .. }
-                                | PendingControl::ProjectOpening(_)
+                                | PendingControl::ProjectOpening { .. }
                                 | PendingControl::SendPreflight { .. }
                         )
                     })))

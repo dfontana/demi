@@ -229,6 +229,7 @@ async fn dormant_internal_input_and_never_started_tasks_cannot_join_later_shared
         .result(rpc_method::PROJECT_TAKE_QUIET, json!(t.take(0, None)))
         .await;
     let input = crate::admission::Prompt {
+        files: None,
         text: "private internal message".into(),
         mode: demi_protocol::daemon::SendMode::Auto,
         origin: Origin::Agent,

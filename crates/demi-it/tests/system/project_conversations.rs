@@ -134,6 +134,62 @@ fn visible_desk_rows<'a>(page: &str, lines: &'a [String]) -> Vec<(bool, &'a str,
 }
 
 #[test]
+fn terminal_status_only_finishes_a_verified_complete_lead_report() {
+    let mut world = World::sandbox();
+    enable_worker_witness(&mut world);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+    // Hold this lead: its result must not start a separate director turn.
+    let take = owner.ok(
+        "project.takeQuiet",
+        json!({"directorId":root,"leadId":lead,"expectedRevision":0,
+            "operationId":"01M9TH7A28JVDZ30P89K9R7501"}),
+    );
+    assert_eq!(take["disposition"]["status"], "applied");
+    let mut tui = open_tui(&world);
+    tui.send(b"\x1b]7501;?\x1b\\\x1b[?1;2c");
+    const CLEAR: &[u8] = b"\x1b]7501;state=clear:id=demi\x1b\\";
+    const DONE: &[u8] = b"\x1b]7501;state=done:id=demi:app=demi\x1b\\";
+    const WORKING: &[u8] = b"\x1b]7501;state=working:id=demi:app=demi\x1b\\";
+    tui.wait_for("status negotiation", WAIT, |t| t.output_contains(CLEAR));
+    for (turn, outcome, reply) in [
+        (1, "chat", "Outcome: chat\nHere is an ordinary reply."),
+        (2, "blocked", "Outcome: blocked\nI need the export."),
+        (3, "missing", "Done, but without a report header."),
+        (4, "complete", "Outcome: complete\nI verified the export."),
+    ] {
+        let prompt = format!("Check {turn}");
+        let gate = gate_report(&world, &mut owner, &lead, turn, &prompt, None, reply);
+        let since = tui.output().len();
+        let emitted =
+            |t: &TuiPty, bytes: &[u8]| t.output()[since..].windows(bytes.len()).any(|w| w == bytes);
+        owner.ok(
+            "agents.send",
+            json!({"id":lead,"text":prompt,
+            "authority":{"leadId":lead,"revision":1}}),
+        );
+        tui.wait_for("work outside the selected chat", WAIT, |t| {
+            emitted(t, WORKING)
+        });
+        assert!(!emitted(&tui, DONE));
+        gate.release();
+        settled_reply(&mut owner, &lead, reply);
+        assert_eq!(
+            owner.ok("agents.get", json!({"id":lead}))["row"]["lastSettledTurn"],
+            json!({"turn":turn,"status":"done","reportOutcome":outcome})
+        );
+        tui.wait_for(outcome, WAIT, |t| {
+            emitted(t, if outcome == "complete" { DONE } else { CLEAR })
+        });
+        assert_eq!(emitted(&tui, DONE), outcome == "complete");
+        assert!(addressed_to(&tui, "director"));
+    }
+    tui.quit();
+}
+
+#[test]
 fn updates_acknowledges_one_visible_item_and_advances_through_exact_excerpts() {
     let mut world = World::sandbox();
     enable_worker_witness(&mut world);
@@ -519,7 +575,7 @@ fn delegate(world: &World, director: &str, target: &str, body: &str) {
         .ok("agents.send", json!({"id":target,"text":body}));
 }
 
-fn project_witness(kind: &str, attempt: u64) -> Value {
+pub(super) fn project_witness(kind: &str, attempt: u64) -> Value {
     json!({"type":"extension_ui_request","method":"setStatus",
         "statusKey":"demi.project_origin.v1",
         "statusText":json!({"kind":kind,"epoch":"fake-epoch","attempt":attempt}).to_string()})
@@ -551,7 +607,7 @@ fn enable_project_witness(world: &mut World, role: &str) {
         .push(("DEMI_PI_COMMAND".into(), command.to_string()));
 }
 
-fn director_exchange(input: &str, output: &str, attempt: Option<u64>) -> Value {
+pub(super) fn director_exchange(input: &str, output: &str, attempt: Option<u64>) -> Value {
     let at = 1_734_000_000_000_u64 + 10 * attempt.unwrap_or(0);
     let user = json!({"role":"user","timestamp":at,"content":[{"type":"text","text":input}]});
     let assistant = json!({"role":"assistant","timestamp":at+3,"stopReason":"stop",
@@ -619,7 +675,7 @@ fn report_gate(world: &World, owner: &mut Client, lead: &str) -> ReportGate {
     }
 }
 
-fn report_marker(world: &World, authority: &Value, attempt: u32, output: &str) -> Value {
+pub(super) fn report_marker(world: &World, authority: &Value, attempt: u32, output: &str) -> Value {
     let digest = world
         .cmd("node")
         .args([

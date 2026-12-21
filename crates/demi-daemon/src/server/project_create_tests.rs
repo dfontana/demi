@@ -25,6 +25,7 @@ async fn opts_capability_is_owner_only_and_does_not_replace_legacy_creation() {
             let has = |capability: &str| info.capabilities.iter().any(|s| s == capability);
             assert_eq!(has(project::LIGHTWEIGHT_PROJECTS_CAPABILITY), is_owner);
             assert_eq!(has(project::PROJECT_REPOSITORY_CAPABILITY), is_owner);
+            assert_eq!(has(attachment::PROJECT_CAPABILITY), is_owner);
             assert_eq!(
                 has(project::PROJECT_LAUNCH_OPTIONS_CAPABILITY),
                 is_owner && !conflict

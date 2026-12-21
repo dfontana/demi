@@ -125,6 +125,7 @@ pub(super) struct ExitPlan {
     topic_checks: Vec<String>,
     answer_checks: Vec<RequestId>,
     catalogue_checks: Vec<(AgentId, u64)>,
+    attachment_checks: Vec<(AgentId, u64)>,
     project_create_checks: Vec<(AgentId, String)>,
     held_recovery_checks: Vec<demi_protocol::project::ProjectRecoverHeldParams>,
     review_notes: usize,
@@ -141,6 +142,7 @@ impl ExitPlan {
             || !self.topic_checks.is_empty()
             || !self.answer_checks.is_empty()
             || !self.catalogue_checks.is_empty()
+            || !self.attachment_checks.is_empty()
             || !self.project_create_checks.is_empty()
             || !self.held_recovery_checks.is_empty()
             || self.review_notes > 0
@@ -209,6 +211,12 @@ impl ExitPlan {
             lines.push(warning(format!(
                 "Local command send checks lost ({}).",
                 self.catalogue_checks.len()
+            )));
+        }
+        if !self.attachment_checks.is_empty() {
+            lines.push(warning(format!(
+                "Local attachment send checks lost ({}).",
+                self.attachment_checks.len()
             )));
         }
         if !self.project_create_checks.is_empty() {
@@ -568,6 +576,11 @@ impl App {
                 scoped_drafts.push(("unbound".into(), "Unbound draft".into()));
             }
         }
+        for id in self.attachment_draft_ids() {
+            if !drafts.iter().any(|(at, _)| at == id) {
+                drafts.push((id.clone(), self.agent_name(id)));
+            }
+        }
         scoped_drafts.sort();
         let mut stashes: Vec<_> = self
             .prompt_stashes
@@ -584,6 +597,7 @@ impl App {
             topic_checks: self.exit_unconfirmed_topic_operations(),
             answer_checks: self.exit_answer_checks(),
             catalogue_checks: self.exit_catalogued_send_checks(),
+            attachment_checks: self.attachment_exit_checks(),
             project_create_checks: self.exit_project_create_checks(),
             held_recovery_checks: self.exit_held_recovery_checks(),
             review_notes: self.staged_review_notes.len(),
@@ -940,6 +954,7 @@ mod tests {
             topic_checks: vec!["topic-op".into()],
             answer_checks: vec!["request".into()],
             catalogue_checks: vec![(lead.clone(), 2)],
+            attachment_checks: vec![],
             project_create_checks: vec![(lead.clone(), "project-op".into())],
             held_recovery_checks: vec![demi_protocol::project::ProjectRecoverHeldParams {
                 id: lead.clone(),

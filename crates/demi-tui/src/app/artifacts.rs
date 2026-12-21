@@ -551,12 +551,7 @@ impl App {
                 if key.kind == KeyEventKind::Press && !self.artifacts.wheel_unpainted =>
             {
                 if let Some(url) = self.artifacts.selected_url().map(str::to_owned) {
-                    match self.clipboard.set_text(url) {
-                        Ok(()) => self.notice(Severity::Info, "Artifact URL sent to clipboard"),
-                        Err(error) => {
-                            self.notice(Severity::Error, super::clipboard_unavailable(error))
-                        }
-                    }
+                    self.copy_report(url, "Copied artifact URL".into());
                 } else {
                     self.notice(Severity::Warning, "No artifact URL to copy");
                 }
@@ -971,7 +966,7 @@ mod tests {
 
         let mut app = unpublish_fixture();
         let copied = Rc::new(RefCell::new(Vec::new()));
-        app.clipboard = Box::new(Clipboard(copied.clone()));
+        app.clipboard = Some(Box::new(Clipboard(copied.clone())));
         let Some(Ok(list)) = &mut app.artifacts.result else {
             panic!("loaded shelf")
         };
@@ -1153,7 +1148,7 @@ mod tests {
         let project = AgentId::from("project-lead");
         app.agents.push(row("project-lead"));
         let clipboard = Clipboard::default();
-        app.clipboard = Box::new(clipboard.clone());
+        app.clipboard = Some(Box::new(clipboard.clone()));
 
         assert!(app.open_project_artifacts(&project));
         assert_eq!(app.selected, Some(AgentId::from("agent-a")));
@@ -1282,7 +1277,7 @@ mod tests {
             &["http://owner.invalid/review/".to_owned()]
         );
         assert_eq!(app.selected, Some(AgentId::from("agent-a")));
-        assert_eq!(app.notice_text(), "Artifact URL sent to clipboard");
+        assert_eq!(app.notice_text(), "Copied artifact URL");
         app.artifacts_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, super::super::Focus::Projects);
     }

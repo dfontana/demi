@@ -12,6 +12,7 @@ use demi_daemon::util::Result;
 use demi_daemon::workspace::Jj;
 use demi_protocol::env::{CommandEnv, has_command_program};
 use demi_render::theme;
+use demi_tui::{Capability, TerminalProbe, probe_terminal};
 use nix::unistd::{AccessFlags, access};
 use ratatui::backend::IntoCrossterm;
 use ratatui::crossterm::style::{ContentStyle, StyledContent};
@@ -61,6 +62,9 @@ pub(super) fn run(paths: &Paths) -> Result<()> {
     let (ntfy, review) = optional(&config, path);
     report.finding("curl (ntfy):", ntfy);
     report.finding("Viewer (review):", review);
+
+    outln!();
+    report.terminal();
 
     let status = match Client::probe(paths) {
         DaemonProbe::NoSocket => Finding("not running (no socket at this location)", theme::MUTED),
@@ -112,6 +116,43 @@ impl Report {
         );
     }
 
+    fn terminal(&self) {
+        let skip = match probe_terminal(|direct| {
+            let note = if direct {
+                " (checking this path; wait before typing):"
+            } else {
+                " (possible relay; checking status only; wait before typing):"
+            };
+            self.title("Terminal", note);
+        }) {
+            Ok(TerminalProbe::Checked {
+                clipboard,
+                drops,
+                desktop,
+                status,
+            }) => {
+                for (label, answer) in [
+                    ("Clipboard 5522:", clipboard),
+                    ("Drops 72:", drops),
+                    ("Desktop 99:", desktop),
+                    ("Status 7501:", Some(status)),
+                ] {
+                    if let Some(answer) = answer {
+                        self.finding(label, capability(answer));
+                    }
+                }
+                return;
+            }
+            Ok(TerminalProbe::NoForegroundTty) => {
+                "skipped (requires one foreground tty for input and output)"
+            }
+            Ok(TerminalProbe::Dumb) => "skipped (empty or dumb TERM)",
+            Ok(TerminalProbe::Busy) => "skipped (tty in use or input pending)",
+            Err(_) => "probe unavailable (tty error)",
+        };
+        self.finding("Terminal:", Finding(skip, theme::MUTED));
+    }
+
     fn finding(&self, label: &str, finding: Finding) {
         self.row(label, self.styled(finding.0, finding.1));
     }
@@ -119,6 +160,21 @@ impl Report {
 
 #[derive(Clone, Copy)]
 struct Finding(&'static str, Style);
+
+fn capability(answer: Capability) -> Finding {
+    match answer {
+        Capability::Supported => Finding("supported", theme::OK),
+        Capability::Unsupported => Finding("unsupported", theme::ATTENTION),
+        Capability::UnknownMode => Finding("unverified (unrecognized mode)", theme::MUTED),
+        Capability::MissingBody => Finding("limited (no message body)", theme::ATTENTION),
+        Capability::MissingUnfocused => Finding("limited (no o=unfocused)", theme::ATTENTION),
+        Capability::MissingStatusFields => {
+            Finding("limited (missing states or kinds)", theme::ATTENTION)
+        }
+        Capability::NotAdvertised => Finding("not advertised before DA1", theme::ATTENTION),
+        Capability::TimedOut => Finding("unverified (timed out)", theme::MUTED),
+    }
+}
 
 fn optional(config: &Path, path: Option<&OsStr>) -> (Finding, Finding) {
     const ABSENT: Finding = Finding("not configured", theme::MUTED);

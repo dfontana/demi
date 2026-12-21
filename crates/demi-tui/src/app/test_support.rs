@@ -82,6 +82,14 @@ impl ReceiptTransport for FakeReceiptTransport {
         self.send_error.clone().map_or(Ok(Disposition::Sent), Err)
     }
 
+    fn send_with_attachments(
+        &self,
+        _: demi_protocol::attachment::AttachmentSendParams,
+    ) -> OperationResult<Disposition> {
+        self.events.send("send-attachments").unwrap();
+        self.send_error.clone().map_or(Ok(Disposition::Sent), Err)
+    }
+
     fn compact(
         &self,
         _: AgentId,
@@ -268,9 +276,6 @@ impl Host for FakeHost {
             "session control is unavailable".into(),
         ))
     }
-    fn presence(&mut self, _: TuiPresenceParams) -> Result<(), String> {
-        Ok(())
-    }
     fn action(&mut self, _: HostAction) -> Result<Box<dyn ActionJob>, String> {
         Ok(Box::new(FakeJob {
             events: self.events.clone(),
@@ -329,7 +334,7 @@ mod clipboard {
             rev: 0,
             body: ItemBody::User(text),
         }]);
-        app.clipboard = Box::new(FileClipboard(path));
+        app.clipboard = Some(Box::new(FileClipboard(path)));
         app.transcript.agent = app.selected.clone();
         app.transcript.hydration = Hydration::Ready(None);
         app.link.state = Link::Up;
@@ -342,9 +347,8 @@ mod clipboard {
         })
         .unwrap();
         let guard = TerminalGuard::enter().unwrap();
-        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout())).unwrap();
-        app.event_loop(&mut terminal, &worker, graphics::LateReply::default())
-            .unwrap();
+        let mut terminal = app.tty.screen().unwrap();
+        app.event_loop(&mut terminal, &worker).unwrap();
         drop(guard);
         assert_eq!(app.editor.text(), "draft after copy");
     }

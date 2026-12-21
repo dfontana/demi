@@ -6,6 +6,7 @@ mod admission;
 mod agent;
 mod artifacts;
 mod attach;
+mod attachments;
 mod authority;
 mod board_rpc;
 mod cache;

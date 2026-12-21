@@ -8,7 +8,7 @@ use super::tree::lifecycle_name;
 use super::{
     AgentDraft, App, AttachPhase, DirectorCreateDialog, Focus, Foreground, Hydration, InputOwner,
     Link, NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerIntent, PickerKind, RECONNECT,
-    clipboard_unavailable, disconnected_status, model_query_from_draft,
+    disconnected_status, model_query_from_draft,
 };
 use crate::worker::{
     ActionEvent, Completion, Feed, Receipt, ReceiptId, Work, Worker, spawn_action, spawn_feed,
@@ -356,21 +356,6 @@ impl App {
         self.commands_due
     }
 
-    pub(super) fn send_presence_now(&mut self, worker: &Worker) {
-        let presence = self.presence();
-        // Terminal handoff must not wait for telemetry behind an RPC. A
-        // later pump reconciles the desired state if this try did not fit.
-        if self.command_lane == CommandLane::Idle
-            && worker
-                .commands
-                .try_send(Work::Presence(presence.clone()))
-                .is_ok()
-        {
-            self.command_lane = CommandLane::Background;
-            self.link.reported_presence = Some(presence);
-        }
-    }
-
     pub(super) fn slash_catalog_error(&self, id: &AgentId) -> Option<&str> {
         if !self.command_worker_open() {
             Some("Host worker unavailable")
@@ -403,6 +388,7 @@ impl App {
         match result {
             Ok(mut snapshot) => {
                 let before = self.registry_address();
+                self.apply_attachment_generation(snapshot.attachment_generation.take());
                 self.fresh.available = snapshot.director_fresh_available;
                 self.direct.quiet_supported = snapshot.quiet_handback_available;
                 self.direct.quiet_take_supported = snapshot.quiet_take_available;
@@ -411,6 +397,7 @@ impl App {
                 self.direct_snapshot(snapshot.project_authority_available);
                 self.set_director_topics_available(snapshot.director_topics_available);
                 self.set_lightweight_projects_available(snapshot.lightweight_projects_available);
+                self.set_project_files_available(snapshot.project_attachments);
                 self.set_project_launch_options_available(
                     snapshot.project_launch_options_available,
                 );
@@ -465,6 +452,7 @@ impl App {
                 self.agents_changed(before, false);
                 self.clamp_inbox();
                 self.link.snapshot_inflight = false;
+                self.observe_attachment_context();
                 for notification in std::mem::take(&mut self.link.snapshot_notifications) {
                     self.notify(notification);
                 }
@@ -484,6 +472,7 @@ impl App {
 
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
+        self.tty.alerts.disconnect();
         self.invalidate_fresh_review();
         self.direct_disconnected();
         self.project_launch_disconnected();
@@ -500,6 +489,7 @@ impl App {
         self.dirty |= self.link.connected || self.link.problem.as_ref() != Some(&status);
         self.link.connected = false;
         self.link.problem = Some(status);
+        self.observe_attachment_context();
         self.refresh_confirmation();
     }
 
@@ -819,6 +809,7 @@ impl App {
             for n in notes {
                 if n == Notification::Lagged {
                     // Not a lost daemon: resubscribe at once.
+                    self.tty.alerts.disconnect();
                     self.invalidate_artifacts();
                     self.invalidate_fresh_review();
                     self.cancel_chat_intent();
@@ -827,6 +818,7 @@ impl App {
                     self.drop_input_reporter();
                     self.link.state = Link::Down(Instant::now());
                     self.link.lists_due = true; // refuse registry-backed reviews until resnapshot
+                    self.observe_attachment_context();
                     self.dirty = true; // clear stale footer activity before resubscribing
                     break;
                 }
@@ -858,6 +850,15 @@ impl App {
             self.link.snapshot_notifications.push(n);
             return;
         }
+        let attachment_context_may_change = matches!(
+            &n,
+            Notification::Row(_)
+                | Notification::RowRemoved(_)
+                | Notification::Event(EventEnvelope {
+                    event: AgentEvent::InteractionOpen(_) | AgentEvent::InteractionClose { .. },
+                    ..
+                })
+        );
         match n {
             Notification::Event(e) => self.event(e),
             Notification::Row(row) => {
@@ -954,8 +955,13 @@ impl App {
             Notification::Lagged
             | Notification::BridgeClaim(_)
             | Notification::BridgeModelScope(_)
-            | Notification::BridgePanel(_) => {}
+            | Notification::BridgePanel(_)
+            | Notification::TuiAlert(_) => {}
         }
+        if attachment_context_may_change {
+            self.observe_attachment_context();
+        }
+        self.observe_dashboard(Instant::now());
     }
 
     pub(super) fn event(&mut self, e: EventEnvelope) {
@@ -1211,6 +1217,15 @@ impl App {
             );
             return false;
         }
+        if let Work::Send(submission) = &work {
+            if let Some(reason) = self.attachment_send_block(submission) {
+                self.send_failure_notice(&submission.id, Severity::Warning, reason);
+                return false;
+            }
+            if submission.topic.is_none() && self.block_attachment_check(&submission.id) {
+                return false;
+            }
+        }
         if let Work::Send(submission) = &mut work
             && submission.topic.is_none()
         {
@@ -1253,6 +1268,16 @@ impl App {
                 self.notice(
                     Severity::Info,
                     "Wait for this agent's interrupt receipt, then send; draft kept",
+                );
+                return false;
+            }
+            Work::Dequeue(id)
+            | Work::RecoverHeld(demi_protocol::project::ProjectRecoverHeldParams { id, .. })
+                if self.has_attachment_refs(id) || self.attachment_check_exists(id) =>
+            {
+                self.notice(
+                    Severity::Warning,
+                    "Take-back cannot merge into an attachment draft; nothing taken back",
                 );
                 return false;
             }
@@ -1402,8 +1427,6 @@ impl App {
             Some(Work::Subscribe(self.since()))
         } else if self.link.state != Link::Up {
             None
-        } else if self.link.reported_presence.as_ref() != Some(&self.presence()) {
-            Some(Work::Presence(self.presence()))
         } else if std::mem::take(&mut self.link.lists_due) {
             Some(Work::Snapshot)
         } else if let Some(work) = self.project_create_status_work() {
@@ -1470,10 +1493,15 @@ impl App {
                         // Discard the review along with its never-sent work.
                         self.take_queued_agent_plan(&work);
                         self.clear_mutation_progress();
-                        self.notice(
-                            Severity::Warning,
-                            "Conversation changed · action not attempted",
-                        );
+                        if matches!(&work, Work::Send(send) if send.attachments.is_some()) {
+                            self.send_failure_notice(&bound.id, Severity::Warning,
+                                "Conversation changed · files not sent; review the draft before sending");
+                        } else {
+                            self.notice(
+                                Severity::Warning,
+                                "Conversation changed · action not attempted",
+                            );
+                        }
                     }
                     return None;
                 }
@@ -1683,6 +1711,19 @@ impl App {
         }
     }
 
+    pub(super) fn attachment_send_pending(&self, id: &AgentId) -> bool {
+        self.pending.as_ref().is_some_and(|work| {
+            matches!(work, Work::Send(submission)
+            if &submission.id == id && submission.attachments.is_some())
+        }) || self.send_wait.as_ref().is_some_and(|wait| {
+            &wait.id == id
+                && wait
+                    .chat
+                    .as_ref()
+                    .is_some_and(|send| send.attachments.is_some())
+        })
+    }
+
     pub(super) fn current_draft_send_pending(&self) -> bool {
         if self.current_topic_send_unconfirmed().is_some() || self.chat_draft_is_unconfirmed() {
             return true;
@@ -1692,6 +1733,9 @@ impl App {
         };
         let topic = self.bound_topic();
         let revision = self.editor_revision;
+        if topic.is_none() && self.attachment_send_pending(agent) {
+            return true;
+        }
         self.pending.as_ref().is_some_and(|work| matches!(work, Work::Send(submission)
             if &submission.id == agent && submission.revision == revision && submission.topic.as_ref().map(|(_, id, _)| id) == topic))
             || self.send_wait.as_ref().is_some_and(|wait| &wait.id == agent
@@ -1765,8 +1809,12 @@ impl App {
                     if epoch.is_some_and(|bound| !self.epoch_current(bound)) {
                         self.chat_send_not_attempted(
                             &submission,
-                            "Conversation changed; draft kept",
+                            "Conversation changed; review the draft before sending",
                         );
+                        return None;
+                    }
+                    if let Some(reason) = self.attachment_send_block(&submission) {
+                        self.chat_send_not_attempted(&submission, reason);
                         return None;
                     }
                     if let Some(reason) = self.chat_send_dispatch_block(&submission, caught_up) {
@@ -1789,7 +1837,9 @@ impl App {
                 let key = self.register_send(&submission);
                 worker.spawn_receipt(
                     move |transport| {
-                        if let Some((route, topic_id, operation_id)) = submission.topic {
+                        if let Some(bundle) = submission.attachments {
+                            transport.send_with_attachments(bundle.params)
+                        } else if let Some((route, topic_id, operation_id)) = submission.topic {
                             match route {
                                 super::TopicSendRoute::Legacy(scope) => {
                                     transport.topic_send(demi_protocol::topics::TopicSendParams {
@@ -2398,12 +2448,6 @@ impl App {
                 result,
             } => self.on_models(id, kind, revision, cycle, result),
             Completion::Controlled { id, action, result } => self.on_controlled(id, action, result),
-            Completion::Presence { presence, result } => {
-                self.link.reported_presence = Some(presence);
-                if let Err(error) = result {
-                    eprintln!("demi: TUI presence telemetry: {error}");
-                }
-            }
             Completion::Action(result) => match result.and_then(spawn_action) {
                 Ok(events) => {
                     if let Some(pending) = &mut self.action {
@@ -2447,6 +2491,21 @@ impl App {
                 else {
                     return;
                 };
+                let attachment = wait
+                    .chat
+                    .as_ref()
+                    .and_then(|chat| chat.attachments.as_ref());
+                // This RPC only admits a direct send to an idle, running
+                // agent. Never infer take-back identity from an unexpected
+                // disposition or let an unexpected queue admission resend.
+                let result = match result {
+                    Ok(Disposition::Queued | Disposition::Relaunched) if attachment.is_some() => {
+                        Err(OperationError::Unconfirmed(
+                            "Unexpected attachment send disposition".into(),
+                        ))
+                    }
+                    other => other,
+                };
                 // A positive receipt may affect the draft, so wait for the
                 // replacement row after reconnect. A lost receipt needs no
                 // current row to preserve the original draft's Check.
@@ -2461,16 +2520,27 @@ impl App {
                 self.clear_mutation_progress();
                 let current = self.epoch_current(&wait.epoch);
                 if !current && !unconfirmed {
-                    // Never consume a draft on a settled old receipt, or
-                    // imply that a confirmed acceptance did not happen.
-                    self.notice(
-                        Severity::Info,
-                        if result.is_ok() {
-                            "Accepted before reset · draft kept"
-                        } else {
-                            "Not sent · conversation changed"
-                        },
-                    );
+                    // Preserve the new conversation's text. Confirmed files,
+                    // however, are no longer unsent refs available for reuse.
+                    if result.is_err() {
+                        self.send_failure_notice(
+                            &id,
+                            Severity::Info,
+                            "Not sent · conversation changed; review the draft before sending",
+                        );
+                    } else if let Some(bundle) = wait
+                        .chat
+                        .as_ref()
+                        .and_then(|chat| chat.attachments.as_ref())
+                    {
+                        self.clear_accepted_attachment_draft(&bundle.params, None);
+                        self.notice(
+                            Severity::Info,
+                            "Files sent before reset · check draft before sending again",
+                        );
+                    } else {
+                        self.notice(Severity::Info, "Accepted before reset · draft kept");
+                    }
                     return;
                 }
                 if let Some(topic) = wait.topic {
@@ -2482,7 +2552,17 @@ impl App {
                 let name = self.agent_name(&id);
                 match result {
                     Ok(disposition) => {
-                        if let Some(revision) = wait.clear_revision {
+                        if let Some(bundle) = wait
+                            .chat
+                            .as_ref()
+                            .and_then(|chat| chat.attachments.as_ref())
+                        {
+                            self.clear_send_failure_notice(&id);
+                            self.clear_accepted_attachment_draft(
+                                &bundle.params,
+                                wait.clear_revision,
+                            );
+                        } else if let Some(revision) = wait.clear_revision {
                             self.clear_sent_draft(&id, revision);
                         }
                         if disposition == Disposition::Queued {
@@ -2490,13 +2570,18 @@ impl App {
                         }
                     }
                     Err(OperationError::NotAttempted(error)) => {
-                        self.notice(
+                        self.send_failure_notice(
+                            &id,
                             Severity::Error,
                             format!("Send to {name} not attempted: {error}"),
                         );
                     }
                     Err(OperationError::Refused(error)) => {
-                        self.notice(Severity::Error, format!("Send to {name} refused: {error}"));
+                        self.send_failure_notice(
+                            &id,
+                            Severity::Error,
+                            format!("Send to {name} refused: {error}"),
+                        );
                     }
                     Err(OperationError::Unconfirmed(error)) => {
                         if let Some(submission) = wait.chat {
@@ -2716,11 +2801,10 @@ impl App {
                 )),
             },
             AgentControlResult::Exported { path } => Ok(format!("{name}: exported to {path}")),
-            AgentControlResult::AssistantText { text: Some(text) } => self
-                .clipboard
-                .set_text(text)
-                .map(|()| format!("Copied {}'s last assistant response", name))
-                .map_err(clipboard_unavailable),
+            AgentControlResult::AssistantText { text: Some(text) } => {
+                self.copy_report(text, format!("Copied {name}'s last assistant response"));
+                return;
+            }
             AgentControlResult::AssistantText { text: None } => {
                 Ok(format!("{name}: no assistant response to copy"))
             }
@@ -2843,6 +2927,7 @@ impl App {
         if let Some(previous) = self.editor_agent.take()
             && !stored_topic
         {
+            self.leave_attachment_chat(&previous);
             self.drafts.insert(
                 previous,
                 AgentDraft {
@@ -2874,6 +2959,14 @@ impl App {
     }
 
     pub(super) fn clear_sent_draft(&mut self, id: &AgentId, revision: u64) {
+        if self.has_attachment_refs(id) || self.attachment_check_exists(id) {
+            return;
+        }
+        self.forget_empty_attachment_draft(id);
+        self.clear_chat_revision(id, revision);
+    }
+
+    pub(super) fn clear_chat_revision(&mut self, id: &AgentId, revision: u64) {
         if self.editor_agent.as_ref() == Some(id) && self.bound_topic().is_none() {
             if self.editor_revision == revision {
                 // Keep the mode: a late reply must not undo an Esc pressed
@@ -2898,6 +2991,23 @@ impl App {
         operation: &'static str,
         receipt: InterruptResult,
     ) -> bool {
+        self.queue_receipt_issue(
+            id,
+            operation,
+            receipt,
+            format!("Historical {operation} receipt · see Issues"),
+            format!("Conversation changed while {operation} for {} was pending. Queue receipt kept locally; no draft changed.", self.agent_name(id)),
+        )
+    }
+
+    fn queue_receipt_issue(
+        &mut self,
+        id: &AgentId,
+        operation: &'static str,
+        receipt: InterruptResult,
+        headline: String,
+        mut detail: String,
+    ) -> bool {
         use std::fmt::Write as _;
 
         if receipt.cleared.is_empty()
@@ -2906,11 +3016,6 @@ impl App {
         {
             return false;
         }
-
-        let mut detail = format!(
-            "Conversation changed while {operation} for {} was pending. Queue receipt kept locally; no draft changed.",
-            self.agent_name(id)
-        );
         if let Some(reason) = receipt.native_queue_warning {
             let _ = write!(detail, "\n\nNative queue: {reason}");
         }
@@ -2935,7 +3040,7 @@ impl App {
         self.operation_issue(
             RecoveryOrigin::Mutation(operation, id.clone()),
             Severity::Warning,
-            format!("Historical {operation} receipt · see Issues"),
+            headline,
             detail,
         );
         true
@@ -2949,6 +3054,18 @@ impl App {
         operation: &'static str,
         receipt: InterruptResult,
     ) -> Option<usize> {
+        if !receipt.cleared.is_empty()
+            && (self.has_attachment_refs(id) || self.attachment_check_exists(id))
+        {
+            self.queue_receipt_issue(
+                id,
+                operation,
+                receipt,
+                "Returned input in Issues · attachment draft kept".into(),
+                format!("Queue input returned for {}. It has no attachment identity and was not merged into the draft.", self.agent_name(id)),
+            );
+            return None;
+        }
         let returned = self.restore_queue(id, receipt.cleared);
         let mut warnings = Vec::new();
         if let Some(reason) = receipt.native_queue_warning {

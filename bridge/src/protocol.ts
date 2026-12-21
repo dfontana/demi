@@ -8,7 +8,7 @@ export const MAX_WAIT_MS = 120000;
 /** Result display cap, in UTF-8 bytes (not characters). */
 export const RESULT_TEXT_CAP = 16384;
 
-/** Server push after `events.subscribe`, or claims for a bridge. */
+/** Server push on a subscription or a live bridge connection. */
 export type Notification =
   /**
    * The subscriber fell too far behind and this subscription ended:
@@ -1215,6 +1215,11 @@ export interface AgentRow {
    * Not proof of task completion, delivery, or workspace integration.
    */
   lastSettledTurn?: SettledTurnSummary | null;
+  /**
+   * Owner-only headless launch eligible for terminal file transfer.
+   * Missing or zero must never arm a file drop or clipboard image read.
+   */
+  attachmentWriter?: number | null;
   usage?: UsageSnapshot | null;
   openRequests: number;
   lastActivity?: LastActivity | null;
@@ -1486,23 +1491,25 @@ export interface Hello {
    */
   agentId?: AgentId | null;
   /**
-   * Desktop-session variables from a TUI only. Demid captures the first
-   * TUI hello and uses them only for notification delivery.
+   * Legacy TUI field, accepted for wire compatibility only. Modern clients
+   * never send it and demid does not use or store it.
    */
   desktopEnvironment?: DesktopEnvironment | null;
 }
 
 export type ClientKind =
   | "tui" | "cli"
+  /**
+   * Modern TUI, recognized before registration. Older daemons must reject
+   * this kind instead of registering it for native desktop delivery.
+   */
+  | "terminal_tui"
   /** `demi-bridge` inside a Pi process Demi launched (M2-03). */
   | "bridge"
   /** `demi mcp` serving a Claude director (M4). */
   | "mcp";
 
-/**
- * Environment needed by the cross-Unix desktop notification API.
- * Values are transient and are never written to logs or the registry.
- */
+/** Legacy desktop notifier environment; ignored by current daemons. */
 export interface DesktopEnvironment {
   dbusSessionBusAddress?: string | null;
   display?: string | null;

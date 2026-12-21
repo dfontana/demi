@@ -205,8 +205,20 @@ fn replay_on(
     Ok(Some(receipt.created))
 }
 
-fn intent_digest(p: &ProjectCreateParams) -> String {
-    format!("{:x}", Sha256::digest(p.text.as_bytes()))
+/// The same evidence identifies a queued opening and an exact create retry.
+/// Keep historical text digests unchanged. The prefix cannot occur in a legacy
+/// hex digest, even when a caption is itself serialized JSON.
+pub(crate) fn opening_digest(
+    text: &str,
+    files: Option<&demi_protocol::attachment::ProjectAttachments>,
+) -> String {
+    match files {
+        None => format!("{:x}", Sha256::digest(text.as_bytes())),
+        Some(files) => {
+            let intent = serde_json::to_vec(&(text, files)).expect("serializable project files");
+            format!("files:{:x}", Sha256::digest(intent))
+        }
+    }
 }
 
 impl Registry {
@@ -214,7 +226,7 @@ impl Registry {
         &self,
         p: &ProjectCreateParams,
     ) -> Write<Option<ProjectCreated>> {
-        let digest = intent_digest(p);
+        let digest = opening_digest(&p.text, p.files.as_ref());
         self.transaction(|tx| replay_on(tx, p, &digest))
     }
 
@@ -317,7 +329,7 @@ impl Registry {
     ) -> Write<(ProjectCreated, bool)> {
         // Do not copy the owner prompt into operation metadata. It lives in
         // the normal queue/session; the digest only tests exact intent reuse.
-        let digest = intent_digest(p);
+        let digest = opening_digest(&p.text, p.files.as_ref());
         self.transaction(|tx| {
             if let Some(receipt) = replay_on(tx, p, &digest)? {
                 return Ok((receipt, false));

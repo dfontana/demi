@@ -423,6 +423,26 @@ fn send_encoding_exposes_its_prompt_response_id() {
 }
 
 #[test]
+fn idle_send_encodes_one_correlated_prompt_without_streaming_behavior() {
+    let encoded = codec()
+        .encode_with_responses(&HarnessCommand::SendIdle {
+            text: "file path only".into(),
+            origin: Origin::Human,
+            attachment_prompt_excerpt: "Attached files".into(),
+        })
+        .unwrap();
+    assert_eq!(encoded.response_ids, ["d1"]);
+    assert_eq!(encoded.lines.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&encoded.lines[0]).unwrap(),
+        json!({
+            "id": "d1", "type": "prompt", "message": "file path only",
+            "_meta": { "demi": { "origin": "human", "attachmentPromptExcerpt": "Attached files" } },
+        })
+    );
+}
+
+#[test]
 fn send_always_prompts_with_streaming_behavior() {
     let mut c = codec();
     let send = |c: &mut PiCodec, mode| -> Value {

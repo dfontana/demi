@@ -12,7 +12,7 @@ use crate::editor::{Outcome, SubmitKind};
 use crate::files;
 use crate::files::{AtToken, Entry, Query};
 use crate::terminal::input_key;
-use crate::worker::{Work, Worker, spawn_listing};
+use crate::worker::{Work, spawn_listing};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{Lifecycle, Role};
@@ -43,11 +43,6 @@ fn is_shortcut_press(key: KeyEvent) -> bool {
 }
 
 impl App {
-    #[cfg(test)]
-    pub(super) fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
-        self.key_with_worker(key, None)
-    }
-
     // Termius can send only Repeat for a tap. Promote the first report
     // before routing; let motion repeat, but don't re-arm one-shot actions
     // on a redraw, focus change or receipt. Without releases we need quiet
@@ -78,16 +73,51 @@ impl App {
         key
     }
 
-    pub(super) fn key_with_worker(
-        &mut self,
-        key: KeyEvent,
-        worker: Option<&Worker>,
-    ) -> Option<HostAction> {
+    pub(super) fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
         let now = Instant::now();
         let original_kind = key.kind;
         let key = self.normalize_arrow(key, now);
         let owner = self.input_owner();
         let held_enter = self.artifacts.enter_held(key, now);
+        if self.attachments.fence_enter {
+            // Neither a refusal, a finished copy nor a local or peer /new
+            // makes the tail of a held Enter a new Send. A release, quiet
+            // interval, or another deliberate key press ends this burst.
+            if held_enter {
+                return None;
+            }
+            if key.code == CrosstermKeyCode::Enter || key.kind == KeyEventKind::Press {
+                self.attachments.fence_enter = false;
+            }
+        }
+        // A completion can consume Esc without leaving Insert, or use an
+        // Enter whose repeats would then send the newly exposed draft.
+        // Honor transfer cancellation and fence the burst before routing
+        // either key to the picker, popup, or editor.
+        if is_shortcut_press(key)
+            && matches!(key.code, CrosstermKeyCode::Esc | CrosstermKeyCode::Enter)
+        {
+            let chat = owner == InputOwner::Pane && self.focus == Focus::Input;
+            let project = self.project_prompt_root().is_some();
+            if key.code == CrosstermKeyCode::Esc && (chat || (project && owner == InputOwner::Desk))
+            {
+                if self.import_pending() {
+                    self.release_imports();
+                }
+                if self.paste_pending() {
+                    self.cancel_copies("Paste canceled");
+                }
+            }
+            if key.code == CrosstermKeyCode::Enter
+                && (chat || project)
+                && (self.import_pending()
+                    || self.paste_pending()
+                    || (project && self.project_has_files())
+                    || (chat && !self.current_attachment_refs().is_empty()))
+            {
+                self.attachments.fence_enter = true;
+            }
+        }
         if held_enter && self.artifacts.fence_enter_after_unpublish {
             // A byte-only terminal can repeat Enter as a fresh-looking press.
             // Never let the tail of confirmation copy the next link or reach chat.
@@ -175,7 +205,7 @@ impl App {
                 self.panel_key(key);
             }
             InputOwner::Message => {
-                self.message_key(key, worker, Instant::now());
+                self.message_key(key, Instant::now());
             }
             InputOwner::Direct => {
                 self.handle_direct_key(key);
@@ -193,11 +223,11 @@ impl App {
                 if self.try_open_leader(key) || self.try_open_context_help(key) {
                     self.interrupt_desk_update_controls();
                 } else {
-                    self.handle_project_key(key, worker);
+                    self.handle_project_key(key);
                 }
             }
             InputOwner::Leader => return self.leader_key(key),
-            InputOwner::Pane => self.pane_key(key, worker, original_kind != key.kind),
+            InputOwner::Pane => self.pane_key(key, original_kind != key.kind),
             InputOwner::Confirmation => unreachable!(),
         }
         if review_enter
@@ -223,7 +253,7 @@ impl App {
         }
     }
 
-    fn pane_key(&mut self, key: KeyEvent, worker: Option<&Worker>, inferred_arrow: bool) {
+    fn pane_key(&mut self, key: KeyEvent, inferred_arrow: bool) {
         if self.try_open_leader(key) {
             return;
         }
@@ -245,8 +275,8 @@ impl App {
             return;
         }
         match focus {
-            Focus::Inbox => self.inbox_key(key, worker, inferred_arrow),
-            Focus::Input => self.input_key(key, worker),
+            Focus::Inbox => self.inbox_key(key, inferred_arrow),
+            Focus::Input => self.input_key(key),
             Focus::Board => self.board_key(key),
             Focus::Artifacts => self.artifacts_key(key),
             _ if self.shared_key(key) => {}
@@ -1269,7 +1299,13 @@ impl App {
         true
     }
 
-    pub(super) fn input_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
+    pub(super) fn input_key(&mut self, event: KeyEvent) {
+        if event.code == CrosstermKeyCode::Char('d') && event.modifiers == KeyModifiers::ALT {
+            if event.kind == KeyEventKind::Press {
+                self.remove_last_attachment();
+            }
+            return;
+        }
         if event.kind == KeyEventKind::Press
             && event.code == CrosstermKeyCode::Enter
             && !event.modifiers.contains(KeyModifiers::SHIFT)
@@ -1289,7 +1325,7 @@ impl App {
             CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab
         ) || !self.shared_key(event)
         {
-            self.input_editor_key(event, worker);
+            self.input_editor_key(event);
         }
     }
 
@@ -1446,7 +1482,7 @@ impl App {
     }
 
     /// One editor/key path. Only the addressed draft and its admission differ.
-    pub(super) fn input_editor_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
+    pub(super) fn input_editor_key(&mut self, event: KeyEvent) {
         let project =
             self.project_draft_editor().is_some() && !self.project_repository_field_active();
         let edit = |editor: &mut crate::editor::Editor| editor.handle_key(event);
@@ -1498,8 +1534,8 @@ impl App {
             }
             Outcome::Escape if project => self.desk_back(),
             Outcome::Escape => self.focus = Focus::Transcript,
-            Outcome::ExternalEditor if project => self.edit_unsent_project_externally(worker),
-            Outcome::ExternalEditor => self.edit_externally(ExternalEditorTarget::Input, worker),
+            Outcome::ExternalEditor if project => self.edit_unsent_project_externally(),
+            Outcome::ExternalEditor => self.edit_externally(ExternalEditorTarget::Input),
             Outcome::Yank(text) => self.yank(text),
             Outcome::Ignored if !project => {
                 self.shared_key(event);
@@ -1510,6 +1546,21 @@ impl App {
     }
 
     fn submit_composer_text(&mut self, mode: SendMode) {
+        if mode == SendMode::Auto
+            && (self.import_pending()
+                || self.paste_pending()
+                || !self.current_attachment_refs().is_empty())
+        {
+            self.attachments.fence_enter = true;
+        }
+        if self.import_pending() {
+            self.show_import_send_blocked();
+            return;
+        }
+        if self.paste_pending() {
+            self.notice(Severity::Warning, "Not sent · paste was in progress");
+            return;
+        }
         let Some(scope) = self.live_composer_address() else {
             self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return;
@@ -1519,7 +1570,7 @@ impl App {
         };
         let mut submission = Submission::new(id, self.editor.text(), mode, self.editor_revision);
         submission.command_scope = Some(scope);
-        if submission.text.trim().is_empty() {
+        if submission.text.trim().is_empty() && self.current_attachment_refs().is_empty() {
             self.notice(Severity::Warning, "Message is empty");
         } else if self.mutation_pending()
             && let Some(pending) = &self.popup.pending_picker
@@ -1607,9 +1658,22 @@ impl App {
         let topic = matches!(submission.command_scope, Some(DraftScope::Topic(..)));
         let input = classify_input(&submission.text);
         if matches!(input, ComposerText::Slash("new", _)) {
-            // Reserved, even when unavailable. A topic's selected row may
-            // be the director but only actual General can rotate the session.
+            // Reserved even with files. Only the local General confirmation
+            // can rotate the session; the command is never sent to Pi.
             self.open_fresh_review(&submission);
+            return;
+        }
+        if !topic && self.block_attachment_check(&submission.id) {
+            return;
+        }
+        if !topic && self.has_attachment_refs(&submission.id) {
+            if let Err(reason) = self.prepare_attachment_send(&mut submission) {
+                self.send_failure_notice(&submission.id, Severity::Warning, reason);
+                return;
+            }
+            // Do not classify attachment text into any slash/command route,
+            // or add its bare text to the generic history recall list.
+            self.queue(Work::Send(submission));
             return;
         }
         if input == ComposerText::Shell {
@@ -1911,7 +1975,7 @@ impl App {
     /// while a recalled entry is unedited, Up/Down step through the rest and
     /// Down past the newest clears the input. Otherwise the keys edit.
     fn recall_history(&mut self, older: bool) -> bool {
-        if !self.editor.is_inserting() {
+        if !self.editor.is_inserting() || !self.current_attachment_refs().is_empty() {
             return false;
         }
         let Some(id) = self.selected.clone() else {

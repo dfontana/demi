@@ -11,9 +11,9 @@ use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use crate::util::{Result, ctx};
 
-pub(super) const NAME: &str = ".demi-cache-generation";
+pub(crate) const NAME: &str = ".demi-cache-generation";
 
-pub(super) fn create(dir: &impl AsFd, generation: &str) -> Result<()> {
+pub(crate) fn create(dir: &impl AsFd, generation: &str) -> Result<()> {
     let fd = openat(
         dir,
         NAME,
@@ -27,7 +27,7 @@ pub(super) fn create(dir: &impl AsFd, generation: &str) -> Result<()> {
     file.sync_all().map_err(ctx("sync cache ownership witness"))
 }
 
-pub(super) fn verify(dir: &impl AsFd, generation: &str) -> Result<()> {
+pub(crate) fn verify(dir: &impl AsFd, generation: &str) -> Result<()> {
     let fd = openat(
         dir,
         NAME,
@@ -55,7 +55,7 @@ pub(super) fn verify(dir: &impl AsFd, generation: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn remove(dir: &impl AsFd, generation: &str) -> Result<()> {
+pub(crate) fn remove(dir: &impl AsFd, generation: &str) -> Result<()> {
     verify(dir, generation)?;
     unlinkat(dir, NAME, UnlinkatFlags::NoRemoveDir).map_err(ctx("unlink cache ownership witness"))
 }

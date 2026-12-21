@@ -8,6 +8,9 @@ use std::sync::Arc;
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
+use demi_protocol::attachment::{
+    self, AttachmentBatch, AttachmentBeginParams, AttachmentSendParams, AttachmentWriteParams,
+};
 use demi_protocol::authority::{
     self, AuthorityParams, ConfirmedOutcome, HandbackParams, HandbackQuietParams,
     ProjectAuthorityParams, TakeParams,
@@ -24,7 +27,7 @@ use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, EligibleParams, Empty,
     Hello, IdParams, InterruptParams, NoEffect, Notification, RequestsListParams, ResolveParams,
     RespondParams, ResumeParams, RpcError, RpcRequest, RpcResponse, SendParams, StopMode,
-    StopParams, SubscribeParams, TuiPresence,
+    StopParams, SubscribeParams, TuiAlertsSubscribeParams, TuiPresence,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams};
@@ -231,12 +234,12 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             if let Some(fence) = &mut panel {
                 let first = loop {
                     if w.writable().await.is_err() {
-                        return;
+                        return None;
                     }
                     match fence.first_write(|| w.try_write(bytes)) {
                         Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                         None => break None,
-                        Some(Ok(0) | Err(_)) => return,
+                        Some(Ok(0) | Err(_)) => return None,
                         Some(Ok(n)) => break Some(n),
                     }
                 };
@@ -244,7 +247,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 bytes = &bytes[n..];
             }
             if w.write_all(bytes).await.is_err() {
-                break;
+                return None;
             }
             if let Some(claim) = claim
                 && let Err(e) = claim.commit()
@@ -252,6 +255,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 eprintln!("demid: wait claim: {e}");
             }
         }
+        Some(w)
     });
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
@@ -260,6 +264,8 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     // Client kind and identity are set only from a successful hello.
     let mut caller_kind: Option<ClientKind> = None;
     let mut tui_registration = None;
+    let mut fresh_terminal_tui = false;
+    let mut alert_feed = None;
     let mut tasks = Vec::new();
     let mut registration = None;
     let mut bridge_rx: Option<mpsc::UnboundedReceiver<crate::delivery::BridgeBatch>> = None;
@@ -335,24 +341,29 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
         let req: RpcRequest = match parsed {
             Ok(r) => r,
             Err(e) => {
+                fresh_terminal_tui = false;
                 let err = Err(RpcError::new(RpcError::PARSE, e.to_string()));
                 let _ = out.send(response(Value::Null, err).into()).await;
                 continue;
             }
         };
         let id = req.id.clone();
+        // A dedicated alert socket must have done nothing but hello so far.
+        let alert_eligible = std::mem::take(&mut fresh_terminal_tui);
         // These mutations require a request so the caller can receive its
         // own result, not an unacknowledged JSON-RPC notification.
         if id.is_none()
-            && matches!(
-                req.method.as_str(),
-                rpc_method::PROJECT_RECOVER_HELD
-                    | rpc_method::PROJECT_TAKE_QUIET
-                    | rpc_method::PROJECT_HANDBACK_QUIET
-                    | rpc_method::PROJECT_HANDBACK_LIVE
-                    | rpc_method::PROJECT_TAKE_ARCHIVE
-                    | rpc_method::ARTIFACTS_UNPUBLISH
-            )
+            && (attachment_rpc(&req.method)
+                || matches!(
+                    req.method.as_str(),
+                    rpc_method::PROJECT_CREATE
+                        | rpc_method::PROJECT_RECOVER_HELD
+                        | rpc_method::PROJECT_TAKE_QUIET
+                        | rpc_method::PROJECT_HANDBACK_QUIET
+                        | rpc_method::PROJECT_HANDBACK_LIVE
+                        | rpc_method::PROJECT_TAKE_ARCHIVE
+                        | rpc_method::ARTIFACTS_UNPUBLISH
+                ))
         {
             continue;
         }
@@ -374,13 +385,13 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     match hello(&d, req.params) {
                         Ok((result, h)) => {
                             greeted = true;
-                            caller_kind = Some(h.client);
+                            let kind = ordinary_client_kind(h.client);
+                            caller_kind = Some(kind);
                             caller_id = h.agent_id;
-                            match h.client {
+                            fresh_terminal_tui =
+                                h.client == ClientKind::TerminalTui && caller_id.is_none();
+                            match kind {
                                 ClientKind::Tui if caller_id.is_none() => {
-                                    d.notifications.capture_first_tui_environment(
-                                        h.desktop_environment.unwrap_or_default(),
-                                    );
                                     tui_registration = Some(d.notifications.register_tui());
                                 }
                                 ClientKind::Bridge => {
@@ -402,7 +413,10 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                         model_rx = Some(scope_rx);
                                     }
                                 }
-                                ClientKind::Cli | ClientKind::Tui | ClientKind::Mcp => {}
+                                ClientKind::Cli
+                                | ClientKind::Tui
+                                | ClientKind::TerminalTui
+                                | ClientKind::Mcp => {}
                             }
                             Ok(result)
                         }
@@ -415,7 +429,8 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 let result = if let Some(registration) = &tui_registration {
                     params::<TuiPresence>(req.params).and_then(|presence| {
                         match presence {
-                            TuiPresence::Desktop(view) => registration.update(view),
+                            // Acknowledge older clients without tracking their selection.
+                            TuiPresence::Desktop(_) => {}
                             TuiPresence::Input { settled_input } => {
                                 if !registration.report_input(settled_input.last_input_monotonic_ms)
                                 {
@@ -431,6 +446,26 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     Err(refused("only an owner TUI client may report presence"))
                 };
                 reply(&out, id, result).await;
+            }
+            rpc_method::TUI_ALERTS_SUBSCRIBE => {
+                if !alert_eligible || id.is_none() {
+                    reply(
+                        &out,
+                        id,
+                        Err(refused(
+                            "alerts require a dedicated modern owner TUI connection",
+                        )),
+                    )
+                    .await;
+                    continue;
+                }
+                if let Err(error) = params::<TuiAlertsSubscribeParams>(req.params) {
+                    reply(&out, id, Err(error)).await;
+                    continue;
+                }
+                alert_feed = Some(d.notifications.register_alerts());
+                reply(&out, id, Ok(json!({}))).await;
+                break;
             }
             rpc_method::DAEMON_SHUTDOWN => {
                 let result = if caller_id.is_some() {
@@ -628,6 +663,26 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             // Everything else runs concurrently: a slow park doesn't hold up
             // the connection's other requests. Replies carry their ids.
             _ => {
+                // Bound queued owner import work as well as active disk jobs.
+                let slot = if attachment_rpc(&req.method) {
+                    match d.attachments.rpc_slots.clone().try_acquire_owned() {
+                        Ok(slot) => Some(slot),
+                        Err(_) => {
+                            reply(
+                                &out,
+                                id,
+                                Err(no_effect(
+                                    NoEffect::NotAttempted,
+                                    "Attachment service is busy",
+                                )),
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let (d, out, caller_id, caller_kind) =
                     (d.clone(), out.clone(), caller_id.clone(), caller_kind);
                 let permits = match admit_rpc(
@@ -645,6 +700,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 };
                 let mutating = authority_mutation(&req.method);
                 let task = tokio::spawn(async move {
+                    let _slot = slot;
                     let r = call(&d, &req.method, req.params, caller_id, caller_kind).await;
                     if let Some(id) = id {
                         let _ = out
@@ -674,9 +730,38 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     drop(registration);
     drop(bridge_rx);
     drop(bridge_acks);
-    // Cancellation drops queued claims; disconnected waits never consume them.
-    writer.abort();
-    let _ = writer.await;
+    if let Some((_alert_registration, mut alerts)) = alert_feed {
+        // Drain the hello and subscribe receipts before taking exclusive
+        // ownership of the dedicated socket's writer.
+        drop(out);
+        if let Ok(Some(mut w)) = writer.await {
+            while let Some(alert) = tokio::select! {
+                biased;
+                _ = r.fill_buf() => None, // closed, or unexpected further RPC
+                alert = alerts.recv() => alert,
+            } {
+                if !crate::notifications::monotonic_ms().is_some_and(|now| alert.is_fresh(now)) {
+                    continue;
+                }
+                let message = line(&Notification::TuiAlert(alert)) + "\n";
+                // A stalled terminal feed cannot block any other RPC or feed.
+                if !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        w.write_all(message.as_bytes())
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        }
+    } else {
+        // Cancellation drops queued claims; disconnected waits never consume them.
+        writer.abort();
+        let _ = writer.await;
+    }
 }
 
 fn line(n: &Notification) -> String {
@@ -797,12 +882,13 @@ async fn forward(
             }
             Notification::Row(r) => wanted(&r.id),
             Notification::RowRemoved(r) | Notification::Resync(r) => wanted(&r.id),
-            // Bridge traffic goes only to the target agent's bridge, never
-            // to ordinary event subscribers.
+            // Bridge traffic and terminal alerts have dedicated paths,
+            // never the ordinary event feed.
             Notification::Lagged
             | Notification::BridgeClaim(_)
             | Notification::BridgeModelScope(_)
-            | Notification::BridgePanel(_) => false,
+            | Notification::BridgePanel(_)
+            | Notification::TuiAlert(_) => false,
         };
         if forward && !send(&n) {
             return;
@@ -828,6 +914,15 @@ impl Refusal for TxError {
 }
 
 impl Refusal for crate::agent::FreshError {
+    fn into_rpc(self) -> RpcError {
+        match self {
+            Self::Refused(reason) => no_effect(NoEffect::Refused, reason),
+            Self::Unconfirmed(reason) => refused(reason),
+        }
+    }
+}
+
+impl Refusal for crate::agent::AttachmentSendError {
     fn into_rpc(self) -> RpcError {
         match self {
             Self::Refused(reason) => no_effect(NoEffect::Refused, reason),
@@ -957,6 +1052,13 @@ fn require_tree_owner(
     Ok(())
 }
 
+fn ordinary_client_kind(kind: ClientKind) -> ClientKind {
+    match kind {
+        ClientKind::TerminalTui => ClientKind::Tui,
+        _ => kind,
+    }
+}
+
 fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcError> {
     let h: Hello = params(p)?;
     if h.protocol_version != PROTOCOL_VERSION {
@@ -985,10 +1087,23 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         project::HISTORY_CAPABILITY.into(),
         "artifacts.v1".into(),
     ];
-    if is_owner_client(Some(h.client), h.agent_id.as_ref()) {
-        if h.client == ClientKind::Tui {
+    let kind = ordinary_client_kind(h.client);
+    if is_owner_client(Some(kind), h.agent_id.as_ref()) {
+        if h.client == ClientKind::TerminalTui {
+            capabilities.push(demi_protocol::daemon::TUI_ALERTS_CAPABILITY.into());
+        }
+        if kind == ClientKind::Tui {
             capabilities.push(demi_protocol::conversation::FRESH_CAPABILITY.into());
             capabilities.push(demi_protocol::artifact::ARTIFACT_UNPUBLISH_CAPABILITY.into());
+            capabilities.push(attachment::CAPABILITY.into());
+            if d.cfg.harness.supports_lightweight() {
+                capabilities.push(attachment::PROJECT_CAPABILITY.into());
+            }
+            capabilities.push(format!(
+                "{}{}",
+                attachment::GENERATION_PREFIX,
+                d.attachments.generation
+            ));
         }
         capabilities.push(chat::CAPABILITY.into());
         capabilities.push(authority::AUTHORITY_CAPABILITY.into());
@@ -1008,7 +1123,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         capabilities.push(demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_PARK_CAPABILITY.into());
     }
-    if h.client == ClientKind::Tui
+    if kind == ClientKind::Tui
         && h.agent_id.is_none()
         && d.cfg
             .ntfy
@@ -1225,6 +1340,32 @@ fn caller_origin(d: &Daemon, caller_id: Option<&AgentId>) -> std::result::Result
 /// never for an unbound bridge or MCP connection.
 fn is_owner_client(client: Option<ClientKind>, caller: Option<&AgentId>) -> bool {
     caller.is_none() && matches!(client, Some(ClientKind::Cli | ClientKind::Tui))
+}
+
+fn attachment_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        rpc_method::ATTACHMENTS_BEGIN
+            | rpc_method::ATTACHMENTS_BEGIN_PROJECT
+            | rpc_method::ATTACHMENTS_RETAIN_PROJECTS
+            | rpc_method::ATTACHMENTS_WRITE
+            | rpc_method::ATTACHMENTS_COMMIT
+            | rpc_method::ATTACHMENTS_CANCEL
+            | rpc_method::ATTACHMENTS_SEND
+    )
+}
+
+fn require_attachment_owner(
+    kind: Option<ClientKind>,
+    caller: Option<&AgentId>,
+) -> std::result::Result<(), RpcError> {
+    if kind != Some(ClientKind::Tui) || caller.is_some() {
+        return Err(no_effect(
+            NoEffect::Refused,
+            "Attachment imports and sends are owner-TUI only",
+        ));
+    }
+    Ok(())
 }
 
 fn legacy_isolated_creator(target: &AgentRecord, ws: &WorkspaceRecord) -> bool {
@@ -1508,6 +1649,9 @@ async fn call(
         rpc_method::PROJECT_CREATE => {
             require_project_owner(owner)?;
             let p: demi_protocol::project::ProjectCreateParams = params(p)?;
+            if p.files.is_some() {
+                require_attachment_owner(caller_kind, caller_id.as_ref())?;
+            }
             validate_operation_id(&p.operation_id)?;
             ok(d.create_lightweight_project(p)
                 .await
@@ -1888,6 +2032,64 @@ async fn call(
             })
             .await?)
         }
+        rpc_method::ATTACHMENTS_BEGIN_PROJECT => {
+            require_attachment_owner(caller_kind, caller_id.as_ref())?;
+            if !d.cfg.harness.supports_lightweight() {
+                return Err(refused("New project unavailable"));
+            }
+            let p: attachment::ProjectAttachmentBeginParams = params(p)?;
+            ok(crate::attachments::Hub::job(d.clone(), |d| {
+                crate::attachments::Hub::project_begin(d, p)
+            })
+            .await
+            .map_err(refused)?)
+        }
+        rpc_method::ATTACHMENTS_RETAIN_PROJECTS => {
+            require_attachment_owner(caller_kind, caller_id.as_ref())?;
+            let drafts: Vec<attachment::AttachmentDraft> = params(p)?;
+            ok(crate::attachments::Hub::job(d.clone(), |d| {
+                crate::attachments::Hub::retain_projects(d, drafts)
+            })
+            .await
+            .map_err(refused)?)
+        }
+        rpc_method::ATTACHMENTS_BEGIN => {
+            require_attachment_owner(caller_kind, caller_id.as_ref())?;
+            let params: AttachmentBeginParams = params(p)?;
+            let id = params.draft.id.clone();
+            ok(ask(d, &id, |reply| Cmd::BeginAttachments { params, reply }).await?)
+        }
+        rpc_method::ATTACHMENTS_WRITE => {
+            require_attachment_owner(caller_kind, caller_id.as_ref())?;
+            let p: AttachmentWriteParams = params(p)?;
+            crate::attachments::Hub::job(d.clone(), |d| crate::attachments::Hub::write(d, p))
+                .await
+                .map_err(refused)?;
+            ok(json!({}))
+        }
+        rpc_method::ATTACHMENTS_COMMIT => {
+            require_attachment_owner(caller_kind, caller_id.as_ref())?;
+            let p: AttachmentBatch = params(p)?;
+            ok(
+                crate::attachments::Hub::job(d.clone(), |d| crate::attachments::Hub::commit(d, p))
+                    .await
+                    .map_err(refused)?,
+            )
+        }
+        rpc_method::ATTACHMENTS_CANCEL => {
+            require_attachment_owner(caller_kind, caller_id.as_ref())?;
+            let p: AttachmentBatch = params(p)?;
+            crate::attachments::Hub::job(d.clone(), |d| crate::attachments::Hub::cancel(d, p))
+                .await
+                .map_err(refused)?;
+            ok(json!({}))
+        }
+        rpc_method::ATTACHMENTS_SEND => {
+            require_attachment_owner(caller_kind, caller_id.as_ref())?;
+            let params: AttachmentSendParams = params(p)?;
+            let id = params.draft.id.clone();
+            ok(ask(d, &id, |reply| Cmd::SendAttachments { params, reply }).await?)
+        }
         rpc_method::AGENTS_RESULT => {
             let p: ResultParams = params(p)?;
             visible_agent(d, caller_id.as_ref(), &p.id)?;
@@ -2071,9 +2273,9 @@ async fn call(
             }: EligibleParams<ResumeParams> = params(p)?;
             require_tree_owner(require_eligible, caller_kind, caller_id.as_ref())?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "resume")?;
-            let repair =
-                !require_eligible && p.repair && is_owner_client(caller_kind, caller_id.as_ref());
+            let repair = !require_eligible && p.repair && owner;
             ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Resume {
+                owner,
                 repair,
                 reply,
             })

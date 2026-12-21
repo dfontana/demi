@@ -74,8 +74,8 @@ fn adversarial_world(mode: &str, rows: u16, cols: u16) -> (World, ScriptedPeer, 
             addressed(t, "w1") && peer.call_count("transcript.get") >= 1
         });
         assert!(
-            !terminal.output_contains(b"\x1b_G"),
-            "graphics probe on a non-kitty terminal"
+            !terminal.output_contains(b"\x1b_Ga=T"),
+            "image transmission without a positive graphics reply"
         );
     }
     (world, peer, terminal)
@@ -144,19 +144,15 @@ fn choose_unrooted_chat(terminal: &mut TuiPty, direction: &[u8], target: &str) {
     terminal.wait_for("unrooted chat selected", WAIT, |t| addressed(t, target));
 }
 
-fn title_marker(count: usize) -> Vec<u8> {
-    format!("\x1b]2;demi ({count})\x1b\\").into_bytes()
-}
-
-fn title_occurrences(terminal: &TuiPty, count: usize) -> usize {
-    count_bytes(terminal.output(), &title_marker(count))
-}
-
-fn wait_for_title_update(terminal: &mut TuiPty, count: usize, previous: usize) {
-    let marker = title_marker(count);
-    terminal.wait_for(&format!("title reports inbox {count}"), WAIT, |t| {
-        count_bytes(t.output(), &marker) > previous
-    });
+fn assert_titles(terminal: &TuiPty, expected: &[&str]) {
+    let output = String::from_utf8_lossy(terminal.output());
+    let titles: Vec<_> = output
+        .split("\x1b]2;")
+        .skip(1)
+        .map(|frame| frame.split_once("\x1b\\").expect("unterminated OSC 2").0)
+        .collect();
+    assert_eq!(titles, expected, "terminal title sequence");
+    assert!(!output.contains("\x1b]0;"), "unexpected OSC 0 title");
 }
 
 fn assert_terminal_restored(world: &World, terminal: &TuiPty) {
@@ -613,7 +609,6 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
         "type":"string",
         "enum":["Alpha has a long explanatory description that stays readable", "Beta"]
     });
-    let inbox_two_before = title_occurrences(&terminal, 2);
     peer.open_request(long);
     peer.open_request(json!({
         "id":"P","agentId":"w3","createdAt":2,"nativeId":"P",
@@ -622,7 +617,7 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
             "options":[{"optionId":"allow","name":"Allow this operation after reviewing its long explanation","kind":"allow_once"}]
         }}
     }));
-    wait_for_title_update(&mut terminal, 2, inbox_two_before);
+    wait_shown(&mut terminal, "Inbox 2");
     terminal.key(b"\t\t\t");
     terminal.wait_for(
         "Tab reaches Inbox after Directors and Projects",
@@ -730,31 +725,41 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
 }
 
 #[test]
-fn kitty_title_tracks_open_requests_and_is_cleared_on_exit() {
+fn terminal_title_stays_demi_as_inbox_changes_and_clears_on_exit() {
     let (world, peer, mut terminal) = adversarial_world("kitty", 28, 110);
-    terminal.wait_for("initial title", Duration::from_secs(8), |t| {
-        t.output_contains(b"\x1b]2;demi (0)\x1b\\")
-    });
+    assert_titles(&terminal, &["demi"]);
     peer.open_request(ScriptedPeer::text_request("K", "w2"));
-    terminal.wait_for("question title", Duration::from_secs(8), |t| {
-        t.output_contains(b"\x1b]2;demi (1)\x1b\\")
-    });
-    peer.close_request("K");
-    terminal.wait_for("restored title", Duration::from_secs(8), |t| {
-        count_bytes(t.output(), b"\x1b]2;demi (0)\x1b\\") >= 2
+    wait_shown(&mut terminal, "Inbox 1");
+    terminal.send(b" i");
+    wait_shown(&mut terminal, "From w2 · K");
+    terminal.send(b"\r");
+    wait_shown(&mut terminal, "default-K");
+    terminal.send(b"!\r");
+    wait_shown(&mut terminal, "Answer accepted");
+    let responses = peer.responses();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["requestId"], "K");
+    assert_eq!(
+        responses[0]["response"]["response"]["content"]["answer"],
+        "default-K!"
+    );
+    terminal.send(pty::ESC);
+    terminal.wait_for("back to chat with no Inbox badge", WAIT, |t| {
+        addressed(t, "w1") && !t.shown("Inbox")
     });
     quit_case(&world, &mut terminal);
+    assert_titles(&terminal, &["demi", ""]);
 }
 
 #[test]
 fn snapshot_race_keeps_rows_and_inbox_pushes_that_arrive_during_the_list_fetch() {
     let (world, peer, mut terminal) = adversarial_world("snapshot-race", 28, 110);
     terminal.wait_for(
-        "racing question reaches the title",
+        "racing question reaches the Inbox badge",
         Duration::from_secs(8),
         |t| {
             addressed(t, "w1")
-                && t.output_contains(&title_marker(1))
+                && t.shown("Inbox 1")
                 && peer.call_count("agents.list") == 1
                 && peer.call_count("requests.list") == 1
         },
@@ -804,6 +809,9 @@ fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_susp
                 Duration::from_secs(8),
                 |t| state_file.exists() && count_bytes(t.output(), b"\x1b[>7u") == 2,
             );
+            terminal.wait_for("fresh graphics query after handoff", WAIT, |t| {
+                t.output_contains(b"\x1b_Gi=32,s=1,v=1,a=q,")
+            });
             let mode = fs::read_to_string(&state_file).unwrap();
             let flags: Vec<_> = mode.split_whitespace().collect();
             assert!(
@@ -858,7 +866,6 @@ fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_susp
     terminal.wait_for("inbox editor", Duration::from_secs(8), |t| {
         t.shown("default-BS")
     });
-    let inbox_zero_before = title_occurrences(&terminal, 0);
     terminal.send(b"\x08\x08\x1b[127;1:2u\x1b[127;1:3u\r");
     terminal.wait_for("inbox response", Duration::from_secs(8), |_| {
         peer.responses().len() == 1
@@ -868,7 +875,7 @@ fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_susp
         "default"
     );
     terminal.wait_for("inbox response accepted", Duration::from_secs(8), |t| {
-        title_occurrences(t, 0) > inbox_zero_before
+        t.shown("Receipt")
             && t.shown("Answer accepted")
             && t.shown("From w1 · BS")
             && !t.shown("Action pending")
@@ -1337,6 +1344,163 @@ fn catalogued_slash_send_keeps_draft_until_receipt_and_history_cannot_bypass_rev
     quit_case(&world, &mut terminal);
 }
 
+fn clipboard_transaction(terminal: &TuiPty, kind: &str) -> Option<String> {
+    let bytes = String::from_utf8_lossy(terminal.output());
+    bytes.split("\x1b]5522;").skip(1).find_map(|frame| {
+        let (body, _) = frame.split_once("\x1b\\")?;
+        let meta = body.split(';').next()?;
+        if !meta
+            .split(':')
+            .any(|p| p.strip_prefix("type=") == Some(kind))
+        {
+            return None;
+        }
+        meta.split(':')
+            .find_map(|p| p.strip_prefix("id="))
+            .map(str::to_owned)
+    })
+}
+
+#[test]
+fn terminal_status_follows_unselected_work_and_clears_on_disconnect_and_exit() {
+    let (world, peer, mut terminal) = adversarial_world("plain", 24, 100);
+    assert!(terminal.output_contains(b"\x1b]7501;?\x1b\\"));
+    assert!(!terminal.output_contains(b"\x1b]7501;state="));
+    terminal.send(b"\x1b]7501;?\x1b\\\x1b[?1;2c");
+    let clear = b"\x1b]7501;state=clear:id=demi\x1b\\";
+    let working = b"\x1b]7501;state=working:id=demi:app=demi\x1b\\";
+    terminal.wait_for("initial status has no historical outcome", WAIT, |t| {
+        t.output_contains(clear)
+    });
+    let other = |status: &str| {
+        json!({"id":"w2","name":"w2","role":"worker","depth":1,
+        "parentId":"w1","harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},
+        "status":status,"openRequests":0})
+    };
+    peer.push_row(other("thinking"));
+    terminal.wait_for("work in another chat", WAIT, |t| t.output_contains(working));
+    assert!(addressed(&terminal, "w1"));
+    peer.open_request(ScriptedPeer::text_request("A", "w2"));
+    terminal.wait_for("other chat needs input", WAIT, |t| {
+        t.output_contains(b"\x1b]7501;state=blocked:id=demi:app=demi:kind=question\x1b\\")
+    });
+    terminal.key(b" i");
+    wait_shown(&mut terminal, "Inbox");
+    peer.close_request("A");
+    terminal.wait_for("work still active", WAIT, |t| {
+        count_bytes(t.output(), working) == 2
+    });
+    peer.push_row(other("idle"));
+    terminal.wait_for("no evidence, no Done", WAIT, |t| {
+        count_bytes(t.output(), clear) == 2
+    });
+    assert!(!terminal.output_contains(b"\x1b]7501;state=done"));
+    peer.push_row(other("thinking"));
+    terminal.wait_for("new activity", WAIT, |t| {
+        count_bytes(t.output(), working) == 3
+    });
+    peer.disconnect_first_subscriber();
+    terminal.wait_for("no stale work after disconnect", WAIT, |t| {
+        count_bytes(t.output(), clear) >= 3
+    });
+    terminal.wait_for("subscription restored", WAIT, |_| {
+        peer.call_count("agents.list") >= 2
+    });
+    peer.push_row(other("thinking"));
+    terminal.wait_for("fresh activity after reconnect", WAIT, |t| {
+        count_bytes(t.output(), working) >= 4
+    });
+    let before = count_bytes(terminal.output(), clear);
+    terminal.key(b"\x1b[27u");
+    quit_case(&world, &mut terminal);
+    assert_eq!(count_bytes(terminal.output(), clear), before + 1);
+}
+
+#[test]
+fn returning_from_an_editor_does_not_replay_the_previous_leases_enter() {
+    let (world, peer, mut terminal) = adversarial_world("plain", 24, 120);
+    terminal.key(b"iunsent");
+    wait_shown(&mut terminal, "unsent");
+    terminal.send(b"\x07\r");
+    terminal.wait_for("fresh probe after editor", WAIT, |t| {
+        count_bytes(t.output(), b"\x1b[?5522$p") == 2 && t.shown("unsent")
+    });
+    terminal.key(b"x");
+    wait_shown(&mut terminal, "unsentx");
+    assert!(peer.sent().is_empty());
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn ambiguous_relay_does_not_initiate_clipboard_drop_or_alerts() {
+    let world = World::socket_only();
+    let peer = ScriptedPeer::start(&world, "plain");
+    let mut terminal = TuiPty::spawn(&world, 22, 54, &[("ZMX_SESSION", "outer")]);
+    terminal.wait_for("owner chat", WAIT, |t| addressed(t, "w1"));
+    terminal.send(b"\x1b[?5522;2$yi");
+    terminal.paste(b"/client/path");
+    terminal.send(
+        concat!(
+            "\x1b]5522;type=read:status=OK:pw=dGVzdA==\x1b\\",
+            "\x1b]5522;type=read:status=DATA:mime=Lg==:pw=dGVzdA==;dGV4dC9wbGFpbgo=\x1b\\",
+            "\x1b]5522;type=read:status=DONE:pw=dGVzdA==\x1b\\",
+            " literal",
+        )
+        .as_bytes(),
+    );
+    wait_shown(&mut terminal, "/client/path literal");
+    for prefix in [
+        &b"\x1b[?5522"[..],
+        b"\x1b]5522;",
+        b"\x1b]72;",
+        b"\x1b]99;",
+        b"\x1b]52;",
+    ] {
+        assert!(!terminal.output_contains(prefix));
+    }
+    assert!(peer.sent().is_empty());
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn osc_paste_is_grant_scoped_and_never_submits() {
+    let (world, peer, mut terminal) = adversarial_world("plain", 24, 120);
+    assert!(terminal.output_contains(b"\x1b[?5522$p"));
+    assert!(!terminal.output_contains(b"\x1b]5522;"));
+    terminal.send(b"\x1b[?5522;2$yi");
+    terminal.wait_for("paste enabled only in Insert", WAIT, |t| {
+        t.output_contains(b"\x1b[?5522h")
+    });
+    terminal.paste(b"typed ");
+    assert!(clipboard_transaction(&terminal, "read").is_none());
+    terminal.send(
+        concat!(
+            "\x1b]5522;type=read:status=OK:pw=dGVzdA==\x1b\\",
+            "\x1b]5522;type=read:status=DATA:mime=Lg==:pw=dGVzdA==;dGV4dC9wbGFpbgo=\x1b\\",
+            "\x1b]5522;type=read:status=DONE:pw=dGVzdA==\x1b\\",
+        )
+        .as_bytes(),
+    );
+    terminal.wait_for("single grant redemption", WAIT, |t| {
+        clipboard_transaction(t, "read").is_some()
+    });
+    let id = clipboard_transaction(&terminal, "read").unwrap();
+    let answer = format!(
+        "\x1b]5522;type=read:status=OK:id={id}\x1b\\\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==:id={id};bGl0ZXJhbCBwYXN0ZQ==\x1b\\\x1b]5522;type=read:status=DONE:id={id}\x1b\\"
+    );
+    terminal.send(answer.as_bytes());
+    wait_shown(&mut terminal, "typed literal paste");
+    terminal.key(answer.as_bytes());
+    assert_eq!(count_bytes(terminal.output(), b"type=read"), 1);
+    assert!(!terminal.shown("pasteliteral"));
+    assert!(peer.sent().is_empty());
+    terminal.send(b"\x1b[27u");
+    terminal.wait_for("paste disarmed", WAIT, |t| {
+        t.output_contains(b"\x1b[?5522l")
+    });
+    quit_case(&world, &mut terminal);
+}
+
 #[test]
 fn issue_triage_scripted_pty_keeps_target_and_accepts_real_fast_taps() {
     const D_PRESS: &[u8] = b"\x1b[100;1:1u";
@@ -1345,6 +1509,7 @@ fn issue_triage_scripted_pty_keeps_target_and_accepts_real_fast_taps() {
     const CSI_ESCAPE: &[u8] = b"\x1b[27u";
     for (rows, cols) in [(28, 54), (22, 40)] {
         let (world, peer, mut terminal) = adversarial_world("issue-triage", rows, cols);
+        terminal.send(b"\x1b[?5522;2$y");
         // Each issue comes from a distinct, deliberate submission, not
         // repeated Enter on the same unconfirmed text.
         terminal.send(b"i");
@@ -1385,8 +1550,14 @@ fn issue_triage_scripted_pty_keeps_target_and_accepts_real_fast_taps() {
                 && t.shown("Next step")
         });
         terminal.send(b"y");
-        wait_shown(&mut terminal, "Body sent to terminal");
-        assert!(terminal.output_contains(b"\x1b]52;c;"));
+        wait_shown(&mut terminal, "Copying Body");
+        let id = clipboard_transaction(&terminal, "write").unwrap();
+        terminal.key(b"\x1b]5522;type=write:status=DONE:id=stale\x1b\\");
+        assert!(!terminal.shown("Body copied"));
+        terminal.send(format!("\x1b]5522;type=write:status=DONE:id={id}\x1b\\").as_bytes());
+        wait_shown(&mut terminal, "Body copied");
+        assert_eq!(count_bytes(terminal.output(), b"type=write:"), 1);
+        assert!(!terminal.output_contains(b"\x1b]52;"));
         assert!(!terminal.shown("diagnostic 4"), "y must not reset scroll");
         terminal.send(D_PRESS);
         wait_shown(&mut terminal, "Dismissed #4 · not resolved");
@@ -1891,7 +2062,6 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
             && t.shown("Compose reply B")
             && t.shown("Inbox")
     });
-    let inbox_zero_before = title_occurrences(&terminal, 0);
     // The keyboard can prove a distinct Enter press with a CSI-u release.
     // Answer the same unedited default, without a fixed delay after opening.
     terminal.send(b"\x1b[13;1:3u\x1b[13;1:1u");
@@ -1904,13 +2074,12 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
         "default-B"
     );
     terminal.wait_for("accepted response", Duration::from_secs(8), |t| {
-        title_occurrences(t, 0) > inbox_zero_before
-            && t.shown("Answer accepted")
-            && !t.shown("Action pending")
+        t.shown("Receipt") && t.shown("Answer accepted") && !t.shown("Action pending")
     });
     terminal.key(b"\r");
     assert_eq!(peer.responses().len(), 1);
     quit_case(&world, &mut terminal);
+    assert_titles(&terminal, &["demi", "", "demi", ""]);
 }
 
 #[test]
@@ -1926,7 +2095,7 @@ fn inbox_array_accepts_actual_checked_values_using_phone_width_and_physical_keys
             }}}
         }}
     }));
-    wait_for_title_update(&mut terminal, 1, 0);
+    wait_shown(&mut terminal, "Inbox 1");
     terminal.send(b" i");
     terminal.wait_for("array request appears in the Inbox list", WAIT, |t| {
         t.shown("From w2 · array") && t.shown("Enter review")
@@ -1975,7 +2144,6 @@ fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
     assert_eq!(peer.interrupts()[0]["id"], "w2");
     assert!(peer.responses().is_empty());
     wait_shown(&mut terminal, "Interrupt requested for w2");
-    let inbox_zero_before = title_occurrences(&terminal, 0);
     terminal.key(b"\x18");
     terminal.wait_for("request cancellation", Duration::from_secs(8), |_| {
         peer.responses().len() == 1
@@ -1986,7 +2154,7 @@ fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
         "cancel"
     );
     terminal.wait_for("cancel completed", Duration::from_secs(8), |t| {
-        title_occurrences(t, 0) > inbox_zero_before
+        t.shown("Receipt")
             && t.shown("Declined · no answer")
             && t.shown("From w2 · B")
             && !t.shown("Action pending")
@@ -2421,9 +2589,8 @@ fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
             && t.shown("Ctrl+C: interrupt w1")
     });
     peer.push_row(json!({"id":"w2","name":"w2","role":"worker","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
-    let before = title_occurrences(&terminal, 1);
     peer.open_request(ScriptedPeer::text_request("other-during-attach", "w2"));
-    wait_for_title_update(&mut terminal, 1, before);
+    wait_shown(&mut terminal, "Inbox 1");
     assert!(terminal.shown("Attach to w1: waiting for turn") && addressed(&terminal, "w1"));
     assert_eq!(peer.call_count("agents.list"), 1);
     terminal.key(b"\x03");
@@ -2438,6 +2605,7 @@ fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
     assert!(!terminal.shown("Check: attach to w1"));
     assert_eq!(peer.ends(), vec![json!({"id":"w1","leaseId":"L1"})]);
     quit_case(&world, &mut terminal);
+    assert_titles(&terminal, &["demi", "", "demi", ""]);
     assert_eq!(peer.begins().len(), 1, "the chord sent one exact handoff");
     assert_eq!(peer.begins()[0]["id"], "w1");
     assert_eq!(peer.call_count("requests.respond"), 0);
@@ -2869,9 +3037,8 @@ fn clean_quit_is_immediate_even_when_other_work_and_requests_are_open() {
     let (world, peer, mut tui) = adversarial_world("bell", 22, 40);
     peer.push_row(json!({"id":"w2","name":"w2","role":"worker","depth":0,"harness":"pi",
         "cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
-    let before = title_occurrences(&tui, 1);
     peer.open_request(ScriptedPeer::text_request("untouched-question", "w2"));
-    wait_for_title_update(&mut tui, 1, before);
+    wait_shown(&mut tui, "Inbox 1");
     tui.send(b" q");
     assert!(tui.wait_exit(WAIT).success());
     assert!(!tui.output_contains(b"Quit Demi?"));
@@ -3091,10 +3258,8 @@ fn tui_sends_from_editor_and_restores_the_terminal() {
     common::ensure_director(&mut world.client());
     world.idle("director");
     let mut tui = TuiPty::spawn_in(&world, &workspace, 28, 110);
-    tui.wait_for("initial director chat and inbox title", WAIT, |p| {
-        chat_addressed_to(p, "director")
-            && p.shown("Inbox 1")
-            && p.output_contains(&title_marker(1))
+    tui.wait_for("initial director chat and Inbox badge", WAIT, |p| {
+        chat_addressed_to(p, "director") && p.shown("Inbox 1")
     });
     choose_project_chat(&mut tui, "w1");
     tui.key(b" i");
@@ -3103,15 +3268,14 @@ fn tui_sends_from_editor_and_restores_the_terminal() {
     tui.wait_for("captured selection prompt", WAIT, |p| {
         p.shown("Which color?")
     });
-    let inbox_zero_before = title_occurrences(&tui, 0);
     tui.send(b"j\r");
     tui.wait_for("answer acknowledged", WAIT, |p| {
-        title_occurrences(p, 0) > inbox_zero_before && !p.shown("Which color?")
+        p.shown("Answer accepted") && !p.shown("Which color?")
     });
     world.idle("w1");
     tui.key(pty::ESC); // leave the confirmed answer receipt
     tui.wait_for("answer visible in selected transcript", WAIT, |p| {
-        chat_addressed_to(p, "w1") && p.shown("thanks for choosing blue")
+        chat_addressed_to(p, "w1") && p.shown("thanks for choosing blue") && !p.shown("Inbox 1")
     });
     tui.send(b"imessage from pty\r");
     tui.wait_for("turn rendered without a pending draft", WAIT, |p| {
@@ -3181,10 +3345,8 @@ fn custom_answer_journey(columns: u16) {
     common::ensure_director(&mut world.client());
     world.idle("director");
     let mut tui = TuiPty::spawn(&world, 30, columns, &[]);
-    tui.wait_for("initial request title and bound director chat", WAIT, |t| {
-        chat_addressed_to(t, "director")
-            && t.shown("Inbox 1")
-            && t.output_contains(&title_marker(1))
+    tui.wait_for("initial Inbox badge and bound director chat", WAIT, |t| {
+        chat_addressed_to(t, "director") && t.shown("Inbox 1")
     });
     tui.key(b" i");
     wait_shown(&mut tui, "1 open");
@@ -3210,10 +3372,9 @@ fn custom_answer_journey(columns: u16) {
     tui.key(b"\r");
     wait_shown(&mut tui, "Type your answer:");
     assert!(!tui.shown("discard this draft"));
-    let inbox_zero_before = title_occurrences(&tui, 0);
     tui.send(b"forest green\r");
-    tui.wait_for("final answer leaves the inbox", WAIT, |t| {
-        title_occurrences(t, 0) > inbox_zero_before && !t.shown("Type your answer:")
+    tui.wait_for("final answer accepted", WAIT, |t| {
+        t.shown("Answer accepted") && !t.shown("Type your answer:")
     });
     world.idle("w1");
     tui.quit();
@@ -3399,6 +3560,7 @@ fn global_director_journey(director_name: &str) {
     });
     terminal.quit();
     assert_terminal_restored(&world, &terminal);
+    assert_titles(&terminal, &["demi", ""]);
 }
 
 fn chat_addressed_to(tui: &TuiPty, name: &str) -> bool {
@@ -6053,9 +6215,7 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
         "agents.send",
         json!({"id":deep,"text":"queued only for Deep","mode":"follow_up"}),
     );
-    terminal.wait_for("open question reached TUI", WAIT, |t| {
-        t.output_contains(&title_marker(1))
-    });
+    wait_shown(&mut terminal, "Inbox 1");
     // The question count can paint before the routed delivery wakes Branch.
     // Parked and idle are both skips, but a changed reason invalidates the
     // plan. Confirm idle on the daemon; Desk also reports Deep's blocker.
@@ -6104,6 +6264,7 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
     wait_recipient(&mut terminal, "Deep");
     wait_shown(&mut terminal, "queued only for Deep");
     quit_case(&world, &mut terminal);
+    assert_titles(&terminal, &["demi", ""]);
 }
 
 #[test]

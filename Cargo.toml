@@ -23,7 +23,6 @@ thiserror = "=2.0.21"
 rustix = "=1.1.5"
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 etcetera = "=0.10.0"
-notify-rust = { version = "=4.18.2", default-features = false, features = ["z"] }
 clap = { version = "=4.6.7", features = ["derive"] }
 # Rendering (S5b, owner): pinned crates, no vendored code.
 ratatui = { version = "=0.30.2", default-features = false }

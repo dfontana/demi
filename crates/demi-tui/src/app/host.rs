@@ -2,6 +2,10 @@ use demi_protocol::agent::{AgentRow, Lifecycle};
 use demi_protocol::artifact::{
     ArtifactListResult, ArtifactUnpublishParams, ArtifactUnpublishResult,
 };
+use demi_protocol::attachment::{
+    AttachmentBatch, AttachmentBeginParams, AttachmentDraft, AttachmentRef, AttachmentSendParams,
+    AttachmentWriteParams, ProjectAttachmentBeginParams,
+};
 use demi_protocol::authority::{
     AuthorityFence, HandbackQuietParams, ProjectAuthorityParams, ProjectAuthorityResult,
     TakeArchiveParams, TakeParams, TransferReceipt,
@@ -19,7 +23,7 @@ use demi_protocol::control::{
 use demi_protocol::conversation::{FreshParams, FreshResult};
 use demi_protocol::daemon::{
     DirectorRepo, Disposition, InterruptResult, Notification, NotificationSettings, SendMode,
-    SpawnResult, StopMode, TuiPresenceParams,
+    SpawnResult, StopMode,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -54,6 +58,8 @@ pub struct Snapshot {
     pub project_launch_options_available: bool,
     pub project_repository_available: bool,
     pub director_fresh_available: bool,
+    pub attachment_generation: Option<String>,
+    pub project_attachments: bool,
 }
 
 /// On-demand read-only board operations. They deliberately stay outside the
@@ -128,6 +134,15 @@ pub enum DeskWriteResult {
 /// clear) crosses this boundary, never terminal content.
 pub type InputReporter = Box<dyn FnMut(Option<u64>) -> Result<(), String> + Send>;
 
+/// One nonblocking reader for a dedicated alert feed. Dropping it closes
+/// the path, invalidating any pending connection or buffered alerts.
+pub type AlertFeed = Box<
+    dyn FnMut() -> Result<demi_protocol::daemon::TuiAlert, std::sync::mpsc::TryRecvError> + Send,
+>;
+/// Starts an alert feed without blocking terminal I/O. Never called until a
+/// live owner terminal confirms OSC 99 o=unfocused and the ordinary feed is up.
+pub type OpenAlertFeed = Box<dyn Fn() -> AlertFeed>;
+
 /// The daemon's push stream (`events.subscribe`).
 pub trait Subscription: Send {
     fn input_reporter(&mut self) -> Option<InputReporter> {
@@ -199,6 +214,10 @@ impl From<&str> for OperationError {
 /// concerns out of this crate. Nothing here is polled: the app subscribes,
 /// fetches the lists and the focused transcript once, then applies pushes.
 pub trait Host {
+    fn desktop_alert_source(&self) -> Option<OpenAlertFeed> {
+        None
+    }
+
     /// Open the push stream: every agent's rows and events, replaying each
     /// `since` agent's events after its cursor first.
     fn subscribe(
@@ -355,9 +374,6 @@ pub trait Host {
     /// Create the job for an action without blocking: it is called on the
     /// host worker thread, and the job then runs on its own thread and transport.
     fn action(&mut self, action: HostAction) -> Result<Box<dyn ActionJob>, String>;
-    /// Report which agent is selected and whether Demi currently occupies the
-    /// terminal. The server scopes this state to the TUI connection.
-    fn presence(&mut self, presence: TuiPresenceParams) -> Result<(), String>;
 }
 
 /// Preparation can itself finish a compound action (e.g. hand a
@@ -397,6 +413,35 @@ pub enum TreeReceipt {
 /// Each call uses a fresh connection. No calls or retries on the command
 /// worker's connection, which remains available for browsing.
 pub trait ReceiptTransport: Send + Sync + 'static {
+    fn attachment_begin(&self, _: AttachmentBeginParams) -> OperationResult<AttachmentBatch> {
+        Err(attachment_unavailable())
+    }
+    fn project_attachment_begin(
+        &self,
+        _: ProjectAttachmentBeginParams,
+    ) -> OperationResult<AttachmentBatch> {
+        Err(attachment_unavailable())
+    }
+    /// Renew live, unconsumed New project drafts. Only a confirmed reply can
+    /// identify expired slots; a missing reply is not evidence of expiry.
+    fn retain_project_attachments(
+        &self,
+        _: Vec<AttachmentDraft>,
+    ) -> OperationResult<Vec<AttachmentDraft>> {
+        Err(attachment_unavailable())
+    }
+    fn attachment_write(&self, _: AttachmentWriteParams) -> OperationResult<()> {
+        Err(attachment_unavailable())
+    }
+    fn attachment_commit(&self, _: AttachmentBatch) -> OperationResult<Vec<AttachmentRef>> {
+        Err(attachment_unavailable())
+    }
+    fn attachment_cancel(&self, _: AttachmentBatch) -> OperationResult<()> {
+        Err(attachment_unavailable())
+    }
+    fn send_with_attachments(&self, _: AttachmentSendParams) -> OperationResult<Disposition> {
+        Err(attachment_unavailable())
+    }
     fn project_create(&self, _: ProjectCreateParams) -> OperationResult<ProjectCreated> {
         Err(OperationError::NotAttempted(
             "Lightweight projects unavailable".into(),
@@ -471,6 +516,10 @@ pub trait ReceiptTransport: Send + Sync + 'static {
             "Tree operations unavailable".into(),
         ))
     }
+}
+
+fn attachment_unavailable() -> OperationError {
+    OperationError::NotAttempted("Attachments unavailable".into())
 }
 
 fn authority_unavailable() -> OperationError {

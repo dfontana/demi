@@ -91,6 +91,7 @@ fn project_topics_use_the_exact_director_for_workspace_free_leads() {
     lead.parent_id = Some(director.id.clone());
     reg.insert_lightweight_project(
         &demi_protocol::project::ProjectCreateParams {
+            files: None,
             director_id: director.id.clone(),
             operation_id: crate::util::ulid(),
             text: "Planning".into(),

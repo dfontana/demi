@@ -292,10 +292,16 @@ impl Editor {
         if text.trim().is_empty() {
             return None;
         }
+        Some(self.take_prompt())
+    }
+
+    /// A file-only draft can have a blank or whitespace-only caption.
+    pub(crate) fn take_prompt(&mut self) -> StashedPrompt {
+        let text = self.text();
         self.finish_edit();
         let selection = self.sel.clone();
         self.replace_selected(0, self.body().len_chars(), "", Selection::point(0));
-        Some(StashedPrompt { text, selection })
+        StashedPrompt { text, selection }
     }
 
     pub(crate) fn restore_prompt(&mut self, prompt: StashedPrompt) {

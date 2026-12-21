@@ -45,6 +45,8 @@ pub(super) fn authority_mutation(method: &str) -> bool {
             | rpc_method::DIRECTOR_NEW
             | rpc_method::DIRECTOR_FRESH
             | rpc_method::AGENTS_SEND
+            | rpc_method::ATTACHMENTS_BEGIN
+            | rpc_method::ATTACHMENTS_SEND
             | rpc_method::AGENTS_SPAWN
             | rpc_method::REQUESTS_RESPOND
             | rpc_method::AGENTS_CONFIGURE
@@ -97,6 +99,20 @@ pub(super) fn admit_rpc(
                     legacy_cli,
                 },
             )?);
+        }
+        rpc_method::ATTACHMENTS_BEGIN | rpc_method::ATTACHMENTS_SEND => {
+            require_attachment_owner(kind, caller)?;
+            // Fence the actual actor command across the existing receipt path.
+            let (draft, launch, generation) = if method == rpc_method::ATTACHMENTS_BEGIN {
+                let p = params::<AttachmentBeginParams>(p.clone())?;
+                (p.draft, p.writer_launch, p.conversation_generation)
+            } else {
+                let p = params::<AttachmentSendParams>(p.clone())?;
+                (p.draft, p.writer_launch, p.conversation_generation)
+            };
+            let (permit, _) = crate::attachments::admit(d, &draft, launch, generation)
+                .map_err(|reason| no_effect(NoEffect::Refused, reason))?;
+            permits.push(permit);
         }
         rpc_method::REQUESTS_RESPOND => {
             // Let the handler retain its detailed form diagnostics for invalid

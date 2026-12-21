@@ -444,6 +444,20 @@ fn ntfy_tui_reports_fresh_input_and_clear_on_its_feed_during_compact() {
     tui.wait_for("scripted w1 General", WAIT, |p| {
         p.shown("General") && p.shown("To w1  ")
     });
+    // A protocol reply is never a keystroke. Exercise a late fragment,
+    // explicit cancellation and an oversized string on the real input path.
+    tui.send(b"\x1b]99;i=unused:p=?;");
+    tui.collect(Duration::from_millis(80));
+    tui.send(b"iq\r\x1b\\\x1b]5522;id=stale;ignored\x18\x1b[?5522;2$y");
+    tui.send(b"\x1b]72;t=r:x=2;");
+    tui.send(&vec![b'q'; 270 * 1024]);
+    tui.send(b"\x1b\\");
+    tui.collect(Duration::from_millis(350));
+    assert!(
+        peer.input_frames().is_empty(),
+        "a reply advanced input presence"
+    );
+    assert!(peer.sent().is_empty());
     tui.send(b"i/compact\r");
     tui.wait_for("compact request held by the peer", WAIT, |p| {
         p.shown("Compacting w1") && peer.call_count("agents.compact") == 1

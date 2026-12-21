@@ -1,9 +1,12 @@
 mod artifacts;
+mod attachments;
 mod board;
 mod chat_details;
 mod chat_header;
 mod chat_identity;
 mod composer_chrome;
+mod copy;
+mod dashboard_status;
 mod desk;
 mod direct;
 mod feedback_layout;
@@ -13,6 +16,7 @@ mod held_recovery;
 mod help;
 mod history_step;
 mod host;
+mod imports;
 mod inbox;
 mod issue_export;
 mod key_integrations;
@@ -24,7 +28,9 @@ mod mouse;
 mod operations;
 mod outbox;
 mod panel;
+mod program_status;
 mod project_attention;
+mod project_files;
 mod remove;
 mod review;
 #[cfg(test)]
@@ -37,10 +43,10 @@ mod tree_ops;
 
 pub(crate) use direct::{ReadAuthority, TransferCommand};
 pub use host::{
-    ActionJob, ActionOutput, BoardRead, BoardReadResult, DeskRead, DeskReadResult, DeskWrite,
-    DeskWriteResult, ForegroundAction, Host, HostAction, InputReporter, OperationError,
-    OperationResult, PreparedAction, ReceiptTransport, ReviewNotes, Snapshot, Subscription,
-    TreeOperation, TreeReceipt,
+    ActionJob, ActionOutput, AlertFeed, BoardRead, BoardReadResult, DeskRead, DeskReadResult,
+    DeskWrite, DeskWriteResult, ForegroundAction, Host, HostAction, InputReporter, OpenAlertFeed,
+    OperationError, OperationResult, PreparedAction, ReceiptTransport, ReviewNotes, Snapshot,
+    Subscription, TreeOperation, TreeReceipt,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
@@ -72,7 +78,7 @@ use demi_protocol::acp::SessionUpdate;
 use demi_protocol::agent::{AgentRow, Role};
 use demi_protocol::chat::{ChatBlockKey, ChatBlockKind};
 use demi_protocol::control::{AgentCommand, ModelsResult};
-use demi_protocol::daemon::{Notification, SendMode, TuiPresenceParams};
+use demi_protocol::daemon::{Notification, SendMode};
 use demi_protocol::event::{EventEnvelope, QueuedMessage, TranscriptEntry, WidgetPlacement};
 use demi_protocol::history::TranscriptPosition;
 use demi_protocol::ids::{AgentId, Cursor, RequestId, Timestamp};
@@ -85,24 +91,26 @@ use demi_render::theme;
 use demi_render::{Kitty, TranscriptView};
 use nix::sys::time::TimeValLike;
 use nix::time::{ClockId, clock_gettime};
+#[cfg(test)]
 use ratatui::Terminal;
-use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::backend::{Backend, ClearType};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use crate::clipboard::{SystemClipboard, TextClipboard};
+#[cfg(any(test, feature = "integration-test-support"))]
+use crate::clipboard::TextClipboard;
 use crate::files::{Entry, Query, Source};
 use crate::graphics::{self, Images};
-use crate::terminal::{TerminalGuard, set_title, with_terminal_suspended};
+use crate::terminal::{Input, Screen, TerminalGuard, TerminalPath, with_terminal_suspended};
 use crate::worker::{ActionEvent, Feed, Receipt, Work, Worker};
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
 const INPUT_REPORT_INTERVAL_MS: u64 = 250;
 
-fn monotonic_ms() -> Option<u64> {
+pub(crate) fn monotonic_ms() -> Option<u64> {
     u64::try_from(
         clock_gettime(ClockId::CLOCK_MONOTONIC)
             .ok()?
@@ -538,6 +546,7 @@ pub(crate) struct Submission {
     held_review: Option<outbox::HeldWitness>,
     topic: Option<(TopicSendRoute, demi_protocol::topics::TopicId, String)>,
     catalogued_prompt: bool,
+    attachments: Option<Box<attachments::AttachmentSubmission>>,
 }
 
 #[derive(Clone)]
@@ -572,6 +581,7 @@ impl Submission {
             command_send_block: None,
             held_review: None,
             catalogued_prompt: false,
+            attachments: None,
             topic: None,
         }
     }
@@ -1002,6 +1012,7 @@ struct HitRects {
     transcript_area: Rect,
     transcript_inner: Rect,
     input_rect: Rect,
+    project_input: Option<(AgentId, u64, u64)>,
     /// Where the popup was drawn and its first row's match index.
     slash_popup: Option<(Rect, usize)>,
     project_completion_choice: Option<usize>,
@@ -1026,7 +1037,6 @@ struct LinkState {
     /// The list RPC is in flight; pushes wait until its baseline is installed.
     snapshot_inflight: bool,
     snapshot_notifications: Vec<Notification>,
-    reported_presence: Option<TuiPresenceParams>,
     last_input_monotonic_ms: Option<u64>,
     reported_input_monotonic_ms: Option<u64>,
     input_reporter: Option<InputReporter>,
@@ -1112,12 +1122,14 @@ impl Confirmation {
 }
 
 struct App {
+    tty: TerminalPath,
     agents: Vec<AgentRow>,
     primary_director_id: Option<AgentId>,
     authoritative_snapshot_received: bool,
     selected: Option<AgentId>,
     editor_agent: Option<AgentId>,
     drafts: HashMap<AgentId, AgentDraft>,
+    attachments: attachments::Attachments,
     prompt_stashes: HashMap<AgentId, editor::StashedPrompt>,
     staged_review_notes:
         HashMap<(demi_protocol::ids::WorkspaceId, std::path::PathBuf, String), String>,
@@ -1145,7 +1157,11 @@ struct App {
     transcript: TranscriptState,
     transcript_drag: Option<TranscriptDrag>,
     copied_until: Option<Instant>,
-    clipboard: Box<dyn TextClipboard>,
+    copies: copy::Transfers,
+    imports: imports::Imports,
+    dashboard: dashboard_status::DashboardStatus,
+    #[cfg(any(test, feature = "integration-test-support"))]
+    clipboard: Option<Box<dyn TextClipboard>>,
     /// Each agent's slash-command catalog, and whether to fetch the
     /// selected agent's.
     commands: HashMap<AgentId, Vec<AgentCommand>>,
@@ -1189,7 +1205,6 @@ struct App {
     stash_suffix_down: bool,
     review_suffix_down: Option<event::KeyCode>,
     visible: bool,
-    title_request_count: Option<usize>,
     message: message::Feedback,
     history: HashMap<AgentId, Vec<String>>,
     history_pos: Option<(AgentId, usize)>,
@@ -1219,7 +1234,9 @@ impl Default for App {
             authoritative_snapshot_received: false,
             selected: None,
             editor_agent: None,
+            tty: TerminalPath::default(),
             drafts: HashMap::new(),
+            attachments: Default::default(),
             prompt_stashes: HashMap::new(),
             staged_review_notes: HashMap::new(),
             root_selection: HashMap::new(),
@@ -1243,7 +1260,11 @@ impl Default for App {
             transcript,
             transcript_drag: None,
             copied_until: None,
-            clipboard: Box::<SystemClipboard>::default(),
+            copies: copy::Transfers::default(),
+            imports: imports::Imports::default(),
+            dashboard: Default::default(),
+            #[cfg(any(test, feature = "integration-test-support"))]
+            clipboard: None,
             commands: HashMap::new(),
             command_errors: HashMap::new(),
             commands_due: false,
@@ -1281,7 +1302,6 @@ impl Default for App {
             stash_suffix_down: false,
             review_suffix_down: None,
             visible: true,
-            title_request_count: None,
             message: Default::default(),
             history: HashMap::new(),
             history_pos: None,
@@ -1298,20 +1318,21 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
     prewarm_common_syntax();
     let notice = {
         let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup: {e}"))?;
-        let (kitty, late_reply) = graphics::startup();
-        if kitty.is_some() {
-            std::thread::spawn(demi_render::mermaid::prewarm);
-        }
-        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
-            .map_err(|e| format!("terminal backend: {e}"))?;
-        let worker = Worker::start(host)?;
         let mut app = App::default();
+        let mut terminal = app
+            .tty
+            .screen()
+            .map_err(|e| format!("terminal backend: {e}"))?;
+        app.tty.alerts = crate::terminal::alerts::Alerts::new(host.desktop_alert_source());
+        let worker = Worker::start(host)?;
         #[cfg(feature = "integration-test-support")]
         if let Some(clipboard) = test_support::file_clipboard() {
-            app.clipboard = clipboard;
+            app.clipboard = Some(clipboard);
         }
-        app.transcript.kitty = kitty;
-        app.event_loop(&mut terminal, &worker, late_reply)?;
+        let result = app.event_loop(&mut terminal, &worker);
+        app.release_imports();
+        app.tty.release();
+        result?;
         app.exit_notice()
     };
     if let Some(notice) = notice {
@@ -1361,10 +1382,7 @@ impl App {
     }
 
     fn yank(&mut self, text: String) {
-        match self.clipboard.set_text(text) {
-            Ok(()) => self.notice(message::Severity::Info, COPIED_STATUS),
-            Err(error) => self.notice(message::Severity::Error, clipboard_unavailable(error)),
-        }
+        self.copy_report(text, COPIED_STATUS.into());
     }
 
     fn composer_owns_input(&self) -> bool {
@@ -1411,17 +1429,6 @@ impl App {
         }
     }
 
-    fn presence(&self) -> TuiPresenceParams {
-        TuiPresenceParams {
-            visible: self.visible,
-            focused_agent_id: if self.project_prompt_root().is_some() {
-                None
-            } else {
-                self.selected.clone()
-            },
-        }
-    }
-
     /// Send the first input promptly; coalesce typing bursts, including the
     /// final event in a burst. Resubscribing can send only the original tick.
     fn report_input_if_due(&mut self) {
@@ -1454,25 +1461,24 @@ impl App {
         self.link.reported_input_monotonic_ms = None;
     }
 
-    /// Caller-specific title invalidation and terminal error handling stay at
-    /// the call sites; only visibility/presence and image bookkeeping is shared.
-    fn begin_terminal_handoff(&mut self, worker: Option<&Worker>) {
+    /// The terminal guard handles the title; callers handle terminal errors.
+    fn begin_terminal_handoff(&mut self) {
+        self.cancel_copies("Handoff · clipboard unconfirmed");
+        self.release_imports();
+        self.tty.release();
+        self.dashboard = Default::default();
+        self.transcript.kitty = None;
         self.cancel_chat_intent();
         self.visible = false;
         self.link.last_input_monotonic_ms = None;
         if self.link.reported_input_monotonic_ms.is_some() {
             self.report_input(None);
         }
-        self.link.reported_presence = None;
-        if let Some(worker) = worker {
-            self.send_presence_now(worker);
-        }
     }
 
     fn finish_terminal_handoff(&mut self) {
         self.transcript.images.forget();
         self.visible = true;
-        self.link.reported_presence = None;
     }
 
     fn external_editor_target(&mut self, target: ExternalEditorTarget) -> (&mut Editor, &mut u64) {
@@ -1482,10 +1488,10 @@ impl App {
         }
     }
 
-    fn edit_externally(&mut self, target: ExternalEditorTarget, worker: Option<&Worker>) {
+    fn edit_externally(&mut self, target: ExternalEditorTarget) {
         self.redraw_after_external = true;
         let original = self.external_editor_target(target).0.text();
-        match self.run_external_editor(&original, worker) {
+        match self.run_external_editor(&original) {
             Ok(text) => {
                 if matches!(target, ExternalEditorTarget::Input)
                     && self.bound_topic().is_none()
@@ -1514,13 +1520,8 @@ impl App {
         }
     }
 
-    fn run_external_editor(
-        &mut self,
-        text: &str,
-        worker: Option<&Worker>,
-    ) -> Result<String, String> {
-        self.title_request_count = None;
-        self.begin_terminal_handoff(worker);
+    fn run_external_editor(&mut self, text: &str) -> Result<String, String> {
+        self.begin_terminal_handoff();
         let result = (self.external_editor)(self, text);
         self.finish_terminal_handoff();
         result
@@ -1535,18 +1536,6 @@ impl App {
             return Ok(());
         }
         self.transcript.images.sync(&visible, live.as_ref(), out)
-    }
-
-    fn update_title(&mut self, backend: &mut CrosstermBackend<io::Stdout>) -> Result<(), String> {
-        let count = self.inbox.requests.len();
-        if self.title_request_count == Some(count) {
-            return Ok(());
-        }
-        set_title(backend, &format!("demi ({count})"))
-            .and_then(|()| Write::flush(backend))
-            .map_err(|e| format!("set terminal title: {e}"))?;
-        self.title_request_count = Some(count);
-        Ok(())
     }
 
     fn should_ring_for(&self, agent: &AgentId) -> bool {
@@ -1632,28 +1621,34 @@ impl App {
         }
     }
 
-    fn event_loop(
-        &mut self,
-        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-        worker: &Worker,
-        mut late_reply: graphics::LateReply,
-    ) -> Result<(), String> {
+    fn event_loop(&mut self, terminal: &mut Screen, worker: &Worker) -> Result<(), String> {
+        let mut project_files = project_files::ProjectFiles::default();
         loop {
             self.report_input_if_due();
             if let Some(foreground) = self.pump(worker) {
-                self.begin_terminal_handoff(Some(worker));
+                self.begin_terminal_handoff();
                 let result = with_terminal_suspended(foreground.action)
                     .map_err(|e| format!("suspend terminal: {e}"))?;
                 let _ = foreground.done.send(result);
                 self.finish_terminal_handoff();
-                self.title_request_count = None;
                 self.dirty = true;
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
             }
-            self.drain_feed();
+            self.tty
+                .acquire()
+                .map_err(|e| format!("terminal negotiation: {e}"))?;
+            let caught_up = self.drain_feed();
+            self.tty
+                .alerts
+                .reconcile(
+                    self.link.state == Link::Up,
+                    caught_up,
+                    &mut self.tty.output(),
+                )
+                .and_then(|()| self.tty.output().flush())
+                .map_err(|e| format!("write terminal alert: {e}"))?;
             self.observe_outbox_review();
             self.observe_fresh_review();
-            self.update_title(terminal.backend_mut())?;
             if std::mem::take(&mut self.inbox.bell) {
                 let backend = terminal.backend_mut();
                 backend
@@ -1687,7 +1682,7 @@ impl App {
                 terminal
                     .draw(|frame| {
                         self.draw(frame);
-                        images = self.flush_images(&mut io::stdout());
+                        images = self.flush_images(&mut self.tty.output());
                     })
                     .map_err(|e| format!("draw TUI: {e}"))?;
                 images.map_err(|e| format!("draw images: {e}"))?;
@@ -1700,61 +1695,96 @@ impl App {
             }
 
             let now = Instant::now();
-            let mut events = late_reply.expire(now);
-            if events.is_empty() {
-                let wait = self.work_echo_wait(now).unwrap_or(EVENT_POLL);
-                if !event::poll(EVENT_POLL.min(wait))
-                    .map_err(|e| format!("read terminal event: {e}"))?
-                {
+            project_files.tick(self, worker);
+            self.tick_imports(worker, caught_up, now)
+                .map_err(|e| format!("terminal file drop: {e}"))?;
+            // Committing the copy can change what Enter sends. Paint the
+            // current files before reading another key, even a buffered one.
+            if self.dirty && !self.import_pending() {
+                continue;
+            }
+            self.tick_dashboard(caught_up, now)
+                .map_err(|e| format!("terminal status: {e}"))?;
+            self.tick_copies(now)
+                .map_err(|e| format!("terminal paste mode: {e}"))?;
+            let wait = self.work_echo_wait(now).unwrap_or(EVENT_POLL);
+            let Some(input) = self
+                .tty
+                .read(EVENT_POLL.min(wait))
+                .map_err(|e| format!("read terminal event: {e}"))?
+            else {
+                continue;
+            };
+            let event = match input {
+                Input::Event(event) => event,
+                Input::Apc(body) => {
+                    self.tty.apc(&body);
                     continue;
                 }
-                let event = event::read().map_err(|e| format!("read terminal event: {e}"))?;
-                events = late_reply.feed(event);
+                Input::Reply(reply) => {
+                    if self.tty.reply(&reply, Instant::now()) {
+                        self.transcript.kitty = Some(graphics::kitty_cells());
+                        std::thread::spawn(demi_render::mermaid::prewarm);
+                        self.dirty = true;
+                    }
+                    continue;
+                }
+                // Never reinterpret protocol traffic as input or activity.
+                Input::Osc(body) => {
+                    self.tty.alerts.reply(&body, Instant::now());
+                    self.tty.status.reply(&body, Instant::now());
+                    self.drop_frame(worker, &body, Instant::now())
+                        .map_err(|e| format!("terminal file drop: {e}"))?;
+                    self.clipboard_frame(&body, Instant::now());
+                    continue;
+                }
+                Input::InvalidOsc => {
+                    self.drop_frame(worker, b"72;", Instant::now())
+                        .map_err(|e| format!("terminal file drop: {e}"))?;
+                    self.cancel_copies("Invalid clipboard response");
+                    continue;
+                }
+            };
+            if self.link.input_reporter.is_some() && self.visible && deliberate_input(&event) {
+                self.link.last_input_monotonic_ms = monotonic_ms();
             }
-            for event in events {
-                // Probe replies have already been filtered by LateReply.
-                if self.link.input_reporter.is_some() && self.visible && deliberate_input(&event) {
-                    self.link.last_input_monotonic_ms = monotonic_ms();
-                }
-                self.dirty = true;
-                match event {
-                    Event::Key(key) => {
-                        if let Some(action) = self.key_with_worker(key, Some(worker)) {
-                            self.start_action(action);
-                        }
-                        if self.redraw_after_external {
-                            self.redraw_after_external = false;
-                            repaint_all(terminal)
-                                .map_err(|e| format!("redraw after external command: {e}"))?;
-                        }
+            self.dirty = true;
+            match event {
+                Event::Key(key) => {
+                    if let Some(action) = self.key(key) {
+                        self.start_action(action);
                     }
-                    Event::Mouse(mouse) => {
-                        if let Some(confirm) = &mut self.quit_confirmation
-                            && !mouse.modifiers.is_empty()
-                        {
-                            confirm.pressed_accept = false;
-                        } else {
-                            self.mouse(mouse.kind, mouse.column, mouse.row);
-                        }
-                    }
-                    Event::Paste(text) if !text.is_empty() => self.paste(&text),
-                    Event::Paste(_) => {}
-                    Event::Resize(_, _) => self.terminal_resized(),
-                    Event::FocusGained => self.project_terminal_focus(true),
-                    Event::FocusLost => {
-                        self.interrupt_desk_update_controls();
-                        self.project_terminal_focus(false);
-                        self.invalidate_fresh_review();
+                    if self.redraw_after_external {
+                        self.redraw_after_external = false;
+                        repaint_all(terminal)
+                            .map_err(|e| format!("redraw after external command: {e}"))?;
                     }
                 }
-                if self.quit {
-                    self.visible = false;
-                    self.drop_input_reporter();
-                    self.send_presence_now(worker);
-                    return Ok(());
+                Event::Mouse(mouse) => {
+                    if let Some(confirm) = &mut self.quit_confirmation
+                        && !mouse.modifiers.is_empty()
+                    {
+                        confirm.pressed_accept = false;
+                    } else {
+                        self.mouse(mouse.kind, mouse.column, mouse.row);
+                    }
                 }
-                self.reconcile_pending_picker();
+                Event::Paste(text) if !text.is_empty() => self.paste(&text),
+                Event::Paste(_) => {}
+                Event::Resize(_, _) => self.terminal_resized(),
+                Event::FocusGained => self.project_terminal_focus(true),
+                Event::FocusLost => {
+                    self.interrupt_desk_update_controls();
+                    self.project_terminal_focus(false);
+                    self.invalidate_fresh_review();
+                }
             }
+            if self.quit {
+                self.visible = false;
+                self.drop_input_reporter();
+                return Ok(());
+            }
+            self.reconcile_pending_picker();
         }
     }
 
@@ -1829,7 +1859,7 @@ impl App {
 /// Force the next draw to repaint every cell after the terminal was handed to
 /// another program. Unlike `Terminal::clear`, this never queries the cursor
 /// position, which can stall or fail on a terminal that does not answer.
-fn repaint_all(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+fn repaint_all(terminal: &mut Screen) -> io::Result<()> {
     terminal.backend_mut().clear_region(ClearType::All)?;
     // Each swap resets the buffer it makes current, so two reset both.
     terminal.swap_buffers();
@@ -2159,6 +2189,7 @@ impl App {
         let mut feedback = PaneFeedback::collect(self, input_visible, false);
         if input_visible {
             self.outbox_composer_hint(&mut feedback);
+            self.route_import_feedback(&agent, &mut feedback);
         }
 
         // On a short terminal keep the address, operation text and one draft
@@ -2225,7 +2256,11 @@ impl App {
         }
         if above_height > 0 && self.show_recover_held_hint(&agent.id) {
             let hint = Line::styled(
-                format!("Held by Demi: {} · Alt+↑ recover", agent.held),
+                if above_area.width >= 44 {
+                    format!("Held by Demi: {} · Alt+↑ recover text only", agent.held)
+                } else {
+                    format!("Held: {} · Alt+↑ recover text only", agent.held)
+                },
                 theme::ACCENT,
             );
             if hint.width() <= usize::from(above_area.width)

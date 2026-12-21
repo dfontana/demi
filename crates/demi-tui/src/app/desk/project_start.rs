@@ -12,6 +12,7 @@ use demi_protocol::project::{
 use super::*;
 use crate::app::{InputOwner, PickerKind};
 
+mod files;
 mod launch;
 
 use crate::app::host::{DeskRead, DeskReadResult};
@@ -26,6 +27,7 @@ const REPOSITORY_PATH_LINE_ERROR: &str = "path must be a single line without con
 pub(super) struct Projects {
     supported: bool,
     repository_supported: bool,
+    files_supported: bool,
     visit: u64,
     drafts: HashMap<AgentId, Draft>,
     first_prompts: VecDeque<FirstPromptCopy>,
@@ -39,13 +41,23 @@ pub(super) struct Projects {
 struct Draft {
     editor: Editor,
     revision: u64,
-    stash: Option<(StashedPrompt, LaunchChoice, Option<String>)>,
+    stash: Option<Stash>,
+    files: Option<files::Files>,
+    file_attempt: u64,
     launch: LaunchChoice,
     repository: Option<String>,
     repository_field: Option<RepositoryField>,
     attempt: Option<Attempt>,
     error: Option<(&'static str, String)>,
     feedback: Option<(Severity, String)>,
+}
+
+struct Stash {
+    prompt: StashedPrompt,
+    launch: LaunchChoice,
+    repository: Option<String>,
+    files: Option<files::Files>,
+    error: Option<(&'static str, String)>,
 }
 
 impl Draft {
@@ -83,6 +95,7 @@ impl LaunchChoice {
 
 struct FirstPromptCopy {
     receipt: ProjectCreated,
+    file_count: usize,
     text: String,
     launch: LaunchChoice,
     repository: Option<String>,
@@ -103,7 +116,13 @@ pub(super) struct PromptAction {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Intent {
-    Send(String, LaunchChoice, Option<String>, u64),
+    Send(
+        String,
+        LaunchChoice,
+        Option<String>,
+        Option<Box<demi_protocol::attachment::ProjectAttachments>>,
+        u64,
+    ),
     Check(String),
     Open(AgentId, String),
     Rename(AgentId, u64, String),
@@ -267,14 +286,19 @@ impl App {
         }
     }
 
-    fn project_draft_feedback(&mut self, severity: Severity, text: impl Into<String>) {
-        let text = text.into();
+    pub(in crate::app) fn project_local_feedback(&mut self, severity: Severity, text: String) {
         if let Some(root) = self.project_prompt_root().cloned()
             && let Some(draft) = self.desk.lightweight.drafts.get_mut(&root)
             && draft.attempt.is_none()
         {
-            draft.feedback = Some((severity, text.clone()));
+            draft.feedback = Some((severity, text));
+            self.dirty = true;
         }
+    }
+
+    fn project_draft_feedback(&mut self, severity: Severity, text: impl Into<String>) {
+        let text = text.into();
+        self.project_local_feedback(severity, text.clone());
         self.notice(severity, text);
     }
 
@@ -309,6 +333,7 @@ impl App {
                     }
                     if draft.attempt.is_none()
                         && draft.stash.is_none()
+                        && draft.file_count() == 0
                         && draft.editor.text().is_empty()
                         && draft.launch.inherits()
                         && draft.repository.is_none()
@@ -341,6 +366,7 @@ impl App {
             Some(draft)
                 if !draft.editor.text().is_empty()
                     || draft.stash.is_some()
+                    || draft.file_count() > 0
                     || !draft.launch.inherits()
                     || draft.repository.is_some() =>
             {
@@ -378,6 +404,10 @@ impl App {
         let Some((root, _)) = self.project_prompt_stash_scope() else {
             return;
         };
+        // Resolve clipboard feedback against the old draft, not its replacement.
+        if self.paste_pending() {
+            self.cancel_copies("Paste canceled · draft changed");
+        }
         let draft = self
             .desk
             .lightweight
@@ -388,13 +418,17 @@ impl App {
             return;
         }
         let (severity, message) = if draft.editor.text().is_empty()
+            && draft.file_count() == 0
             && draft.launch.inherits()
             && draft.repository.is_none()
         {
-            if let Some((stash, launch, repository)) = draft.stash.take() {
-                draft.editor.restore_prompt(stash);
-                draft.launch = launch;
-                draft.repository = repository;
+            if let Some(stash) = draft.stash.take() {
+                draft.editor.restore_prompt(stash.prompt);
+                draft.launch = stash.launch;
+                draft.repository = stash.repository;
+                draft.files = stash.files;
+                draft.error = stash.error;
+                draft.file_attempt = draft.file_attempt.wrapping_add(1);
                 (Severity::Info, "Project draft restored")
             } else {
                 (Severity::Info, "Nothing to stash")
@@ -404,17 +438,18 @@ impl App {
                 Severity::Warning,
                 "Both drafts kept · restore into an empty draft with inherited options",
             )
+        } else if draft.file_count() > 0 || !draft.editor.text().trim().is_empty() {
+            draft.stash = Some(Stash {
+                prompt: draft.editor.take_prompt(),
+                launch: std::mem::take(&mut draft.launch),
+                repository: draft.repository.take(),
+                files: draft.files.take(),
+                error: draft.error.take(),
+            });
+            draft.file_attempt = draft.file_attempt.wrapping_add(1);
+            (Severity::Info, "Project draft stashed")
         } else {
-            if let Some(prompt) = draft.editor.stash_prompt() {
-                draft.stash = Some((
-                    prompt,
-                    std::mem::take(&mut draft.launch),
-                    draft.repository.take(),
-                ));
-                (Severity::Info, "Project draft stashed")
-            } else {
-                (Severity::Info, "No prompt to stash · project choices kept")
-            }
+            (Severity::Info, "No prompt to stash · project choices kept")
         };
         draft.revision += 1;
         self.reset_project_completion();
@@ -481,6 +516,7 @@ impl App {
                     "New project",
                     &[
                         ("Enter", "Send to start this project"),
+                        ("Alt+d", "Remove the last file from this draft"),
                         ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
                         ("Ctrl+j / Shift+Enter", "Newline · local Helix editing"),
                         ("Ctrl+g", "Open the local $EDITOR"),
@@ -695,6 +731,7 @@ impl App {
                         draft.editor.text(),
                         draft.launch.clone(),
                         draft.repository.clone(),
+                        draft.opening_files().map(Box::new),
                         draft.revision,
                     ),
                     Some(Attempt::Held(key, None)) => Intent::Check(key.operation_id.clone()),
@@ -733,8 +770,16 @@ impl App {
             );
         let root = action.root;
         match action.intent {
-            Intent::Send(text, launch, repository, _) => {
-                if text.trim().is_empty() {
+            Intent::Send(text, launch, repository, files, _) => {
+                if self.import_pending() {
+                    self.show_import_send_blocked();
+                    return;
+                }
+                if self.paste_pending() {
+                    self.notice(Severity::Warning, "Not sent · paste was in progress");
+                    return;
+                }
+                if text.trim().is_empty() && files.is_none() {
                     return;
                 }
                 if text.len() > demi_protocol::topics::MAX_TOPIC_TEXT_BYTES
@@ -748,6 +793,12 @@ impl App {
                     return;
                 }
                 if self.run_project_slash(&text) {
+                    return;
+                }
+                if let Some(reason) =
+                    self.project_file_block(&root, &self.desk.lightweight.drafts[&root])
+                {
+                    self.project_draft_feedback(Severity::Warning, reason);
                     return;
                 }
                 if repository.is_some() && !self.project_repository_available() {
@@ -796,6 +847,7 @@ impl App {
                     model: launch.model,
                     thinking: launch.thinking,
                     repository,
+                    files: files.map(|files| *files),
                 };
                 if self.queue(Work::ProjectCreate(params)) {
                     let draft = self
@@ -804,6 +856,7 @@ impl App {
                         .drafts
                         .get_mut(&root)
                         .expect("action has draft");
+                    draft.file_attempt = draft.file_attempt.wrapping_add(1);
                     draft.attempt = Some(Attempt::Waiting(key, action.visit));
                     draft.error = None;
                     draft.feedback = None;
@@ -871,11 +924,20 @@ impl App {
         }
     }
 
-    pub(super) fn project_prompt_key(&mut self, key: KeyEvent, worker: Option<&Worker>) -> bool {
+    pub(super) fn project_prompt_key(&mut self, key: KeyEvent) -> bool {
         if !self.project_prompt_page() {
             return false;
         }
         let press = key.kind == KeyEventKind::Press;
+        if key.code == KeyCode::Char('d')
+            && key.modifiers == KeyModifiers::ALT
+            && self.project_prompt_root().is_some()
+        {
+            if press {
+                self.remove_project_file();
+            }
+            return true;
+        }
         if press && super::super::keys::is_prompt_stash_key(key) {
             if !self.project_repository_field_active() {
                 self.stash_project_prompt();
@@ -925,7 +987,7 @@ impl App {
                 return true;
             }
             if !self.project_repository_field_active() {
-                self.input_editor_key(key, worker);
+                self.input_editor_key(key);
                 return true;
             }
         }
@@ -995,7 +1057,7 @@ impl App {
             }
             Outcome::Escape if press => self.desk_back(),
             Outcome::ExternalEditor if press && root.is_some() && !repository_field => {
-                self.edit_unsent_project_externally(worker)
+                self.edit_unsent_project_externally()
             }
             Outcome::Yank(text) => self.yank(text),
             _ => {}
@@ -1046,7 +1108,7 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn edit_unsent_project_externally(&mut self, worker: Option<&Worker>) {
+    pub(in crate::app) fn edit_unsent_project_externally(&mut self) {
         let Some((root, visit)) = self.project_prompt_stash_scope() else {
             return;
         };
@@ -1055,7 +1117,7 @@ impl App {
         };
         let original = editor.text();
         self.redraw_after_external = true;
-        let result = self.run_external_editor(&original, worker);
+        let result = self.run_external_editor(&original);
         if !self.drain_feed()
             || self.input_owner() != InputOwner::Desk
             || self.project_prompt_root() != Some(&root)
@@ -1103,6 +1165,8 @@ impl App {
                     && d.editor.text() == params.text
                     && d.launch.model == params.model && d.launch.thinking == params.thinking
                     && d.repository == params.repository
+                    && d.opening_files() == params.files
+                    && self.project_file_block(&params.director_id, d).is_none()
                     && (params.repository.is_none() || self.project_repository_available())
             })
     }
@@ -1215,10 +1279,14 @@ impl App {
         }
         copies.push_back(FirstPromptCopy {
             receipt: created.clone(),
+            file_count: draft.file_count(),
             text: draft.editor.text(),
             launch: std::mem::take(&mut draft.launch),
             repository: draft.repository.take(),
         });
+        if let Some(files) = draft.files.take() {
+            self.imports.forget_project_preview(&files.draft);
+        }
         draft.editor = Editor::default();
         draft.revision += 1;
         draft.attempt = Some(Attempt::Created(created, visit));
@@ -1321,11 +1389,17 @@ impl App {
         };
         let FirstPromptCopy {
             receipt,
+            file_count,
             text,
             launch,
             repository,
         } = copy;
         let title = self.agent_name(lead);
+        let file_details = if *file_count == 0 {
+            String::new()
+        } else {
+            format!("\n\nFiles submitted: {file_count} (not included in this copy)")
+        };
         let launch_details = if launch.inherits() {
             String::new()
         } else {
@@ -1359,7 +1433,7 @@ impl App {
             .as_deref()
             .map_or_else(String::new, |path| format!("\n\nRepository source: {path}"));
         self.message.open_notice_snapshot(crate::app::message::message_text(&format!(
-            "First prompt for {title}\n\nCreated under {}. This receipt does not confirm delivery. Check the lead’s chat and held input before sending anything again.\n\nOperation ID: {}{repository_details}{launch_details}\n\nLocal read-only copy:\n{text}",
+            "First prompt for {title}\n\nCreated under {}. This receipt does not confirm delivery. Check the lead’s chat and held input before sending anything again.\n\nOperation ID: {}{repository_details}{launch_details}{file_details}\n\nLocal read-only copy:\n{text}",
             receipt.director_id, receipt.operation_id,
         )));
         self.dirty = true;
@@ -1486,6 +1560,7 @@ impl App {
         for (root, draft) in &self.desk.lightweight.drafts {
             let name = self.desk_agent_label(root, 16);
             if !draft.editor.text().is_empty()
+                || draft.file_count() > 0
                 || !draft.launch.inherits()
                 || draft.repository.is_some()
             {
@@ -1543,7 +1618,10 @@ impl App {
         let stale_choices = has_choice && !self.project_launch_options_supported();
         let stale_repository = draft.repository.is_some() && !self.project_repository_available();
         let repository_field = self.project_repository_field_active();
-        let state = if draft.repository.is_some() && !self.project_repository_available() {
+        let file_block = self.project_file_block(root, draft);
+        let state = if let Some(reason) = file_block {
+            Some((reason, theme::ATTENTION))
+        } else if stale_repository {
             Some((
                 "Repository binding unavailable · draft kept",
                 theme::ATTENTION,
@@ -1559,6 +1637,18 @@ impl App {
         };
         if let Some((state, style)) = state {
             draw_desk_note(frame, take_rows(&mut area, 1), Line::styled(state, style));
+        }
+        if let Some(files) = &draft.files
+            && !files.refs.is_empty()
+            && !area.is_empty()
+        {
+            let line = if repository_field {
+                file_count_line(files.refs.len())
+            } else {
+                self.project_attachment_label(&files.draft, &files.refs)
+                    .expect("nonempty")
+            };
+            draw_desk_note(frame, take_rows(&mut area, 1), line);
         }
         if !area.is_empty() && (self.project_repository_available() || draft.repository.is_some()) {
             let row = take_rows(&mut area, 1);
@@ -1664,6 +1754,16 @@ impl App {
         }
         // Empty transcript, then the same bounded, bottom-fixed editor used
         // by General. Reserve enough blank space for the shared popup.
+        let transfer = if repository_field {
+            None
+        } else if self.paste_pending() {
+            Some(Line::styled("Pasting · not sent", theme::RUNNING))
+        } else {
+            draft
+                .files
+                .as_ref()
+                .and_then(|files| self.project_import_label(&files.draft, usize::from(area.width)))
+        };
         let width = editor::composer_content_width(area.width);
         let draft = self
             .desk
@@ -1698,15 +1798,29 @@ impl App {
         self.hit_rects.transcript_inner = transcript;
         let input = take_rows(&mut area, height);
         self.paint_composer_editor(frame, input, true);
-        if self.input_owner() == InputOwner::Desk
-            && let Some(hint) = self.draw_slash_popup(frame, input, None)
-            && input.height >= 2
-        {
-            draw_desk_note(frame, Rect::new(input.x, input.y, input.width, 1), hint);
+        if self.input_owner() == InputOwner::Desk && input.height >= 2 {
+            if !repository_field
+                && let Some((editor, revision)) = self.project_draft_editor()
+                && editor.is_inserting()
+            {
+                self.hit_rects.project_input =
+                    Some((root.clone(), self.desk.lightweight.visit, revision));
+            }
+            let popup = self.draw_slash_popup(frame, input, None);
+            if let Some(hint) = transfer.or(popup) {
+                draw_desk_note(frame, Rect::new(input.x, input.y, input.width, 1), hint);
+            }
         }
         if controls != 0 {
             let width = usize::from(area.width);
-            let button = if !repository_field && current && !stale_choices && !stale_repository {
+            let button = if !repository_field
+                && current
+                && !stale_choices
+                && !stale_repository
+                && file_block.is_none()
+                && !self.import_pending()
+                && !self.paste_pending()
+            {
                 "Enter send"
             } else {
                 ""
@@ -1772,6 +1886,13 @@ impl App {
             && matches!(page, Page::NewProject)
             && let Some(draft) = self.desk.lightweight.drafts.get(&root)
         {
+            if draft.file_count() > 0 {
+                draw_desk_note(
+                    frame,
+                    take_rows(&mut area, 1),
+                    file_count_line(draft.file_count()),
+                );
+            }
             let repository = draft.repository.clone().or_else(|| match &draft.attempt {
                 Some(Attempt::Created(created, _)) => self
                     .desk_row_agent(&created.lead_id)
@@ -1920,6 +2041,11 @@ impl App {
             );
         }
     }
+}
+
+fn file_count_line(count: usize) -> Line<'static> {
+    let noun = if count == 1 { "file" } else { "files" };
+    Line::styled(format!("{count} {noun} in first prompt"), theme::OWNER)
 }
 
 pub(super) fn repository_source_line(repository: Option<&str>, width: u16) -> Line<'static> {

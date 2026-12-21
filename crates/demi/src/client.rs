@@ -16,8 +16,8 @@ use demi_daemon::paths::Paths;
 use demi_daemon::util::{Result, ctx};
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::daemon::{
-    ClientKind, DaemonInfo, DesktopEnvironment, Hello, NoEffect, NotificationSettings, RpcError,
-    method,
+    ClientKind, DaemonInfo, Empty, Hello, NoEffect, Notification, NotificationSettings, RpcError,
+    TUI_ALERTS_CAPABILITY, TuiAlert, TuiAlertsSubscribeParams, method,
 };
 use demi_protocol::env;
 use demi_protocol::ids::AgentId;
@@ -283,10 +283,55 @@ impl Client {
         Self::connect_as(paths, ClientKind::Cli)
     }
 
-    /// TUI connection: reports its session environment and receives the
-    /// daemon's configured notification preferences.
+    /// A distinct hello kind protects against an older daemon's registration
+    /// side effect. In particular, do not probe an old daemon with `tui`.
     pub(crate) fn connect_tui(paths: &Paths) -> Result<Client> {
-        Self::connect_as(paths, ClientKind::Tui)
+        Self::connect_as(paths, ClientKind::TerminalTui)
+    }
+
+    pub(crate) fn subscribe_alerts(
+        paths: &Paths,
+        install_disconnect: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
+    ) -> Result<Self> {
+        // Optional delivery must not start a dead daemon, or keep a stale
+        // subscriber alive when a terminal handoff races this connection.
+        let stream = connect_probe(&paths.socket()).map_err(ctx("connect desktop alert feed"))?;
+        let mut client = Self::from_stream(stream, RpcTimeouts::default());
+        let disconnect = client
+            .disconnect_handle()
+            .ok_or("cannot clone desktop alert socket")?;
+        if !install_disconnect(disconnect) {
+            return Err("desktop alert feed canceled".into());
+        }
+        client.hello_as(ClientKind::TerminalTui, inherited_agent_id(paths))?;
+        if !client.has_capability(TUI_ALERTS_CAPABILITY) || !client.notification_settings().desktop
+        {
+            return Err("daemon does not offer desktop alerts on this path".into());
+        }
+        let _: Empty = client.request(
+            method::TUI_ALERTS_SUBSCRIBE,
+            &TuiAlertsSubscribeParams::Unfocused {},
+            "decode alert subscription",
+        )?;
+        Ok(client)
+    }
+
+    /// A dedicated socket receives only small alert frames after its receipt.
+    pub(crate) fn next_alert(&mut self) -> Option<TuiAlert> {
+        self.reader.get_mut().deadline = None;
+        let line = read_lf_frame(&mut self.reader.by_ref().take(2048)).ok()??;
+        match serde_json::from_str(&line).ok()? {
+            Notification::TuiAlert(alert) => Some(alert),
+            _ => None,
+        }
+    }
+
+    /// A transfer belongs to the live daemon that offered its generation.
+    /// Losing that daemon never starts a replacement from a copy worker.
+    pub(crate) fn connect_tui_existing(paths: &Paths) -> Result<Client> {
+        let mut client = Self::raw(paths)?;
+        client.hello_as(ClientKind::TerminalTui, inherited_agent_id(paths))?;
+        Ok(client)
     }
 
     fn connect_as(paths: &Paths, kind: ClientKind) -> Result<Client> {
@@ -320,6 +365,16 @@ impl Client {
         self.capabilities.iter().any(|item| item == capability)
     }
 
+    pub(crate) fn attachment_generation(&self) -> Option<&str> {
+        use demi_protocol::attachment::{CAPABILITY, GENERATION_PREFIX};
+        if !self.has_capability(CAPABILITY) {
+            return None;
+        }
+        self.capabilities
+            .iter()
+            .find_map(|s| s.strip_prefix(GENERATION_PREFIX))
+    }
+
     fn hello(&mut self, paths: &Paths) -> Result<()> {
         self.hello_as(ClientKind::Cli, inherited_agent_id(paths))
     }
@@ -330,12 +385,7 @@ impl Client {
             bridge_coordination: false,
             client: kind,
             protocol_version: PROTOCOL_VERSION,
-            desktop_environment: (kind == ClientKind::Tui).then(|| DesktopEnvironment {
-                dbus_session_bus_address: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
-                display: std::env::var("DISPLAY").ok(),
-                wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
-                xdg_runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok(),
-            }),
+            desktop_environment: None,
             agent_id,
         };
         let info: DaemonInfo = self
@@ -348,6 +398,8 @@ impl Client {
                         "running daemon is incompatible with client protocol {PROTOCOL_VERSION}; \
                              use a matching client. See docs/guide.md before switching versions."
                     )
+                } else if kind == ClientKind::TerminalTui && error.code() == Some(RpcError::INVALID_PARAMS) {
+                    "running daemon does not recognize the terminal TUI; use a matching client and daemon. See docs/guide.md before switching versions.".into()
                 } else {
                     error.to_string()
                 }
@@ -494,7 +546,7 @@ impl Client {
         Some(Box::new(move |tick| writer.report(tick)))
     }
 
-    pub(crate) fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
+    pub(crate) fn disconnect_handle(&self) -> Option<Box<dyn FnOnce() + Send>> {
         let socket = self.reader.get_ref().socket.try_clone().ok()?;
         Some(Box::new(move || {
             let _ = socket.shutdown(std::net::Shutdown::Both);
@@ -523,11 +575,11 @@ fn read_lf_frame(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     }
 }
 
-/// Don't let a full accept queue block the doctor before RPC timeouts apply.
+/// Bound connects for doctor and optional feeds before RPC timeouts apply.
 fn connect_probe(path: &std::path::Path) -> io::Result<UnixStream> {
     use std::os::fd::AsRawFd;
 
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
 
     let addr = UnixAddr::new(path)?;
@@ -537,6 +589,7 @@ fn connect_probe(path: &std::path::Path) -> io::Result<UnixStream> {
         SockFlag::empty(),
         None,
     )?;
+    fcntl(&fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
     let connected = connect(fd.as_raw_fd(), &addr);
     let stream = UnixStream::from(fd);
@@ -1021,6 +1074,130 @@ mod tests {
             }
         );
         daemon.join().unwrap();
+    }
+
+    #[test]
+    fn desktop_alerts_do_not_subscribe_on_legacy_or_disabled_daemons() {
+        let tmp = socket_test_dir();
+        let paths = paths(&tmp);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        for (capability, enabled) in [("tui.alerts.v1", true), (TUI_ALERTS_CAPABILITY, false)] {
+            let daemon = thread::spawn({
+                let listener = listener.try_clone().unwrap();
+                move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let request: Value =
+                        serde_json::from_slice(&read_request(&mut stream).unwrap()).unwrap();
+                    assert_eq!(request["method"], "hello");
+                    assert_eq!(request["params"]["client"], "terminal_tui");
+                    let response = json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "result": {"daemonVersion": "test", "protocolVersion": PROTOCOL_VERSION,
+                            "capabilities": [capability], "notificationSettings": {"desktop": enabled}}
+                    });
+                    writeln!(stream, "{response}").unwrap();
+                    assert!(read_request(&mut stream).is_none(), "must not subscribe");
+                }
+            });
+            assert!(Client::subscribe_alerts(&paths, |_| true).is_err());
+            daemon.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn terminal_imports_require_the_conversation_fenced_protocol_and_cache_epoch() {
+        use demi_protocol::attachment::{CAPABILITY, GENERATION_PREFIX};
+
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let mut client = Client::from_stream(socket, deadlines());
+        client.capabilities = vec!["attachments.v1".into(), format!("{GENERATION_PREFIX}old")];
+        assert_eq!(client.attachment_generation(), None);
+        client.capabilities = vec![CAPABILITY.into()];
+        assert_eq!(client.attachment_generation(), None);
+        client.capabilities.push(format!("{GENERATION_PREFIX}new"));
+        assert_eq!(client.attachment_generation(), Some("new"));
+    }
+
+    #[test]
+    fn dedicated_alert_reader_accepts_only_small_complete_alert_frames() {
+        let alert = TuiAlert {
+            title: "Test".into(),
+            body: "Pending".into(),
+            offered_monotonic_ms: 10,
+        };
+        let frame = serde_json::to_string(&Notification::TuiAlert(alert.clone())).unwrap();
+        for (line, expected) in [
+            (format!("{frame}\n"), Some(alert)),
+            (format!("{frame}{}\n", " ".repeat(2048)), None),
+            (frame, None),
+            ("{\"method\":\"lagged\"}\n".into(), None),
+        ] {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(line.as_bytes()).unwrap();
+            drop(peer);
+            let mut client = Client::from_stream(socket, deadlines());
+            assert_eq!(client.next_alert(), expected);
+        }
+    }
+
+    #[test]
+    fn new_tui_is_refused_before_legacy_registration_without_fallback() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyKind {
+            Tui,
+            Cli,
+            Bridge,
+            Mcp,
+        }
+        let tmp = socket_test_dir();
+        let paths = paths(&tmp);
+        fs::create_dir_all(&paths.runtime).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let daemon = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request: Value =
+                serde_json::from_slice(&read_request(&mut stream).unwrap()).unwrap();
+            assert_eq!(request["method"], "hello");
+            assert_eq!(request["params"]["protocolVersion"], PROTOCOL_VERSION);
+            assert!(request["params"].get("desktopEnvironment").is_none());
+            assert!(
+                serde_json::from_value::<LegacyKind>(request["params"]["client"].clone()).is_err(),
+                "the old daemon must reject hello before capturing desktop context"
+            );
+            let response = json!({
+                "jsonrpc": "2.0", "id": request["id"],
+                "error": {"code": RpcError::INVALID_PARAMS, "message": "unknown legacy client kind"}
+            });
+            writeln!(stream, "{response}").unwrap();
+            let mut byte = [0];
+            assert_eq!(
+                stream.read(&mut byte).unwrap(),
+                0,
+                "client closes before any follow-up"
+            );
+            listener
+        });
+        let error = Client::connect_tui(&paths)
+            .err()
+            .expect("incompatible daemon must be refused");
+        assert!(
+            error.contains("does not recognize the terminal TUI"),
+            "{error}"
+        );
+        let listener = daemon.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

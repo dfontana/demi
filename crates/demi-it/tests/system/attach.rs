@@ -401,6 +401,7 @@ fn immediate_attach_waits_for_prompt_receipt_before_closing_rpc_stdin() {
     add_empty_hydration(&w);
     let id = c.spawn(&w.path("work"), task);
     let preflight = gate.wait_for_peer();
+    assert_eq!(c.row(&id)["attachmentWriter"], 1);
     let mut pending = w.client();
     writeln!(
         pending.w,
@@ -409,6 +410,9 @@ fn immediate_attach_waits_for_prompt_receipt_before_closing_rpc_stdin() {
     )
     .unwrap();
     assert!(wait(|| c.state(&id)["state"] == "releasing"));
+    let row = c.row(&id);
+    assert_eq!(row["lifecycle"]["state"], "running");
+    assert!(row.get("attachmentWriter").is_none());
     assert_eq!(c.ok("daemon.status", json!({}))["agents"], 1);
     assert!(
         c.request("agents.send", json!({"id":id,"text":"no race"}))

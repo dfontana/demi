@@ -1,8 +1,4 @@
-use super::message::Severity;
-use super::{
-    App, AtState, COPY_TOAST_DURATION, Focus, InputOwner, TranscriptDrag, WHEEL_ROWS,
-    clipboard_unavailable,
-};
+use super::{App, AtState, Focus, InputOwner, TranscriptDrag, WHEEL_ROWS};
 use crossterm::event::{MouseButton::Left, MouseEventKind};
 use demi_render::selection::selected_text;
 use ratatui::layout::Position;
@@ -443,10 +439,7 @@ impl App {
     pub(super) fn copy_selection(&mut self, text: String, now: Instant) {
         if !text.is_empty() {
             self.copied_until = None;
-            match self.clipboard.set_text(text) {
-                Ok(()) => self.copied_until = Some(now + COPY_TOAST_DURATION),
-                Err(error) => self.notice(Severity::Error, clipboard_unavailable(error)),
-            }
+            self.request_copy(text, super::copy::Feedback::Selection, now);
             self.dirty = true;
         }
     }

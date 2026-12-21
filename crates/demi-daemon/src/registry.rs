@@ -6,6 +6,7 @@ mod chat;
 pub(crate) mod conversations;
 pub(crate) mod lead_replies;
 mod lightweight;
+pub(crate) use lightweight::opening_digest;
 mod live;
 mod live_schema;
 mod opening;
@@ -1296,7 +1297,8 @@ impl Registry {
     /// Durable FIFO intent and lifecycle change are one transaction. Admitted
     /// rows retain only the writer's repository key, never replayable work.
     /// If `take_held`, the caller already merged the held input into the
-    /// launch intent. Consume both in the same transaction.
+    /// launch intent. Consume both in the same transaction, except that
+    /// an immediately admitted file opening stays held through its probe.
     pub(crate) fn schedule(
         &self,
         id: &AgentId,
@@ -1312,7 +1314,13 @@ impl Registry {
         self.transition_admission(id, &lifecycle, RunStatus::Starting, |tx| {
             tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&id.0])?;
             if take_held {
-                tx.execute("DELETE FROM held_prompts WHERE agent_id = ?1", [&id.0])?;
+                let held = opening::held_on(tx, id)?;
+                if intent.is_none() && held.first().is_some_and(|p| p.files.is_some()) {
+                    // A new attempt invalidates the old recovery token.
+                    Self::set_held_on(tx, id, &held)?;
+                } else {
+                    tx.execute("DELETE FROM held_prompts WHERE agent_id = ?1", [&id.0])?;
+                }
             }
             Self::insert_admission_on(tx, id, repo, intent)
         })
@@ -2134,6 +2142,7 @@ impl Registry {
             lifecycle: a.lifecycle.clone(),
             status: a.run_status,
             last_settled_turn: None,
+            attachment_writer: None,
             usage: a.usage.clone(),
             open_requests: open,
             last_activity: match &a.lifecycle {
@@ -2796,6 +2805,7 @@ mod tests {
         reg.insert_scheduled_agent(&worker, None, Some(&empty))
             .unwrap();
         let prompt = Prompt {
+            files: None,
             text: "exact held input".into(),
             mode: SendMode::FollowUp,
             origin: Origin::Human,

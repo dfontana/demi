@@ -212,6 +212,104 @@ fn topic_never_offers_or_changes_the_directors_chat_presentation() {
     }
 }
 
+pub(super) fn attach_in_general(
+    app: &mut App,
+) -> (
+    std::sync::mpsc::Sender<crate::worker::Feed>,
+    crate::app::attachments::AttachmentTarget,
+) {
+    let (feed, rx) = std::sync::mpsc::channel();
+    app.link.feed = Some(rx);
+    app.apply_attachment_generation(Some("cache-1".into()));
+    let director = app
+        .agents
+        .iter_mut()
+        .find(|row| row.id.0 == "director")
+        .unwrap();
+    director.attachment_writer = Some(1);
+    director.conversation = Some(demi_protocol::conversation::Conversation {
+        generation: 0,
+        first_launch: 1,
+        launch: 1,
+        turn: 0,
+    });
+    app.focus = Focus::Input;
+    let target = app.attachment_import_target().unwrap();
+    assert!(app.append_attachment_refs(
+        &target,
+        vec![demi_protocol::attachment::AttachmentRef {
+            id: "file-id".into(),
+            name: "general-only.png".into(),
+            bytes: 42,
+        }]
+    ));
+    (feed, target)
+}
+
+#[test]
+fn desk_and_overview_count_file_only_drafts_for_the_exact_chat() {
+    let mut app = populated();
+    authority(&mut app, ProjectHandler::Owner, 1);
+    let (feed, rx) = std::sync::mpsc::channel();
+    app.link.feed = Some(rx);
+    app.apply_attachment_generation(Some("cache-1".into()));
+    for row in &mut app.agents {
+        row.attachment_writer = Some(1);
+    }
+    let id = AgentId::from("worker");
+    app.desk_open_chat(id.clone());
+    app.focus = Focus::Input;
+    paint(&mut app, 54, 28);
+    let target = app.attachment_import_target().unwrap();
+    assert!(app.append_attachment_refs(
+        &target,
+        vec![demi_protocol::attachment::AttachmentRef {
+            id: "opaque".into(),
+            name: "private.png".into(),
+            bytes: 42,
+        }]
+    ));
+    assert!(app.editor.text().is_empty());
+    app.desk_open_chat("director".into());
+    app.open_project_desk();
+    assert!(app.desk_chat_draft_present(&id));
+    for other in ["director", "lead-a", "lead-b"] {
+        assert!(!app.desk_chat_draft_present(&other.into()));
+    }
+    app.open_project_overview("lead-a".into());
+    app.desk.select(Some(RowId::Chat(id)));
+    for (cols, rows) in [(40, 22), (54, 28), (120, 24)] {
+        let view = paint(&mut app, cols, rows);
+        assert!(
+            view.contains("Draft held") && !view.contains("private.png"),
+            "{view}"
+        );
+    }
+    drop(feed);
+}
+
+#[test]
+fn project_topic_never_displays_or_submits_the_directors_general_files() {
+    let mut app = populated();
+    let (_feed, general) = attach_in_general(&mut app);
+    select_topic(&mut app, topic("independent"));
+    app.key(key(KeyCode::Char('i')));
+    assert!(app.current_attachment_refs().is_empty());
+    assert!(app.attachment_import_target().is_none());
+    assert!(!paint(&mut app, 54, 28).contains("general-only.png"));
+    app.paste("For the topic only");
+    app.key(key(KeyCode::Enter));
+    let Some(Work::Send(send)) = app.pending.take() else {
+        panic!("topic send blocked by unrelated General files")
+    };
+    assert!(send.topic.is_some() && send.attachments.is_none());
+    app.desk_open_chat("director".into());
+    app.key(key(KeyCode::Char('i')));
+    assert_eq!(app.current_attachment_refs().len(), 1);
+    assert!(!app.attachment_target_is_current(&general));
+    assert_eq!(app.attachment_import_target().unwrap().draft, general.draft);
+}
+
 #[test]
 fn choosing_the_current_director_opens_general_from_a_topic_or_its_desk() {
     for from_desk in [false, true] {

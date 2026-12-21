@@ -452,6 +452,10 @@ pub struct AgentRow {
     /// Not proof of task completion, delivery, or workspace integration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_settled_turn: Option<SettledTurnSummary>,
+    /// Owner-only headless launch eligible for terminal file transfer.
+    /// Missing or zero must never arm a file drop or clipboard image read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_writer: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSnapshot>,
     pub open_requests: u32,

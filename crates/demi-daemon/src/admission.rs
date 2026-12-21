@@ -1,7 +1,8 @@
 //! One serialized admission gate for dispatch, relaunch and attach. Queued
 //! intents are durable; admission discards the intent before external work.
 //! A lightweight project's opening stays durable through the reservation
-//! so that Stop can win before the actor claims it.
+//! so that Stop can win before the actor claims it. A file opening then
+//! moves to held input for the startup probe: never a replayable intent.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,15 +14,68 @@ use demi_protocol::meta::Origin;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{AttachBeginError, Cmd};
+use crate::attachments::ProjectOpeningFiles;
 use crate::daemon::Daemon;
 use crate::registry::AgentRecord;
 use crate::util::{Result, ctx};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredPrompt", into = "StoredPrompt")]
 pub struct Prompt {
     pub text: String,
     pub mode: SendMode,
     pub origin: Origin,
+    pub(crate) files: Option<Box<ProjectOpeningFiles>>,
+}
+
+// Keep ordinary prompts byte-compatible. A daemon that only understands
+// text must reject the entire file opening, not send its caption alone.
+#[derive(Serialize, Deserialize)]
+struct StoredPrompt {
+    text: StoredText,
+    mode: SendMode,
+    origin: Origin,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredText {
+    Plain(String),
+    Opening {
+        caption: String,
+        files: Box<ProjectOpeningFiles>,
+    },
+}
+
+impl From<Prompt> for StoredPrompt {
+    fn from(p: Prompt) -> Self {
+        Self {
+            text: match p.files {
+                Some(files) => StoredText::Opening {
+                    caption: p.text,
+                    files,
+                },
+                None => StoredText::Plain(p.text),
+            },
+            mode: p.mode,
+            origin: p.origin,
+        }
+    }
+}
+
+impl From<StoredPrompt> for Prompt {
+    fn from(p: StoredPrompt) -> Self {
+        let (text, files) = match p.text {
+            StoredText::Opening { caption, files } => (caption, Some(files)),
+            StoredText::Plain(text) => (text, None),
+        };
+        Self {
+            text,
+            files,
+            mode: p.mode,
+            origin: p.origin,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,6 +88,10 @@ pub struct LaunchIntent {
 }
 
 impl LaunchIntent {
+    pub(crate) fn has_file_opening(&self) -> bool {
+        self.prompt.as_ref().is_some_and(|p| p.files.is_some())
+    }
+
     /// Puts messages held by an earlier stop (`cancel_queued`) back in
     /// arrival order: after Demi's own launch prompt (the resume message or
     /// the original task), before a sender's message, which arrived later.
@@ -170,6 +228,9 @@ impl Daemon {
         // explicit Send claims the earlier held input before its own text.
         let held = self.reg.held_prompts(id)?;
         let had_held = !held.is_empty();
+        if prompt.origin != Origin::Human && held.iter().any(|p| p.files.is_some()) {
+            return Err("Only the owner can release held project files".into());
+        }
         intent.merge_held(held);
         if intent.prompt.is_none() {
             intent.prompt = Some(prompt);
@@ -187,6 +248,13 @@ impl Daemon {
     pub(crate) fn take_held_prompts(&self, id: &AgentId) -> Result<Vec<Prompt>> {
         let _gate = self.admission.lock().unwrap();
         let held = self.reg.held_prompts(id)?;
+        // The writer could have launched without claiming these (e.g. an
+        // attach). A live Send must not turn an opening into a later prompt.
+        if held.iter().any(|p| p.files.is_some()) {
+            return Err(
+                "Park the writer and recover the held project opening before sending".into(),
+            );
+        }
         if !held.is_empty() {
             self.reg.set_held_prompts(id, &[])?;
             self.publish_row(id);
@@ -223,7 +291,16 @@ impl Daemon {
         // the old terminal intent obsolete before this next generation.
         self.reg.set_stop_intent(id, None)?;
         if merge_held {
-            intent.merge_held(self.reg.held_prompts(id)?);
+            let held = self.reg.held_prompts(id)?;
+            if intent
+                .prompt
+                .as_ref()
+                .is_some_and(|p| p.origin != Origin::Human)
+                && held.iter().any(|p| p.files.is_some())
+            {
+                return Err("Recover the held project opening before sending other work".into());
+            }
+            intent.merge_held(held);
         }
         let admitted = self.is_primary_director(id)?
             || (self.reg.queue()?.is_empty() && self.capacity(repo)?);

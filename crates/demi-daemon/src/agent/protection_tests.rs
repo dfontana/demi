@@ -62,6 +62,7 @@ fn is_protected(a: &Actor) -> bool {
 
 fn prompt(text: &str) -> Prompt {
     Prompt {
+        files: None,
         text: text.into(),
         mode: SendMode::FollowUp,
         origin: Origin::Human,
@@ -117,7 +118,10 @@ async fn admitted_launch_permit_ends_at_queued_admission_not_consumption() {
     );
     a.control_response(
         "request-0".into(),
-        Ok(ControlResponse::Prompt { handled: false }),
+        Ok(ControlResponse::Prompt {
+            handled: false,
+            started: false,
+        }),
     )
     .await;
     assert!(

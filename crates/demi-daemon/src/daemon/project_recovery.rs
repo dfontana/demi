@@ -17,6 +17,9 @@ impl Daemon {
         // still starts at the same conversation boundary. Never regress a
         // client's generation fence or let that row authorize another reset.
         let conversation = self.reg.conversation(&rec.id)?;
+        row.attachment_writer = crate::attachments::writer(self, rec, conversation)
+            .ok()
+            .flatten();
         if rec.is_root_director() || conversation.generation > 0 {
             row.conversation = Some(conversation);
         }

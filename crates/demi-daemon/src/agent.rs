@@ -2,6 +2,7 @@
 //! sequences input, output, and time marks before the live reducer sees them.
 //! Finished journals are query-only; a daemon never resumes old pipes.
 
+mod attachments;
 #[cfg(test)]
 mod connected_actor;
 mod control;
@@ -25,8 +26,11 @@ mod stdio;
 mod stop;
 pub(crate) mod topics;
 
+pub(crate) use attachments::AttachmentSendError;
 use control::PendingControl;
 pub(crate) use fresh::{FreshError, conversation_session};
+#[cfg(test)]
+pub(crate) use opening_tests::files::queued as queued_file_opening;
 pub use policy::AdmissionRejection;
 pub use ring::Ring;
 use stdio::{PipeEvent, Stdio, WriteTag};
@@ -164,6 +168,14 @@ pub enum Cmd {
         origin: Origin,
         reply: oneshot::Sender<Result<Disposition>>,
     },
+    BeginAttachments {
+        params: demi_protocol::attachment::AttachmentBeginParams,
+        reply: oneshot::Sender<Result<demi_protocol::attachment::AttachmentBatch>>,
+    },
+    SendAttachments {
+        params: demi_protocol::attachment::AttachmentSendParams,
+        reply: attachments::Reply,
+    },
     /// Explicit artifact review. Only running or parked recipients may receive it.
     ArtifactFeedback {
         text: String,
@@ -219,6 +231,8 @@ pub enum Cmd {
         reply: oneshot::Sender<std::result::Result<FreshResult, FreshError>>,
     },
     Resume {
+        /// Socket identity, independent of whether this action requests repair.
+        owner: bool,
         repair: bool,
         reply: oneshot::Sender<Result<()>>,
     },
@@ -577,6 +591,7 @@ impl RuntimeFacts<'_> {
                 matches!(
                     p,
                     PendingControl::Prompt { .. }
+                        | PendingControl::AttachmentPrompt(..)
                         | PendingControl::Topic(_)
                         | PendingControl::SendPreflight { .. }
                         | PendingControl::CompactionPrompt(_)
@@ -1032,11 +1047,31 @@ impl Actor {
                 origin,
                 reply,
                 ..
-            } => self.send(Prompt { text, mode, origin }, reply).await,
+            } => {
+                self.send(
+                    Prompt {
+                        text,
+                        mode,
+                        origin,
+                        files: None,
+                    },
+                    reply,
+                )
+                .await
+            }
+            Cmd::BeginAttachments { params, reply } => {
+                let result = crate::attachments::Hub::job(self.d.clone(), |d| {
+                    crate::attachments::Hub::begin(d, params)
+                })
+                .await;
+                let _ = reply.send(result);
+            }
+            Cmd::SendAttachments { params, reply } => self.send_attachments(params, reply).await,
             Cmd::ArtifactFeedback { text, reply } => {
                 // This checked viewer submission uses the existing inbound
                 // queue, recovery and transfer rules, not owner attribution.
                 let prompt = Prompt {
+                    files: None,
                     text,
                     mode: SendMode::FollowUp,
                     origin: Origin::Human,
@@ -1111,8 +1146,12 @@ impl Actor {
                 let _ = reply.send(self.unpark().await);
             }
             Cmd::RetireDirector { reply } => self.retire_director(reply).await,
-            Cmd::Resume { repair, reply } => {
-                let _ = reply.send(self.resume(repair).await);
+            Cmd::Resume {
+                owner,
+                repair,
+                reply,
+            } => {
+                let _ = reply.send(self.resume(owner, repair).await);
             }
             Cmd::Transcript {
                 before,

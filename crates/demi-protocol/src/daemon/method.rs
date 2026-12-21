@@ -6,9 +6,9 @@
 use super::*;
 #[cfg(feature = "codegen")]
 use crate::{
-    agent::*, artifact::*, attach::*, authority::*, board::*, cache::*, chat::*, control::*,
-    delivery::*, history::*, ids::AgentId, interaction::*, mcp::*, panel::*, project::*, topics::*,
-    workspace::*,
+    agent::*, artifact::*, attach::*, attachment::*, authority::*, board::*, cache::*, chat::*,
+    control::*, delivery::*, history::*, ids::AgentId, interaction::*, mcp::*, panel::*,
+    project::*, topics::*, workspace::*,
 };
 
 macro_rules! methods {
@@ -41,6 +41,9 @@ macro_rules! methods {
 methods! {
     HELLO: "hello", Hello => DaemonInfo;
     TUI_PRESENCE: "tui.presence", TuiPresence => Empty;
+    // First request after a modern owner TUI hello, on a dedicated socket.
+    // The caller has negotiated OSC 99 o=unfocused on this terminal path.
+    TUI_ALERTS_SUBSCRIBE: "tui.alerts.subscribe", TuiAlertsSubscribeParams => Empty;
     DAEMON_STATUS: "daemon.status", Empty => DaemonStatus;
     DAEMON_SHUTDOWN: "daemon.shutdown", Empty => Empty;
     DIRECTOR_ENSURE: "director.ensure", Empty => SpawnResult;
@@ -86,6 +89,13 @@ methods! {
     AGENTS_RESOLVE: "agents.resolve", ResolveParams => AgentRow;
     AGENTS_SPAWN: "agents.spawn", SpawnSpec => SpawnResult;
     AGENTS_SEND: "agents.send", AuthorityParams<SendParams> => Disposition;
+    ATTACHMENTS_BEGIN: "attachments.begin", AttachmentBeginParams => AttachmentBatch;
+    ATTACHMENTS_BEGIN_PROJECT: "attachments.beginProject", ProjectAttachmentBeginParams => AttachmentBatch;
+    ATTACHMENTS_RETAIN_PROJECTS: "attachments.retainProjects", Vec<AttachmentDraft> => Vec<AttachmentDraft>;
+    ATTACHMENTS_WRITE: "attachments.write", AttachmentWriteParams => Empty;
+    ATTACHMENTS_COMMIT: "attachments.commit", AttachmentBatch => Vec<AttachmentRef>;
+    ATTACHMENTS_CANCEL: "attachments.cancel", AttachmentBatch => Empty;
+    ATTACHMENTS_SEND: "attachments.send", AttachmentSendParams => Disposition;
     AGENTS_RESULT: "agents.result", ResultParams => Option<AgentResult>;
     AGENTS_WAIT: "agents.wait", WaitParams => WaitResult;
     AGENTS_COMMANDS: "agents.commands", IdParams => Vec<AgentCommand>;

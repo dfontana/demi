@@ -96,10 +96,16 @@ impl App {
         self.outbox.unconfirmed.iter().rposition(|item| {
             !item.rearmed
                 && &item.submission.id == id
-                && item.submission.text == text
-                // History can recall a catalogued command with a new
-                // revision. Exact repetitions still need explicit re-arm.
-                && (item.submission.revision == revision || item.submission.catalogued_prompt)
+                && if let Some(params) = &item.submission.attachments {
+                    // Edits and removing refs neither settle an uncertain
+                    // Send nor automatically re-arm this exact draft.
+                    self.has_attachment_draft_identity(&params.params.draft)
+                } else {
+                    item.submission.text == text
+                        // History can recall a catalogued command with a new
+                        // revision. Exact repetitions still need explicit re-arm.
+                        && (item.submission.revision == revision || item.submission.catalogued_prompt)
+                }
         })
     }
 
@@ -124,6 +130,40 @@ impl App {
                     && item.submission.catalogued_prompt
                     && self.agents.iter().any(|row| row.id == item.submission.id)
             })
+            .map(|item| (item.submission.id.clone(), item.submission.revision))
+            .collect()
+    }
+
+    pub(super) fn attachment_check_exists(&self, id: &AgentId) -> bool {
+        self.outbox.unconfirmed.iter().any(|item| {
+            !item.rearmed
+                && &item.submission.id == id
+                && item
+                    .submission
+                    .attachments
+                    .as_ref()
+                    .is_some_and(|bundle| self.has_attachment_draft_identity(&bundle.params.draft))
+        })
+    }
+
+    pub(super) fn block_attachment_check(&mut self, id: &AgentId) -> bool {
+        if !self.attachment_check_exists(id) {
+            return false;
+        }
+        if !(self.composer_owns_input() && self.inspect_unconfirmed_chat()) {
+            self.notice(
+                Severity::Warning,
+                "Attachment send unconfirmed; inspect the original chat draft",
+            );
+        }
+        true
+    }
+
+    pub(super) fn attachment_exit_checks(&self) -> Vec<(AgentId, u64)> {
+        self.outbox
+            .unconfirmed
+            .iter()
+            .filter(|item| !item.rearmed && item.submission.attachments.is_some())
             .map(|item| (item.submission.id.clone(), item.submission.revision))
             .collect()
     }
@@ -159,10 +199,17 @@ impl App {
 
     pub(super) fn outbox_composer_hint(&self, feedback: &mut PaneFeedback) {
         if self.chat_draft_is_unconfirmed() && feedback.input.is_none() {
-            feedback.input = Some(Line::styled(
-                "Send unconfirmed · Enter inspects",
-                theme::ATTENTION,
-            ));
+            let hint = if self.editor.text().trim() == "/new"
+                && self
+                    .editor_agent
+                    .as_ref()
+                    .is_some_and(|id| self.fresh_offered(id))
+            {
+                "Send unconfirmed · /new will not retry"
+            } else {
+                "Send unconfirmed · Enter inspects"
+            };
+            feedback.input = Some(Line::styled(hint, theme::ATTENTION));
         }
     }
 
@@ -250,6 +297,11 @@ impl App {
         if self.block_unconfirmed_submission(send) {
             return false;
         }
+        if send.attachments.is_some() {
+            // Attachment admission always refuses held input; there is no
+            // reviewed override for sending this draft with held input.
+            return true;
+        }
         if let Some(before) = &send.held_review {
             if !self.held_review_current(send, before) {
                 self.notice(
@@ -302,7 +354,8 @@ impl App {
     pub(super) fn chat_send_not_attempted(&mut self, send: &Submission, reason: &str) {
         self.clear_mutation_progress();
         let name = self.agent_name(&send.id);
-        self.notice(
+        self.send_failure_notice(
+            &send.id,
             Severity::Error,
             format!("Send to {name} not attempted: {reason}"),
         );
@@ -529,6 +582,11 @@ impl App {
             },
             theme::ACCENT,
         ));
+        if let Some(bundle) = &send.attachments {
+            let count = bundle.params.attachments.len();
+            let noun = if count == 1 { "file" } else { "files" };
+            body.push(Line::raw(format!("{count} {noun} attached")));
+        }
         body.extend(surface::body(&send.text, Default::default()));
         if let Some(error) = error {
             body.push(surface::title("Transport evidence", theme::ACCENT));

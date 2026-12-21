@@ -369,7 +369,7 @@ fn permission_evidence_and_receipt_text_are_styled_as_literal_data() {
     cell_at_text(&receipt, "**answer**");
     cell_at_text(&receipt, "`literal`");
     let clipboard = ArtifactClipboard::default();
-    app.clipboard = Box::new(clipboard.clone());
+    app.clipboard = Some(Box::new(clipboard.clone()));
     app.key(key('y'));
     assert_eq!(&*clipboard.0.borrow(), &[literal_answer]);
 }

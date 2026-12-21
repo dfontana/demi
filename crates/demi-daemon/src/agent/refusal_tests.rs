@@ -333,6 +333,7 @@ async fn direct_resume_with_a_live_writer_refuses_before_trying_to_relaunch() {
         let (reply, receipt) = oneshot::channel();
         let (cmd, rejected) = rpc_command(
             Cmd::Resume {
+                owner: false,
                 repair: false,
                 reply,
             },
@@ -376,6 +377,7 @@ async fn repair_may_cross_the_panel_gate_only_for_its_dormant_generation() {
         let (reply, receipt) = oneshot::channel();
         let (cmd, rejected) = rpc_command(
             Cmd::Resume {
+                owner: true,
                 repair: true,
                 reply,
             },

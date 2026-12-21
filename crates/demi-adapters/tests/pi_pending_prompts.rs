@@ -111,6 +111,29 @@ fn user_origin(out: &[Output]) -> Option<Origin> {
 }
 
 #[test]
+fn attachment_prompt_is_not_restorable_from_an_unexpected_native_queue() {
+    let projected = "Attached files (local paths):\n- \"/private-cache/file-0.txt\"";
+    for projected_before_clear in [false, true] {
+        let mut c = codec();
+        input(
+            &mut c,
+            json!({"type":"prompt","id":"d1","message":projected,
+            "_meta":{"demi":{"origin":"human","attachmentPromptExcerpt":"Attached files"}}}),
+        );
+        receipt(&mut c, "d1", "queued");
+        if projected_before_clear {
+            snapshot(&mut c, &[], &[projected]);
+        }
+        clearing(&mut c, "d2");
+        let cleared = clear(&mut c, "d2", true, &[], &[projected]);
+        assert!(cleared_owner(&cleared).is_empty());
+        assert!(cleared.iter().any(
+            |o| matches!(o, Output::QueueClearFailed { request_id, .. } if request_id == "d2")
+        ));
+    }
+}
+
+#[test]
 fn queue_lanes_identify_same_text_only_after_correlated_prompt_receipts() {
     for (follow, steer) in [
         (Origin::Demi, Origin::Human),

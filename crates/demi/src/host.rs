@@ -9,6 +9,10 @@ use demi_protocol::artifact::{
     ARTIFACT_UNPUBLISH_CAPABILITY, ArtifactListParams, ArtifactListResult, ArtifactUnpublishParams,
     ArtifactUnpublishResult,
 };
+use demi_protocol::attachment::{
+    AttachmentBatch, AttachmentBeginParams, AttachmentDraft, AttachmentRef, AttachmentSendParams,
+    AttachmentWriteParams, PROJECT_CAPABILITY, ProjectAttachmentBeginParams,
+};
 use demi_protocol::authority::{
     AUTHORITY_CAPABILITY, AuthorityFence, AuthorityParams, HandbackQuietParams,
     LIVE_HANDOFF_CAPABILITY, ProjectAuthorityParams, ProjectAuthorityResult,
@@ -27,8 +31,8 @@ use demi_protocol::daemon::{
     DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptParams,
     InterruptResult, NoEffect, Notification, RequestsListParams, RespondParams, ResumeParams,
     RpcError, SendMode, SendParams, SpawnResult, StopMode, SubscribeParams,
-    TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY, TUI_SETTLED_INPUT_CAPABILITY,
-    TuiPresenceParams, UnparkResult, method,
+    TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY, TUI_SETTLED_INPUT_CAPABILITY, UnparkResult,
+    method,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -45,13 +49,14 @@ use demi_tui::{
 use crate::client::{CallError, CallResult, inherited_agent_id};
 use crate::{Client, attach, review::ReviewSlot};
 
+mod desktop_alerts;
+
 #[cfg(test)]
 mod tests;
 
 pub(super) struct TuiHost {
     paths: Paths,
     client: Option<Client>,
-    presence: Option<TuiPresenceParams>,
     review: ReviewSlot,
     panel_routes: BTreeMap<AgentId, BTreeMap<String, Option<String>>>,
 }
@@ -61,7 +66,6 @@ impl TuiHost {
         Self {
             paths,
             client: None,
-            presence: None,
             review: ReviewSlot::default(),
             panel_routes: BTreeMap::new(),
         }
@@ -80,15 +84,8 @@ impl TuiHost {
         call: impl FnOnce(&mut Client) -> CallResult<T>,
     ) -> OperationResult<T> {
         if self.client.is_none() {
-            let mut client =
-                Client::connect_tui(&self.paths).map_err(OperationError::NotAttempted)?;
-            if let Some(presence) = &self.presence {
-                // The operation hasn't been attempted until presence is set.
-                client
-                    .presence(presence.clone())
-                    .map_err(|error| OperationError::NotAttempted(error.to_string()))?;
-            }
-            self.client = Some(client);
+            self.client =
+                Some(Client::connect_tui(&self.paths).map_err(OperationError::NotAttempted)?);
         }
         let result = call(self.client.as_mut().expect("connected")).map_err(operation_error);
         if result.is_err() {
@@ -232,14 +229,99 @@ pub(super) fn operation_error(error: CallError) -> OperationError {
 struct TuiReceiptTransport(Paths);
 
 impl TuiReceiptTransport {
+    fn attachment_client(&self, expected: Option<&str>) -> OperationResult<Client> {
+        let client = Client::connect_tui_existing(&self.0).map_err(OperationError::NotAttempted)?;
+        let generation = client.attachment_generation().ok_or_else(|| {
+            OperationError::NotAttempted("Attachments unavailable on this daemon".into())
+        })?;
+        if expected.is_some_and(|expected| expected != generation) {
+            return Err(OperationError::NotAttempted(
+                "Attachment draft expired; import the files again".into(),
+            ));
+        }
+        Ok(client)
+    }
+
+    fn project_attachment_client(&self, draft: &AttachmentDraft) -> OperationResult<Client> {
+        let client = self.attachment_client(Some(&draft.cache_generation))?;
+        if !client.has_capability(PROJECT_CAPABILITY) {
+            return Err(OperationError::NotAttempted(
+                "This daemon does not support files in New project".into(),
+            ));
+        }
+        Ok(client)
+    }
+
     fn connect(&self) -> OperationResult<Client> {
         Client::connect_tui(&self.0).map_err(OperationError::NotAttempted)
     }
 }
 
 impl demi_tui::ReceiptTransport for TuiReceiptTransport {
+    fn attachment_begin(&self, p: AttachmentBeginParams) -> OperationResult<AttachmentBatch> {
+        let mut client = self.attachment_client(Some(&p.draft.cache_generation))?;
+        client
+            .request(method::ATTACHMENTS_BEGIN, &p, "decode attachment batch")
+            .map_err(operation_error)
+    }
+    fn project_attachment_begin(
+        &self,
+        p: ProjectAttachmentBeginParams,
+    ) -> OperationResult<AttachmentBatch> {
+        self.project_attachment_client(&p.draft)?
+            .request(
+                method::ATTACHMENTS_BEGIN_PROJECT,
+                &p,
+                "decode project attachment batch",
+            )
+            .map_err(operation_error)
+    }
+    fn retain_project_attachments(
+        &self,
+        drafts: Vec<AttachmentDraft>,
+    ) -> OperationResult<Vec<AttachmentDraft>> {
+        let Some(first) = drafts.first() else {
+            return Ok(Vec::new());
+        };
+        self.project_attachment_client(first)?
+            .request(
+                method::ATTACHMENTS_RETAIN_PROJECTS,
+                &drafts,
+                "decode expired project drafts",
+            )
+            .map_err(operation_error)
+    }
+    fn attachment_write(&self, p: AttachmentWriteParams) -> OperationResult<()> {
+        let mut client = self.attachment_client(None)?;
+        client
+            .request::<_, Empty>(method::ATTACHMENTS_WRITE, &p, "decode attachment write")
+            .map(|_| ())
+            .map_err(operation_error)
+    }
+    fn attachment_commit(&self, p: AttachmentBatch) -> OperationResult<Vec<AttachmentRef>> {
+        let mut client = self.attachment_client(None)?;
+        client
+            .request(method::ATTACHMENTS_COMMIT, &p, "decode attachment commit")
+            .map_err(operation_error)
+    }
+    fn attachment_cancel(&self, p: AttachmentBatch) -> OperationResult<()> {
+        let mut client = self.attachment_client(None)?;
+        client
+            .request::<_, Empty>(method::ATTACHMENTS_CANCEL, &p, "decode attachment cancel")
+            .map(|_| ())
+            .map_err(operation_error)
+    }
+    fn send_with_attachments(&self, p: AttachmentSendParams) -> OperationResult<Disposition> {
+        let mut client = self.attachment_client(Some(&p.draft.cache_generation))?;
+        client
+            .request(method::ATTACHMENTS_SEND, &p, "decode attachment send")
+            .map_err(operation_error)
+    }
     fn project_create(&self, params: ProjectCreateParams) -> OperationResult<ProjectCreated> {
-        let mut client = self.connect()?;
+        let mut client = match &params.files {
+            Some(files) => self.project_attachment_client(&files.draft)?,
+            None => self.connect()?,
+        };
         require_lightweight_projects(&client, &self.0).map_err(operation_error)?;
         if params.model.is_some() || params.thinking.is_some() {
             require_project_launch_options(&client, &self.0).map_err(operation_error)?;
@@ -508,6 +590,12 @@ impl demi_tui::Subscription for Subscription {
 }
 
 impl demi_tui::Host for TuiHost {
+    fn desktop_alert_source(&self) -> Option<demi_tui::OpenAlertFeed> {
+        inherited_agent_id(&self.paths)
+            .is_none()
+            .then(|| desktop_alerts::source(self.paths.clone()))
+    }
+
     fn subscribe(
         &mut self,
         since: BTreeMap<AgentId, Cursor>,
@@ -541,6 +629,9 @@ impl demi_tui::Host for TuiHost {
                 .is_ok(),
             project_repository_available: require_project_repository(client, &self.paths).is_ok(),
             director_fresh_available: require_director_fresh(client, &self.paths).is_ok(),
+            attachment_generation: client.attachment_generation().map(str::to_owned),
+            project_attachments: client.has_capability(PROJECT_CAPABILITY)
+                && client.attachment_generation().is_some(),
         })
     }
 
@@ -1001,7 +1092,7 @@ impl demi_tui::Host for TuiHost {
     }
 
     fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
-        self.client.as_ref()?.panel_disconnect()
+        self.client.as_ref()?.disconnect_handle()
     }
     fn open_panel(&mut self, id: &AgentId, name: &str) -> Result<PanelReply> {
         let Some(route) = self
@@ -1071,10 +1162,5 @@ impl demi_tui::Host for TuiHost {
                 self.review.job(self.paths.clone(), id, workspace)
             }
         })
-    }
-
-    fn presence(&mut self, presence: TuiPresenceParams) -> Result<()> {
-        self.presence = Some(presence.clone());
-        self.rpc(|c| c.presence(presence)).map(drop)
     }
 }

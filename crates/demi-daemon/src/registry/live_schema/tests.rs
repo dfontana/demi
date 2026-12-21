@@ -155,6 +155,7 @@ fn binding_and_first_rotation_after_live_activation_keep_marker() {
         lead.spec.parent_id.clone_from(&lead.parent_id);
         lead.lifecycle = Lifecycle::Queued;
         let create = ProjectCreateParams {
+            files: None,
             director_id: root.id.clone(),
             operation_id: ulid(),
             text: "opening".into(),

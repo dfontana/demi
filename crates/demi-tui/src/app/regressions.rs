@@ -169,11 +169,11 @@ fn input_reporting_excludes_passive_terminal_events_and_clears_on_handoff() {
         "reconnect never renews the tick"
     );
 
-    app.begin_terminal_handoff(None);
-    assert!(!app.presence().visible);
+    app.begin_terminal_handoff();
+    assert!(!app.visible);
     assert_eq!(rx.try_recv().unwrap(), None);
     app.finish_terminal_handoff();
-    assert!(app.presence().visible);
+    assert!(app.visible);
     app.report_input_if_due();
     assert!(rx.try_recv().is_err(), "return is not input");
 }
@@ -1697,7 +1697,7 @@ fn assert_previous_queue_issue(app: &mut App) {
     app.notice(message::Severity::Info, "Different outcome");
     app.open_issues();
     let clipboard = ArtifactClipboard::default();
-    app.clipboard = Box::new(clipboard.clone());
+    app.clipboard = Some(Box::new(clipboard.clone()));
     let shown = screen(app, 110, 24);
     assert!(
         shown.contains("Historical") && shown.contains("receipt"),
@@ -3058,7 +3058,7 @@ impl crate::clipboard::TextClipboard for ArtifactClipboard {
 fn artifacts_leader_filters_owner_list_to_selected_subtree_and_copies_exact_url() {
     let mut app = artifact_app();
     let clipboard = ArtifactClipboard::default();
-    app.clipboard = Box::new(clipboard.clone());
+    app.clipboard = Some(Box::new(clipboard.clone()));
     app.selected = Some("agent-b".into());
     let mut fake_director = tree_agent("fake-director", "fake director", Some("agent-b"));
     fake_director.role = Role::Director;
@@ -3357,7 +3357,7 @@ fn artifacts_never_copy_after_observed_topology_selection_or_link_loss() {
     for stale in ["reparent", "selection", "lagged", "disconnect", "backlog"] {
         let mut app = artifact_app();
         let clipboard = ArtifactClipboard::default();
-        app.clipboard = Box::new(clipboard.clone());
+        app.clipboard = Some(Box::new(clipboard.clone()));
         app.agents[1].parent_id = Some("agent-a".into());
         app.open_artifacts();
         let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
@@ -5579,7 +5579,6 @@ fn lost_catalog_does_not_keep_or_rearm_the_deferred_slash() {
     let worker = Worker::command_channels(commands, replies);
     let mut app = app();
     app.link.state = Link::Up;
-    app.link.reported_presence = Some(app.presence());
     app.focus = Focus::Input;
     app.paste("/review");
     app.key(code(CrosstermKeyCode::Enter));
@@ -5896,8 +5895,9 @@ fn waiting_attach_and_inbox_reply_have_independent_progress_and_recovery() {
     })
     .unwrap();
 
-    let mut app = app();
-    app.link.state = Link::Up;
+    // Start from a loaded chat: the initial transcript read otherwise
+    // races Attach preparation on an unrelated worker.
+    let (mut app, _feed) = connected_app();
     app.start_action(HostAction::Attach("agent-a".into()));
     pump_until(&mut app, &worker, |a| {
         a.action.as_ref().unwrap().events.is_some()
@@ -6422,7 +6422,6 @@ fn comma_pager() -> (
     app.transcript.model_changed = false;
     let (commands, rx) = mpsc::sync_channel(1);
     let (tx, replies) = mpsc::sync_channel(1);
-    app.link.reported_presence = Some(app.presence());
     screen(&mut app, 36, 10);
     app.key(key(','));
     assert_eq!(app.transcript.view.focused, Some(0));
@@ -7515,7 +7514,7 @@ fn thinking_gray_reaches_terminal_cells_and_avoids_the_themed_ansi_slot() {
             assert!(!buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
             // Exercise the production backend too, without accessing a real terminal.
             let mut ansi = Vec::new();
-            CrosstermBackend::new(&mut ansi)
+            ratatui::backend::CrosstermBackend::new(&mut ansi)
                 .draw(std::iter::once((0, 0, first)))
                 .unwrap();
             let ansi = String::from_utf8(ansi).unwrap();

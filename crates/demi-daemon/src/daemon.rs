@@ -81,7 +81,6 @@ pub struct Config {
     pub rate_limit: crate::config::RateLimit,
     pub notify: demi_protocol::daemon::NotificationSettings,
     pub ntfy: Option<crate::config::Ntfy>,
-    pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
     pub defaults: crate::config::Defaults,
     /// `[launch] env` and `[repos."<path>"] env`. Read at
@@ -159,7 +158,7 @@ impl Config {
         let pi_agent_dir = crate::pi_agent_dir::agent_dir_from_env()?;
         Ok(Config {
             paths,
-            exec: vec![exe.clone(), ATTACH_EXEC_COMMAND.into()],
+            exec: vec![exe, ATTACH_EXEC_COMMAND.into()],
             harness,
             zmx: crate::config::zmx_command(demi_protocol::env::CommandEnv::Daemon)?,
             jj: Jj::default(),
@@ -168,7 +167,6 @@ impl Config {
             rate_limit: settings.rate_limit,
             notify: settings.notify,
             ntfy: settings.ntfy,
-            desktop_notify_command: vec![exe, "__notify".into()],
             pi_agent_dir,
             defaults: settings.defaults,
             launch_env: settings.launch_env,
@@ -204,6 +202,7 @@ pub struct Daemon {
     pub deliveries: crate::delivery::Router,
     pub(crate) panels: crate::panel::Hub,
     pub(crate) artifacts: crate::artifacts::Artifacts,
+    pub(crate) attachments: crate::attachments::Hub,
 }
 
 impl Daemon {
@@ -359,6 +358,27 @@ impl Daemon {
                     "workspace forgotten and its directory deleted, but {warning}; agent kept; retry the removal after fixing it"
                 ));
             }
+        }
+        // Cache lifetime follows the exact agent, not a launch, conversation
+        // or role. Recreating the primary retires it without removing it.
+        {
+            let id = id.clone();
+            crate::attachments::Hub::job(self.clone(), move |d| {
+                crate::attachments::Hub::remove(d, &id)
+            })
+            .await
+            .map_err(|error| {
+                let effect = if never_created {
+                    "absent workspace registration forgotten; "
+                } else if ws.is_some() && workspace == RemoveWorkspace::Forget {
+                    "workspace forgotten and its directory deleted; "
+                } else if ws.is_some() && workspace == RemoveWorkspace::ForgetKeepDir {
+                    "workspace forgotten and its directory kept; "
+                } else {
+                    ""
+                };
+                format!("{effect}attachment cache cleanup failed: {error}; agent kept; retry removal with Keep after fixing it")
+            })?;
         }
         for launch in self.reg.launches(id)? {
             crate::history::prune_launch(&self.cfg.paths.agent_dir(id), launch.n)?;
@@ -1561,6 +1581,7 @@ impl Daemon {
         };
         let intent = LaunchIntent {
             prompt: spec.task.map(|text| Prompt {
+                files: None,
                 text,
                 mode: demi_protocol::daemon::SendMode::Auto,
                 origin,
@@ -1922,10 +1943,7 @@ pub fn run(cfg: Config) -> Result<()> {
             .map_err(ctx("chmod demid.sock"))?;
         let reg = Registry::open(&cfg.paths.db())?;
         reg.configure_director_name(cfg.director.name.as_deref())?;
-        let notifications = crate::notifications::NotificationService::new(
-            cfg.notify,
-            cfg.desktop_notify_command.clone(),
-        );
+        let notifications = crate::notifications::NotificationService::new(cfg.notify);
         let (artifacts, viewer) = crate::artifacts::Artifacts::open(&cfg, &reg).await;
         let d = Arc::new(Daemon {
             cfg,
@@ -1943,6 +1961,7 @@ pub fn run(cfg: Config) -> Result<()> {
             deliveries: crate::delivery::Router::default(),
             panels: Default::default(),
             artifacts,
+            attachments: Default::default(),
         });
         tokio::select! {
             biased;
@@ -1962,6 +1981,7 @@ pub fn run(cfg: Config) -> Result<()> {
         d.drain_queue();
         // A periodic drain admits queued work after a [limits] edit (the
         // drain re-reads config.toml) or any slot release no event reported.
+        crate::attachments::Hub::start_expiry(d.clone());
         let drainer = d.clone();
         tokio::spawn(async move {
             loop {

@@ -271,6 +271,7 @@ fn only_well_formed_non_context_records_are_transparent() {
 fn report_only_openings_do_not_restore_attribution_to_a_witnessed_wait() {
     for case in [
         "strict",
+        "attachment",
         "early send",
         "custom",
         "footer",
@@ -281,7 +282,16 @@ fn report_only_openings_do_not_restore_attribution_to_a_witnessed_wait() {
         if case != "early send" {
             origin(&mut c, "ready", 0);
         }
-        let id = input(&mut c, PROMPT);
+        let (id, text) = if case == "attachment" {
+            let prompt = attachment_input(&mut c);
+            record_input(&mut c, &prompt);
+            (
+                prompt["id"].as_str().unwrap().to_owned(),
+                prompt["message"].as_str().unwrap().to_owned(),
+            )
+        } else {
+            (input(&mut c, PROMPT), PROMPT.to_owned())
+        };
         match case {
             "early send" => origin(&mut c, "ready", 0),
             "custom" | "wrong digest" | "missing wait end" => {
@@ -292,7 +302,7 @@ fn report_only_openings_do_not_restore_attribution_to_a_witnessed_wait() {
             }
             _ => {}
         }
-        let user = begin(&mut c, 1, "started", &id, PROMPT);
+        let user = begin(&mut c, 1, "started", &id, &text);
         let turn = start_tool(&mut c, 1, "wait");
         let text = if case == "wrong digest" {
             "Different bytes"

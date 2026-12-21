@@ -355,7 +355,7 @@ impl Actor {
         check_paths(old, new)
     }
 
-    fn verify_live_session(&self, rec: &AgentRecord) -> Result<()> {
+    pub(super) fn verify_live_session(&self, rec: &AgentRecord) -> Result<()> {
         let dir = self.d.cfg.paths.agent_dir(&self.id);
         let generation = format!("headless-{}", self.launch);
         if self.launch == 0
@@ -368,9 +368,7 @@ impl Actor {
                 .map_err(ctx("read headless writer proof"))?
                 .is_some()
         {
-            return Err(
-                "live director does not own the expected headless writer generation".into(),
-            );
+            return Err("live agent does not own the expected headless writer generation".into());
         }
         #[derive(Deserialize)]
         struct Manifest {
@@ -383,7 +381,7 @@ impl Actor {
         let manifest: Manifest =
             serde_json::from_str(&raw).map_err(ctx("read headless launch manifest"))?;
         if manifest.cwd != rec.cwd {
-            return Err("headless launch manifest does not match the director's cwd".into());
+            return Err("headless launch manifest does not match the agent's cwd".into());
         }
         require_session_argv(rec, &manifest.argv)
     }
@@ -411,7 +409,7 @@ impl Actor {
         result
     }
 
-    pub(super) async fn confirm_fresh_startup(&mut self, session: &SessionRef) -> Result<()> {
+    pub(super) async fn confirm_fresh_startup(&mut self, session: &SessionRef) -> Result<Sample> {
         let sample = self
             .fresh_state()
             .await
@@ -422,7 +420,8 @@ impl Actor {
         if sample.session_file.as_deref() != Some(pi_file(session)?) {
             return Err("fresh Pi writer reported a different session file".into());
         }
-        self.d.require_open()
+        self.d.require_open()?;
+        Ok(sample)
     }
 
     fn close_fresh_input(&mut self) {

@@ -46,7 +46,7 @@ fn addressed_to(tui: &TuiPty, name: &str) -> bool {
         .is_some_and(|row| row.trim_end() == address || row.starts_with(&format!("{address}  ")))
 }
 
-fn normalized_screen(tui: &TuiPty) -> String {
+pub(super) fn normalized_screen(tui: &TuiPty) -> String {
     tui.screen_rows()
         .join(" ")
         .split_whitespace()
@@ -104,17 +104,17 @@ fn open_review_with_repeats(tui: &mut TuiPty) {
     assert!(tui.quiet(Duration::from_millis(120)));
 }
 
-fn conversation(owner: &mut Client, id: &str) -> Value {
+pub(super) fn conversation(owner: &mut Client, id: &str) -> Value {
     owner.ok("agents.get", json!({"id":id}))["row"]["conversation"].clone()
 }
 
-fn submit_fresh_with_released_enter(tui: &mut TuiPty) {
+pub(super) fn submit_fresh_with_released_enter(tui: &mut TuiPty) {
     // A kitty Enter release makes this a distinct physical press without
     // relying on timing a legacy byte-only terminal's repeat window.
     tui.send(&[ENTER_PRESS, ENTER_RELEASE].concat());
 }
 
-fn wait_for_generation(tui: &mut TuiPty, owner: &mut Client, id: &str, generation: u32) {
+pub(super) fn wait_for_generation(tui: &mut TuiPty, owner: &mut Client, id: &str, generation: u32) {
     tui.wait_for(
         "fresh conversation is committed in the same director",
         WAIT,
@@ -146,7 +146,7 @@ fn pi_session(manifest: &Value) -> std::path::PathBuf {
     std::path::PathBuf::from(session)
 }
 
-fn prompt_frames(world: &World, id: &str, launch: u32) -> Vec<Value> {
+pub(super) fn prompt_frames(world: &World, id: &str, launch: u32) -> Vec<Value> {
     let path = world.agent_dir(id).join(format!("events.{launch}.log"));
     fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))

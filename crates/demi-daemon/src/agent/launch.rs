@@ -22,6 +22,13 @@ use std::process::Stdio as Pipe;
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
+#[derive(Clone, Copy, PartialEq)]
+enum Startup {
+    Normal,
+    Fresh,
+    FileOpening,
+}
+
 /// Queued intents always keep every prompt. Only an immediately admitted
 /// send retains its last prompt for the caller's correlated receipt.
 pub(super) enum LaunchPrompts {
@@ -154,9 +161,37 @@ impl Actor {
             // A Resume can reclaim the exact verified text after a queued
             // stop or an unsuccessful launch which consumed a generation.
             let opening = reserved_opening || self.d.reg.matches_opening(&self.id, &intent)?;
+            let files = intent.prompt.as_ref().and_then(|p| p.files.as_ref());
+            if intent.followups.iter().any(|p| p.files.is_some()) || files.is_some() && !opening {
+                return Err("Project files no longer match the original opening".into());
+            }
+            let startup = if let Some(files) = files {
+                // An immediate, explicit Resume of held input did not pass
+                // through the FIFO. Pin its boundary through native admission too.
+                if self.launch_coordination.is_none() {
+                    self.launch_coordination = Some(
+                        self.d
+                            .reg
+                            .coordination
+                            .pending_launch(&self.d.reg, &self.id)?
+                            .ok_or("Project authority is changing; no files sent")?,
+                    );
+                }
+                self.check_opening_target(&rec, files)?;
+                Startup::FileOpening
+            } else if fresh {
+                Startup::Fresh
+            } else {
+                Startup::Normal
+            };
             self.prepare_workspace().await?;
             self.prepare_workspace_for_turn().await?;
-            self.launch_with_probe(fresh).await?;
+            self.launch_with_probe(startup).await?;
+            let file_text = if files.is_some() {
+                Some(self.project_file_prompt(&intent).await?)
+            } else {
+                None
+            };
             // A promptless launch is idle. Also publish idle before the first slash
             // preflight so refusal can't strand the row in Starting.
             if !opening
@@ -168,15 +203,19 @@ impl Actor {
                 self.set_run_status(RunStatus::Idle)?;
                 self.d.publish_row(&self.id);
             }
-            Ok::<_, String>(opening)
+            Ok::<_, String>((opening, file_text))
         };
-        let opening = match start.await {
-            Ok(opening) => opening,
+        let (opening, file_text) = match start.await {
+            Ok(prepared) => prepared,
+            // File-bearing input is already held for the entire startup
+            // probe. Appending it here would duplicate an explicit retry.
+            Err(error) if intent.has_file_opening() => return Err(error),
             Err(error) => {
                 // The synchronous sender retries its own text. Keep only the
                 // original interruption notice, which Failed won't regenerate.
                 if let Some(text) = resume_notice {
                     intent.merge_held(vec![Prompt {
+                        files: None,
                         text,
                         mode: demi_protocol::daemon::SendMode::Auto,
                         origin: demi_protocol::meta::Origin::Demi,
@@ -190,7 +229,7 @@ impl Actor {
             }
         };
         if opening {
-            self.stage_project_opening(intent);
+            self.stage_project_opening(intent, file_text);
         } else {
             for prompt in intent.prompt.into_iter().chain(intent.followups) {
                 self.send_running(prompt, Disposition::Sent, None, InputPolicy::Staged);
@@ -199,7 +238,11 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) fn stage_project_opening(&mut self, mut intent: LaunchIntent) {
+    pub(super) fn stage_project_opening(
+        &mut self,
+        mut intent: LaunchIntent,
+        file_text: Option<String>,
+    ) {
         use demi_protocol::meta::Origin;
         let Some(prompt) = intent.prompt.take() else {
             return;
@@ -212,7 +255,25 @@ impl Actor {
                     .map(|p| (p.origin == Origin::Human).then(|| p.clone())),
             )
             .collect();
-        self.send_project_opening(prompt);
+        if let Some(text) = file_text {
+            if let Err(error) = self.write_control_in(
+                HarnessCommand::SendIdle {
+                    text,
+                    origin: Origin::Human,
+                    attachment_prompt_excerpt: super::attachments::attachment_excerpt(&prompt.text),
+                },
+                PendingControl::ProjectOpening {
+                    index: 0,
+                    files: true,
+                },
+                InputPolicy::Staged,
+            ) {
+                self.opening_admission_failed(Some(0), &error);
+                return;
+            }
+        } else {
+            self.send_project_opening(prompt);
+        }
         for (i, prompt) in intent.followups.into_iter().enumerate() {
             if self.d.closing() || self.transport_error.is_some() {
                 // The actor will hold the ordered, unwritten Human subset.
@@ -268,11 +329,12 @@ impl Actor {
     }
 
     pub(super) async fn launch(&mut self) -> Result<()> {
-        self.launch_with_probe(false).await
+        self.launch_with_probe(Startup::Normal).await
     }
 
     /// Persist launch n+1, then start a guard with pipes owned by this actor.
-    async fn launch_with_probe(&mut self, fresh: bool) -> Result<()> {
+    async fn launch_with_probe(&mut self, startup: Startup) -> Result<()> {
+        let fresh = startup != Startup::Normal;
         let rec = self.record()?;
         let required_model = attach::explicit_project_model(&self.d, &rec)?.map(str::to_owned);
         let workspace_guard = self.d.lock_launch_workspace(&rec).await?;
@@ -401,14 +463,24 @@ impl Actor {
         self.codec = Some(self.launch_driver(n, rec.cwd));
         self.owner_prompt = None;
         self.d.reg.clear_live(&self.id);
-        if let Some(expected) = required_model.as_deref() {
+        if startup != Startup::FileOpening
+            && let Some(expected) = required_model.as_deref()
+        {
             // No queued, held, opening or direct input can be staged until
             // this writer confirms its selection. On failure execute_launch
             // keeps provably unwritten input in the existing held batch.
             self.confirm_launch_model(expected).await?;
         }
         if fresh || rotated {
-            self.confirm_fresh_startup(&rec.session_ref).await?;
+            let sample = self.confirm_fresh_startup(&rec.session_ref).await?;
+            if startup == Startup::FileOpening {
+                if !sample.quiescent {
+                    return Err("Pi did not confirm an idle opening session; no files sent".into());
+                }
+                if let Some(expected) = required_model.as_deref() {
+                    self.check_launch_model(expected, sample.model.as_deref())?;
+                }
+            }
         }
         self.rpc_live
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -459,11 +531,14 @@ impl Actor {
                 }
             }
         };
-        if actual.as_deref() == Some(expected) {
+        self.check_launch_model(expected, actual.as_deref())
+    }
+
+    fn check_launch_model(&self, expected: &str, actual: Option<&str>) -> Result<()> {
+        if actual == Some(expected) {
             self.d.require_open()
         } else {
             let actual = actual
-                .as_deref()
                 .filter(|id| valid_project_model(id))
                 .unwrap_or("no exact provider/model ID");
             Err(format!(

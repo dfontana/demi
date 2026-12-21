@@ -26,6 +26,29 @@ pub(super) struct HeldRecovery {
     pub(super) in_flight: Option<ProjectRecoverHeldParams>,
 }
 
+/// A file-bearing batch has no per-message attachment mapping. Keep *all*
+/// returned input together, in order, as a read-only copy.
+pub(super) fn recovered_input_copy(receipt: InterruptResult) -> String {
+    let text = receipt.cleared.join("\n\n");
+    let Some(warning) = receipt.held_queue_warning else {
+        return text;
+    };
+    let mut copy = format!(
+        "{warning}\n\n\
+         Lead chat: Esc to leave Insert.\n\
+         Space a r to resume if needed.\n\
+         Resume may release other held input.\n\
+         Once running: i, then paste or drop.\n\n"
+    );
+    if text.is_empty() {
+        copy.push_str("No caption to recover.");
+    } else {
+        copy.push_str("Recovered text · drag to copy:\n");
+        copy.push_str(&text);
+    }
+    copy
+}
+
 struct RecoveryCheck {
     params: ProjectRecoverHeldParams,
     number: usize,
@@ -197,7 +220,28 @@ impl App {
             .confirmed
             .insert(id.clone(), params.expected_held_recovery.clone());
         self.link.lists_due |= self.link.connected;
-        if let Some(count) = self.queue_receipt(id, OPERATION, receipt) {
+        if receipt.held_queue_warning.is_some() {
+            // Project recovery signals omitted files, not a compaction
+            // failure. Never place their caption under a held Enter.
+            let detail = format!(
+                "Recovered input for {}\nDraft unchanged.\n\n{}",
+                self.agent_name(id),
+                recovered_input_copy(receipt)
+            );
+            if self.held_status_overview(id) || self.viewing_recovery_chat(id) {
+                self.notice_detail(Severity::Warning, "Read-only · not sent".into(), detail);
+                self.message.open();
+            } else {
+                // A late receipt must not take over another task. Keep this
+                // exact copy even if a newer recovery replaces the Overview row.
+                self.operation_issue(
+                    RecoveryOrigin::Mutation(OPERATION, id.clone()),
+                    Severity::Warning,
+                    "Not sent · read-only in Issues",
+                    format!("{detail}\n\nLead ID: {id}"),
+                );
+            }
+        } else if let Some(count) = self.queue_receipt(id, OPERATION, receipt) {
             self.notice(
                 Severity::Info,
                 format!(
@@ -208,13 +252,15 @@ impl App {
         }
     }
 
+    fn viewing_recovery_chat(&self, id: &AgentId) -> bool {
+        self.input_owner() == InputOwner::Pane
+            && matches!(self.focus, Focus::Input | Focus::Transcript)
+            && self.selected.as_ref() == Some(id)
+            && self.topic_id().is_none()
+    }
+
     fn recover_held_evidence(&self, id: &AgentId) -> Option<ProjectRecoverHeldParams> {
-        if !matches!(self.focus, Focus::Input | Focus::Transcript)
-            || self.selected.as_ref() != Some(id)
-            || !self.telemetry_current()
-            || self.topic_id().is_some()
-            || self.input_owner() != InputOwner::Pane
-        {
+        if !self.viewing_recovery_chat(id) || !self.telemetry_current() {
             return None;
         }
         let row = self.agent_telemetry(id)?;

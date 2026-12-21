@@ -95,6 +95,7 @@ async fn invalid_options_or_launcher_conflict_refuse_before_birth() {
         (None, Some("High")),
     ] {
         let p = ProjectCreateParams {
+            files: None,
             director_id: director_id.clone(),
             operation_id: ulid(),
             text: "Discuss it".into(),
@@ -124,6 +125,7 @@ async fn invalid_options_or_launcher_conflict_refuse_before_birth() {
     assert!(d.cfg.harness.supports_lightweight());
     assert!(d.project_launch_options(&director_id).is_err());
     let p = ProjectCreateParams {
+        files: None,
         director_id,
         operation_id: ulid(),
         text: "Discuss it".into(),
@@ -144,6 +146,7 @@ async fn state_inside_repository_refuses_before_birth_but_not_an_exact_historica
     let (dir, d, director_id) = setup();
     std::fs::create_dir(dir.path().join(".jj")).unwrap();
     let p = ProjectCreateParams {
+        files: None,
         director_id,
         operation_id: ulid(),
         text: "/tmp/a target is conversation text".into(),
@@ -209,6 +212,7 @@ async fn new_project_requires_a_prompt_not_another_sessions_command() {
     let (_dir, d, director_id) = setup();
     for text in ["  /model", "/review input", "/skill:fixture/nested"] {
         let opening = ProjectCreateParams {
+            files: None,
             director_id: director_id.clone(),
             operation_id: ulid(),
             text: text.into(),
@@ -221,10 +225,13 @@ async fn new_project_requires_a_prompt_not_another_sessions_command() {
         );
     }
     assert!(
-        d.validate_lightweight_opening("/home/example/repo is the target")
+        d.validate_lightweight_opening("/home/example/repo is the target", false)
             .is_ok()
     );
-    assert!(d.validate_lightweight_opening("!echo not a turn").is_err());
+    assert!(
+        d.validate_lightweight_opening("!echo not a turn", false)
+            .is_err()
+    );
 }
 
 fn setup_repository() -> (tempfile::TempDir, Arc<Daemon>, AgentId, AgentId) {
@@ -260,6 +267,157 @@ fn init_repository(d: &Daemon, path: &Path) {
         init.status.success(),
         "{}",
         String::from_utf8_lossy(&init.stderr)
+    );
+}
+
+#[tokio::test]
+async fn only_one_exact_operation_can_adopt_the_files_and_queue_an_opening() {
+    use demi_protocol::attachment::{
+        AttachmentDraft, AttachmentFile, AttachmentWriteParams, ProjectAttachmentBeginParams,
+        ProjectAttachments,
+    };
+
+    // Keep the launch queued: the creation receipt must precede any writer.
+    let (temp, d, other, _) = setup_repository();
+    let root = director_record(AgentId(ulid()));
+    d.reg.insert_agent(&root).unwrap();
+    let draft = AttachmentDraft {
+        id: root.id.clone(),
+        draft_id: ulid(),
+        cache_generation: d.attachments.generation.clone(),
+        authority: None,
+    };
+    let batch = Hub::project_begin(
+        &d,
+        ProjectAttachmentBeginParams {
+            draft: draft.clone(),
+            files: ["one.txt", "two.txt"]
+                .into_iter()
+                .map(|name| AttachmentFile {
+                    name: name.to_owned(),
+                })
+                .collect(),
+        },
+    )
+    .unwrap();
+    for file in 0..2 {
+        Hub::write(
+            &d,
+            AttachmentWriteParams {
+                import_id: batch.import_id.clone(),
+                file,
+                data: "eA==".into(),
+            },
+        )
+        .unwrap();
+    }
+    let refs = Hub::commit(&d, batch.clone()).unwrap();
+    let repo = temp.path().join("project source");
+    init_repository(&d, &repo);
+    let opening = ProjectCreateParams {
+        director_id: root.id.clone(),
+        operation_id: ulid(),
+        text: String::new(),
+        files: Some(ProjectAttachments {
+            draft,
+            attachments: refs.into_iter().map(|r| r.id).collect(),
+        }),
+        model: Some("fixture/model".into()),
+        thinking: Some("high".into()),
+        repository: Some(repo.to_str().unwrap().into()),
+    };
+    let status = ProjectCreateStatusParams {
+        director_id: root.id.clone(),
+        operation_id: opening.operation_id.clone(),
+    };
+    for bad in [
+        ProjectCreateParams {
+            director_id: other,
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            text: "/help".into(),
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            repository: Some("relative".into()),
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            model: Some("bad".into()),
+            ..opening.clone()
+        },
+    ] {
+        assert!(matches!(
+            d.create_lightweight_project(bad).await,
+            Err(TxError::Refused(_))
+        ));
+        assert_eq!(d.reg.project_create_status(status.clone()).unwrap(), None);
+        assert!(d.reg.queue().unwrap().is_empty());
+    }
+
+    // Duplicate operations agree; another operation cannot acquire the same
+    // references even when both were sent before either receipt was read.
+    let (first, duplicate, racing) = tokio::join!(
+        biased;
+        d.create_lightweight_project(opening.clone()),
+        d.create_lightweight_project(opening.clone()),
+        d.create_lightweight_project(ProjectCreateParams { operation_id: ulid(), ..opening.clone() })
+    );
+    let created = first.unwrap();
+    assert_eq!(created, duplicate.unwrap());
+    assert!(matches!(racing, Err(TxError::Refused(_))));
+    assert_eq!(
+        d.reg.project_create_status(status).unwrap(),
+        Some(created.clone())
+    );
+    assert_eq!(created.name, "Project");
+    let mut changed = opening.clone();
+    changed.files.as_mut().unwrap().attachments.reverse();
+    for mismatch in [
+        changed,
+        ProjectCreateParams {
+            files: None,
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            text: "other".into(),
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            repository: None,
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            thinking: None,
+            ..opening.clone()
+        },
+    ] {
+        assert!(matches!(
+            d.create_lightweight_project(mismatch).await,
+            Err(TxError::Refused(reason)) if reason.contains("different intent")
+        ));
+    }
+    // A late aborted transfer must not revoke the committed opening.
+    Hub::cancel(&d, batch).unwrap();
+    let mut pending = d.reg.queue().unwrap();
+    assert_eq!(pending.len(), 1);
+    let (lead, _, intent) = pending.pop().unwrap();
+    assert_eq!(lead, created.lead_id);
+    assert!(d.reg.matches_opening(&lead, &intent).unwrap());
+    let prompt = intent.prompt.unwrap();
+    let witnesses = prompt.files.as_ref().unwrap();
+    assert_eq!(witnesses.lead_id, lead);
+    assert_eq!(witnesses.files, opening.files.clone().unwrap());
+    assert!(prompt.text.is_empty());
+    assert!(
+        Hub::project_prompt(&d, witnesses, &prompt.text)
+            .unwrap()
+            .contains("Attached files")
+    );
+    assert_eq!(
+        d.create_lightweight_project(opening).await.unwrap(),
+        created
     );
 }
 
@@ -339,6 +497,7 @@ fn link_repository(d: &Daemon, repo: &Path, path: PathBuf) {
 
 fn bound_params(director: &AgentId, source: &Path) -> ProjectCreateParams {
     ProjectCreateParams {
+        files: None,
         director_id: director.clone(),
         operation_id: ulid(),
         text: "  Owner prompt only  \n".into(),

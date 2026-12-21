@@ -70,7 +70,6 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             json,
         })) => cache_prune(c, scope_id, apply, json),
         Cmd::Daemon { .. }
-        | Cmd::Notify { .. }
         | Cmd::Data(DataAction::Artifacts(_))
         | Cmd::Repair(RepairAction::Doctor | RepairAction::Attach { .. }) => {
             unreachable!("handled before connecting")

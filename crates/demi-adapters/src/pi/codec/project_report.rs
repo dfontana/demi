@@ -764,6 +764,8 @@ impl Segment {
 // Explicit Resume uses bare Demi + steer, while deliveries use followUp.
 // Both require a fresh started opening, never a queued steer receipt.
 pub(super) enum ReportPrompt<'a> {
+    // An owner attachment SendIdle cannot be queued or establish reply attribution.
+    Attachment,
     OpeningOnly,
     Steerable(&'a str, &'a str),
 }
@@ -773,13 +775,27 @@ pub(super) fn report_prompt(r: &Value) -> Option<ReportPrompt<'_>> {
     let text = r["message"].as_str()?;
     let slash = text.split_whitespace().next()?.strip_prefix('/');
     if r["type"] != wire::PROMPT
-        || !exact_fields(r, 5, &[])
         || !exact_fields(&r["_meta"], 1, &[])
         || slash.is_some_and(|name| !demi_protocol::project::project_path_token(name))
     {
         return None;
     }
     let meta = &r["_meta"]["demi"];
+    if r.get("streamingBehavior").is_none() {
+        // Recognize only the native SendIdle journal shape. Never infer an
+        // attachment from path-like prompt text or a missing mode alone.
+        let excerpt = meta["attachmentPromptExcerpt"].as_str()?;
+        return (exact_fields(r, 4, &[])
+            && exact_fields(meta, 2, &[])
+            && meta["origin"] == "human"
+            && !excerpt.is_empty()
+            && demi_protocol::delivery::owner_prompt_excerpt(excerpt) == excerpt
+            && !text.trim_start().starts_with(['/', '!']))
+        .then_some(ReportPrompt::Attachment);
+    }
+    if !exact_fields(r, 5, &[]) {
+        return None;
+    }
     let bare = exact_fields(meta, 1, &[]);
     match (meta["origin"].as_str()?, r["streamingBehavior"].as_str()?) {
         ("human" | "director" | "agent", "steer") if bare && slash.is_none() => {

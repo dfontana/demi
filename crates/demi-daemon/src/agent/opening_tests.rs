@@ -2,6 +2,8 @@ use super::connected_actor::ConnectedActor;
 use super::*;
 use crate::daemon::test_support::{install_handle, lightweight_opening, scratch_daemon};
 
+pub(super) mod files;
+
 const PATH_OPENING: &str = "  /tmp/example file\n\n  Plan with me.  ";
 
 #[tokio::test]
@@ -43,6 +45,7 @@ async fn stop_ahead_of_promotion(failed_launch: bool) {
         d.add_queued_prompt(
             &id,
             Prompt {
+                files: None,
                 text: followup.into(),
                 mode: SendMode::FollowUp,
                 origin: Origin::Human
@@ -71,6 +74,7 @@ async fn stop_ahead_of_promotion(failed_launch: bool) {
         !d.add_queued_prompt(
             &id,
             Prompt {
+                files: None,
                 text: "too late".into(),
                 mode: SendMode::Auto,
                 origin: Origin::Human
@@ -140,6 +144,7 @@ async fn explicit_project_options_rechecked_on_admission_hold_exact_opening() {
     lead.cwd = d.cfg.paths.agent_dir(&lead.id).join("planning");
     lead.spec.cwd = lead.cwd.clone();
     let opening = Prompt {
+        files: None,
         text: PATH_OPENING.into(),
         mode: SendMode::Auto,
         origin: Origin::Human,
@@ -149,6 +154,7 @@ async fn explicit_project_options_rechecked_on_admission_hold_exact_opening() {
         followups: vec![],
     };
     let p = ProjectCreateParams {
+        files: None,
         director_id: root.id,
         operation_id: crate::util::ulid(),
         text: opening.text.clone(),
@@ -195,6 +201,7 @@ async fn closing_preserves_only_unwritten_human_opening_inputs_in_order() {
     let slash = "/tmp/a second path";
     let tail = "one last detail";
     let prompt = |text: &str, origin| Prompt {
+        files: None,
         text: text.into(),
         mode: SendMode::Auto,
         origin,
@@ -213,14 +220,17 @@ async fn closing_preserves_only_unwritten_human_opening_inputs_in_order() {
         if phase == "before staging" {
             actor.d.begin_shutdown();
         }
-        actor.stage_project_opening(LaunchIntent {
-            prompt: Some(prompt(PATH_OPENING, Origin::Human)),
-            followups: vec![
-                prompt(slash, Origin::Human),
-                prompt("not owner text", Origin::Director),
-                prompt(tail, Origin::Human),
-            ],
-        });
+        actor.stage_project_opening(
+            LaunchIntent {
+                prompt: Some(prompt(PATH_OPENING, Origin::Human)),
+                followups: vec![
+                    prompt(slash, Origin::Human),
+                    prompt("not owner text", Origin::Director),
+                    prompt(tail, Origin::Human),
+                ],
+            },
+            None,
+        );
         if matches!(phase, "possible write" | "all journaled") {
             actor.pump_staged_input();
         }
@@ -275,6 +285,7 @@ async fn send_cannot_consume_held_opening_from_failed_writer_with_output_to_drai
     let mut world = ConnectedActor::new("planning");
     let actor = &mut world.actor;
     let opening = Prompt {
+        files: None,
         text: PATH_OPENING.into(),
         mode: SendMode::Auto,
         origin: Origin::Human,
@@ -381,14 +392,18 @@ async fn explicit_project_model_checks_only_the_correlated_writer_state() {
 #[tokio::test]
 async fn opening_path_is_staged_as_prompt_without_waiting_for_catalogue() {
     let mut world = ConnectedActor::new("opening-path");
-    world.actor.stage_project_opening(LaunchIntent {
-        prompt: Some(Prompt {
-            text: PATH_OPENING.into(),
-            mode: SendMode::Auto,
-            origin: Origin::Human,
-        }),
-        followups: vec![],
-    });
+    world.actor.stage_project_opening(
+        LaunchIntent {
+            prompt: Some(Prompt {
+                files: None,
+                text: PATH_OPENING.into(),
+                mode: SendMode::Auto,
+                origin: Origin::Human,
+            }),
+            followups: vec![],
+        },
+        None,
+    );
     world.actor.pump_staged_input();
     let encoded = world.encoded.lock().unwrap();
     assert!(

@@ -3,7 +3,7 @@ use super::*;
 use crate::admission::{LaunchIntent, Prompt};
 use demi_protocol::daemon::{InterruptResult, SendMode};
 use demi_protocol::project::ProjectRecoverHeldParams;
-use sha2::{Digest, Sha256};
+use serde::Deserialize;
 
 // Same draft schema as lightweight leads. A fresh opaque ID for each held
 // batch prevents a stale client from recovering a new, same-size batch.
@@ -34,16 +34,22 @@ fn is_opening(c: &Connection, id: &AgentId, intent: &LaunchIntent) -> rusqlite::
     else {
         return Ok(false);
     };
-    let digest = c
+    if intent.followups.iter().any(|p| p.files.is_some()) {
+        return Ok(false);
+    }
+    let receipt = c
         .query_row(
-            "SELECT cr.intent_digest FROM lightweight_creates cr
+            "SELECT cr.intent_digest, cr.director_id FROM lightweight_creates cr
          JOIN lightweight_leads l ON l.lead_id=cr.lead_id WHERE l.lead_id=?1",
             [&id.0],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, AgentId(r.get(1)?))),
         )
         .optional()?;
-    Ok(digest
-        .is_some_and(|digest| digest == format!("{:x}", Sha256::digest(prompt.text.as_bytes()))))
+    Ok(receipt.is_some_and(|(digest, director)| {
+        let opening = prompt.files.as_ref();
+        opening.is_none_or(|f| &f.lead_id == id && f.files.draft.id == director)
+            && digest == opening_digest(&prompt.text, opening.map(|f| &f.files))
+    }))
 }
 
 fn unclaimed(
@@ -113,7 +119,15 @@ impl Registry {
                 return Ok(None);
             }
             let intent = unclaimed(tx, id, &Lifecycle::Starting)?;
-            if intent.is_some() {
+            if let Some(opening) = &intent {
+                // Startup proves the session and reads the private copies
+                // before the actor can possibly send. A crash here must leave
+                // this exact input recoverable, never in the runnable FIFO.
+                if opening.has_file_opening() {
+                    let mut held = held_on(tx, id)?;
+                    held.extend(opening.prompt.iter().chain(&opening.followups).cloned());
+                    Self::set_held_on(tx, id, &held)?;
+                }
                 tx.execute(
                     "UPDATE admissions SET intent=NULL WHERE agent_id=?1",
                     [&id.0],
@@ -121,6 +135,27 @@ impl Registry {
             }
             Ok(intent)
         })
+    }
+
+    /// Cross the possible-write boundary once. Even a new owner prompt
+    /// appended while relaunching is not part of the prior held batch.
+    pub(crate) fn take_file_opening(&self, id: &AgentId, opening: &LaunchIntent) -> Result<()> {
+        let taken = self.with_tx(|tx| {
+            let held = held_on(tx, id)?;
+            if !opening.has_file_opening()
+                || !is_opening(tx, id, opening)?
+                || !held
+                    .iter()
+                    .eq(opening.prompt.iter().chain(&opening.followups))
+            {
+                return Ok(false);
+            }
+            Self::set_held_on(tx, id, &[])?;
+            Ok(true)
+        })?;
+        taken
+            .then_some(())
+            .ok_or_else(|| "Held project opening changed; no files sent".into())
     }
 
     pub(crate) fn hold_opening(
@@ -177,10 +212,22 @@ impl Registry {
                 return Err("there is no unsent owner input to recover".into());
             }
             Self::set_held_on(tx, &p.id, &retained)?;
-            let cleared: Vec<_> = human.into_iter().map(|p| p.text).collect();
+            // Recovery explicitly releases these witnesses. A caption is
+            // editable owner text, never a way to reconstruct attachments.
+            let files = human.iter().any(|p| p.files.is_some());
+            let receipt = InterruptResult {
+                cleared: human.into_iter()
+                    .filter(|p| p.files.is_none() || !p.text.trim().is_empty())
+                    .map(|p| p.text).collect(),
+                held_queue_warning: files.then(|| {
+                    "Re-attach files before sending. Recovery returns text only and sends nothing.".into()
+                }),
+                ..InterruptResult::default()
+            };
+            let stored = if files { to_json(&receipt) } else { to_json(&receipt.cleared) };
             tx.execute("INSERT INTO lightweight_held_recovery_receipts(lead_id, revision, token, cleared) VALUES (?1, ?2, ?3, ?4)",
-                params![p.id.0, revision, p.expected_held_recovery, to_json(&cleared)])?;
-            Ok(InterruptResult { cleared, ..InterruptResult::default() })
+                params![p.id.0, revision, p.expected_held_recovery, stored])?;
+            Ok(receipt)
         })
     }
 
@@ -218,10 +265,19 @@ impl Registry {
         if p.id != p.authority.lead_id {
             return Ok(None);
         }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Recovery {
+            Text(Vec<String>),
+            WithFiles(InterruptResult),
+        }
         self.with(|c| {
             c.query_row("SELECT cleared FROM lightweight_held_recovery_receipts WHERE lead_id=?1 AND revision=?2 AND token=?3",
                 params![p.id.0, revision, p.expected_held_recovery], |r| {
-                    Ok(InterruptResult { cleared: from_json(&r.get::<_, String>(0)?)?, ..InterruptResult::default() })
+                    Ok(match from_json(&r.get::<_, String>(0)?)? {
+                        Recovery::Text(cleared) => InterruptResult { cleared, ..InterruptResult::default() },
+                        Recovery::WithFiles(receipt) => receipt,
+                    })
                 }).optional()
         })
     }

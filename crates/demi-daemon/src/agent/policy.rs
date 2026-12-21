@@ -95,6 +95,7 @@ impl Cmd {
                 Policy::new(AttachGate::PanelUnavailable, panel_ok, Unsupported).passive()
             }
             Self::Transcript { .. } => Policy::new(Allow, panel_ok, Unsupported).passive(),
+            Self::BeginAttachments { .. } => Policy::new(lease, fenced, Unsupported).passive(),
             // Fresh reads a committed receipt even under a later lease or
             // panel intent, then checks both live and durable fences itself.
             Self::Fresh { .. } => Policy::new(Allow, panel_ok, Unsupported),
@@ -130,6 +131,7 @@ impl Cmd {
                 Unsupported,
             ),
             Self::Send { .. }
+            | Self::SendAttachments { .. }
             | Self::ArtifactFeedback { .. }
             | Self::SendTopic { .. }
             | Self::SendDirectorTopic { .. }
@@ -203,6 +205,10 @@ impl Cmd {
         match self {
             Self::Send { reply, .. } | Self::ArtifactFeedback { reply, .. } => {
                 reply_error(reply, reason)
+            }
+            Self::BeginAttachments { reply, .. } => reply_error(reply, reason),
+            Self::SendAttachments { reply, .. } => {
+                let _ = reply.send(Err(super::AttachmentSendError::Refused(reason.into())));
             }
             Self::SendTopic { reply, .. } | Self::SendDirectorTopic { reply, .. } => {
                 let _ = reply.send(Err(super::topics::TopicSendError::Refused(reason.into())));
@@ -390,6 +396,8 @@ impl Actor {
                 conversation_generation,
                 ..
             } => *conversation_generation,
+            Cmd::BeginAttachments { params, .. } => Some(params.conversation_generation),
+            Cmd::SendAttachments { params, .. } => Some(params.conversation_generation),
             Cmd::SendTopic { params, .. } => params.conversation_generation,
             Cmd::SendDirectorTopic { params, .. } => params.conversation_generation,
             _ => None,
@@ -401,8 +409,25 @@ impl Actor {
                 .conversation(&self.id)
                 .is_ok_and(|c| c.generation == expected)
         {
+            let reason = match &c {
+                Cmd::BeginAttachments { .. } | Cmd::SendAttachments { .. } => {
+                    "Attachment conversation changed or unavailable"
+                }
+                _ => {
+                    "conversation changed or could not be verified; review the draft before sending"
+                }
+            };
+            c.reject(reason, &mut rejected);
+            return;
+        }
+        if let Cmd::BeginAttachments { params, .. } = &c
+            && (params.draft.id != self.id
+                || params.writer_launch != self.launch
+                || self.runtime().writer_in_transition()
+                || !self.attachment_writer_ready())
+        {
             c.reject(
-                "conversation changed or could not be verified; review the draft before sending",
+                "Attachment writer changed; drop the files again",
                 &mut rejected,
             );
             return;
@@ -500,13 +525,22 @@ impl Actor {
                 }
                 Err(LifecycleGateError::Lookup(error)) => reply_error(reply, error),
             },
-            Cmd::Resume { repair, reply } if !guarded => match self.resume_target() {
+            Cmd::Resume {
+                owner,
+                repair,
+                reply,
+            } if !guarded => match self.resume_target(owner) {
                 Ok(record) => {
                     drop(rejected);
                     let _ = reply.send(self.resume_admitted(&record, repair).await);
                 }
                 Err(LifecycleGateError::Refused(reason)) => {
-                    Cmd::Resume { repair, reply }.reject(reason, &mut rejected);
+                    Cmd::Resume {
+                        owner,
+                        repair,
+                        reply,
+                    }
+                    .reject(reason, &mut rejected);
                 }
                 Err(LifecycleGateError::Lookup(error)) => reply_error(reply, error),
             },
@@ -527,7 +561,7 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) fn resume_target(&self) -> Result<AgentRecord, LifecycleGateError> {
+    pub(super) fn resume_target(&self, owner: bool) -> Result<AgentRecord, LifecycleGateError> {
         if self.conn.is_some() {
             // A rate-limit stop shows `stopped` before Pi has exited.
             return Err(LifecycleGateError::Refused(if self.stopping.is_some() {
@@ -542,6 +576,21 @@ impl Actor {
             Lifecycle::Attached | Lifecycle::Queued | Lifecycle::Starting
         ) {
             return Err(LifecycleGateError::Refused("the agent is not stopped"));
+        }
+        // Even a promptless Resume claims held input. Check in mailbox order:
+        // a Stop or failed launch ahead of us can have just held the opening.
+        if !owner
+            && self
+                .d
+                .reg
+                .held_prompts(&self.id)
+                .map_err(LifecycleGateError::Lookup)?
+                .iter()
+                .any(|p| p.files.is_some())
+        {
+            return Err(LifecycleGateError::Refused(
+                "Only the owner can release held project files",
+            ));
         }
         Ok(record)
     }

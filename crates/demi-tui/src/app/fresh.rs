@@ -149,7 +149,7 @@ impl App {
             && self.focus == Focus::Input
             && self.selected.as_ref() == Some(&params.id)
             && self.editor_agent.as_ref() == Some(&params.id)
-            && self.topic_id().is_none()
+            && matches!(self.live_composer_address(), Some(super::desk::DraftScope::Chat(id)) if id == params.id)
             && self.editor_revision == revision
             && self.editor.text().trim() == "/new"
             && self.agent_telemetry(&params.id).is_some_and(|row| {
@@ -238,13 +238,20 @@ impl App {
                 return;
             }
         }
+        let files = self.has_attachment_refs(&params.id);
         if self.queue(Work::DirectorFresh { params, revision }) {
+            self.attachments.fence_enter = files;
             self.fresh.review = None;
         }
     }
 
     pub(super) fn draw_fresh_review(&mut self, frame: &mut Frame<'_>, area: Rect) -> bool {
         self.observe_fresh_review();
+        let files = self
+            .fresh
+            .review
+            .as_ref()
+            .is_some_and(|review| self.has_attachment_refs(&review.params.id));
         let Some(review) = &mut self.fresh.review else {
             return false;
         };
@@ -283,6 +290,7 @@ impl App {
         ];
         let lines: Vec<_> = body
             .into_iter()
+            .chain(files.then(|| "Files stay in your draft. Nothing is sent.".into()))
             .flat_map(|line| wrap::wrap_line(Line::raw(line), width.max(1)))
             .collect();
         let complete = usize::from(inner.height) >= lines.len();
@@ -327,7 +335,9 @@ impl App {
                 let current = self.conversation_generation(&params.id) <= receipt.generation;
                 if current {
                     self.observe_conversation_epoch(&params.id, receipt.generation);
-                    self.clear_sent_draft(&params.id, revision);
+                    // A committed rotation consumes only the reviewed /new,
+                    // not a later edit or any files in this General draft.
+                    self.clear_chat_revision(&params.id, revision);
                 }
                 if let Some(error) = receipt.startup_notice {
                     self.operation_issue(

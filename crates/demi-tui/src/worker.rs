@@ -19,9 +19,7 @@ use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::conversation::{FreshParams, FreshResult};
-use demi_protocol::daemon::{
-    InterruptResult, Notification, SpawnResult, StopMode, TuiPresenceParams,
-};
+use demi_protocol::daemon::{InterruptResult, Notification, SpawnResult, StopMode};
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -151,7 +149,6 @@ pub(crate) enum Work {
         conversation_generation: Option<u32>,
     },
     Action(HostAction),
-    Presence(TuiPresenceParams),
 }
 
 pub(crate) enum Completion {
@@ -259,10 +256,6 @@ pub(crate) enum Completion {
         result: OperationResult<AgentControlResult>,
     },
     Action(Result<Box<dyn ActionJob>, String>),
-    Presence {
-        presence: TuiPresenceParams,
-        result: Result<(), String>,
-    },
 }
 
 /// Local to one App, independent of draft revisions (which a retry can reuse).
@@ -342,6 +335,10 @@ fn run_operation<T>(
 }
 
 impl Worker {
+    pub(crate) fn import_transport(&self) -> Arc<dyn ReceiptTransport> {
+        self.receipt_transport.clone()
+    }
+
     pub(crate) fn start(mut host: impl Host + Send + 'static) -> Result<Self, String> {
         let (commands, rx) = mpsc::sync_channel(1);
         let (tx, replies) = mpsc::sync_channel(1);
@@ -554,10 +551,6 @@ impl Worker {
                         action,
                     },
                     Work::Action(action) => Completion::Action(host.action(action)),
-                    Work::Presence(presence) => Completion::Presence {
-                        result: host.presence(presence.clone()),
-                        presence,
-                    },
                 };
                 if failed {
                     // Close admission before delivering the last reply,

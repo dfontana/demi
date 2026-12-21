@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use demi_protocol::{acp::NoticeSeverity, event::QueuedMessage, meta::Origin};
+use demi_protocol::{
+    acp::NoticeSeverity, delivery::owner_prompt_excerpt, event::QueuedMessage, meta::Origin,
+};
 use serde_json::Value;
 
 use super::{Decoded, PiCodec, wire};
@@ -38,6 +40,7 @@ enum Location {
 struct Prompt {
     text: Option<String>,
     origin: Option<Origin>,
+    attachment_prompt_excerpt: Option<String>,
     topic: bool,
     follow_up: Option<bool>,
     receipt: Receipt,
@@ -108,11 +111,26 @@ impl PendingPrompts {
     }
 
     pub(super) fn input(&mut self, r: &Value, id: &str) {
+        let meta = &r["_meta"]["demi"];
+        let origin = serde_json::from_value(meta["origin"].clone()).ok();
+        // This annotation comes from the input journal, not a Pi event. If
+        // its value is malformed, never quote the projected body instead.
+        let attachment_prompt_excerpt = (origin == Some(Origin::Human)
+            && r.get("streamingBehavior").is_none()
+            && meta.get("attachmentPromptExcerpt").is_some())
+        .then(|| {
+            meta["attachmentPromptExcerpt"]
+                .as_str()
+                .map(owner_prompt_excerpt)
+                .filter(|excerpt| !excerpt.is_empty())
+                .unwrap_or_else(|| "Attached files".into())
+        });
         self.prompts.insert(
             id.into(),
             Prompt {
                 text: r["message"].as_str().map(str::to_owned),
-                origin: serde_json::from_value(r["_meta"]["demi"]["origin"].clone()).ok(),
+                origin,
+                attachment_prompt_excerpt,
                 // Even an untrusted topic annotation must not restore the
                 // addressed prompt into General. Witnessing checks its type.
                 topic: !r["_meta"]["demi"]["topicOrigin"].is_null()
@@ -361,14 +379,15 @@ impl PendingPrompts {
         // only at its own queued receipt, never on text alone.
         self.invalidate_other_appends(follow_up, None);
         let possible = self.candidates(follow_up);
-        // A custom harness that reports a queue append for a topic without
-        // a streaming mode cannot prove that the row is ordinary input.
-        let unexpected_topic = self.prompts.values().any(|p| {
-            p.topic
+        // A custom harness that reports a queue append for an idle-only
+        // prompt cannot prove that the row is ordinary, restorable input.
+        let unexpected_scoped = self.prompts.values().any(|p| {
+            (p.topic || p.attachment_prompt_excerpt.is_some())
                 && p.follow_up.is_none()
                 && matches!(p.receipt, Receipt::Pending | Receipt::Queued)
         });
-        let source = if self.fenced || unexpected_topic || texts.len() != 1 || possible.is_empty() {
+        let source = if self.fenced || unexpected_scoped || texts.len() != 1 || possible.is_empty()
+        {
             None
         } else {
             let mut matches = possible
@@ -389,7 +408,7 @@ impl PendingPrompts {
         let source = if let Some(id) = source {
             self.prompts.get_mut(&id).unwrap().location = Location::Observed;
             Source::Prompt(id)
-        } else if self.fenced || unexpected_topic || !possible.is_empty() {
+        } else if self.fenced || unexpected_scoped || !possible.is_empty() {
             for id in possible {
                 self.prompts.get_mut(&id).unwrap().location = Location::Uncertain;
             }
@@ -441,7 +460,11 @@ impl PendingPrompts {
         self.started = Some((text, id));
     }
 
-    pub(super) fn user_end(&mut self, text: &str, out: &mut Vec<Decoded>) -> Option<Origin> {
+    pub(super) fn user_end(
+        &mut self,
+        text: &str,
+        out: &mut Vec<Decoded>,
+    ) -> Option<(Option<Origin>, Option<String>)> {
         if self.phase == Phase::Opening {
             self.phase = Phase::InTurn;
         }
@@ -454,7 +477,7 @@ impl PendingPrompts {
         if !matches!(p.location, Location::Unseen | Location::Observed) || self.fenced {
             return None;
         }
-        let origin = p.origin;
+        let attribution = (p.origin, p.attachment_prompt_excerpt.clone());
         // The started/legacy response already accepted its prompt. For a
         // queued delivery require both halves of the evidence, in either
         // order. An early user event alone does not resolve preflight.
@@ -466,7 +489,7 @@ impl PendingPrompts {
             out.push(Decoded::Consumed(id.clone()));
         }
         self.finish_prompt(&id);
-        origin
+        Some(attribution)
     }
 
     fn user_candidate(&mut self, text: &str, out: &mut Vec<Decoded>) -> Option<String> {

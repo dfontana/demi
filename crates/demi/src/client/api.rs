@@ -15,7 +15,7 @@ use demi_protocol::control::{
 use demi_protocol::daemon::{
     AgentDetail, DaemonStatus, DirectorCreateParams, Disposition, Empty, IdParams, InterruptParams,
     InterruptResult, RequestsListParams, ResolveParams, RespondParams, SendMode, SendParams,
-    SpawnResult, StopMode, StopParams, SubscribeParams, TuiPresence, TuiPresenceParams, method,
+    SpawnResult, StopMode, StopParams, SubscribeParams, method,
 };
 use demi_protocol::history::{
     RemoveParams, RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptParams,
@@ -354,14 +354,6 @@ impl Client {
 
     pub(crate) fn subscribe(&mut self, params: SubscribeParams) -> CallResult<Empty> {
         self.request(method::EVENTS_SUBSCRIBE, &params, "decode subscription")
-    }
-
-    pub(crate) fn presence(&mut self, params: TuiPresenceParams) -> CallResult<Empty> {
-        self.request(
-            method::TUI_PRESENCE,
-            &TuiPresence::Desktop(params),
-            "decode presence",
-        )
     }
 
     pub(crate) fn board_read(&mut self, request: BoardRead) -> CallResult<BoardReadResult> {

@@ -18,7 +18,6 @@ demi-protocol = { path = "../demi-protocol" }
 demi-render = { path = "../demi-render" }
 demi-tui = { path = "../demi-tui" }
 nix = { workspace = true, features = ["poll", "socket"] }
-notify-rust.workspace = true
 ratatui = { workspace = true, features = ["crossterm"] }
 serde.workspace = true
 serde_json.workspace = true

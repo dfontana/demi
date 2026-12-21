@@ -26,6 +26,9 @@ pub struct Empty {}
 #[serde(rename_all = "snake_case")]
 pub enum ClientKind {
     Tui,
+    /// Modern TUI, recognized before registration. Older daemons must reject
+    /// this kind instead of registering it for native desktop delivery.
+    TerminalTui,
     Cli,
     /// `demi-bridge` inside a Pi process Demi launched (M2-03).
     Bridge,
@@ -50,14 +53,13 @@ pub struct Hello {
     /// Absent for human clients without a Demi agent environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<AgentId>,
-    /// Desktop-session variables from a TUI only. Demid captures the first
-    /// TUI hello and uses them only for notification delivery.
+    /// Legacy TUI field, accepted for wire compatibility only. Modern clients
+    /// never send it and demid does not use or store it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_environment: Option<DesktopEnvironment>,
 }
 
-/// Environment needed by the cross-Unix desktop notification API.
-/// Values are transient and are never written to logs or the registry.
+/// Legacy desktop notifier environment; ignored by current daemons.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopEnvironment {
@@ -90,13 +92,55 @@ impl Default for NotificationSettings {
 
 /// Opt-in hello capability requesting input ticks in the owner TUI's presence.
 pub const TUI_SETTLED_INPUT_CAPABILITY: &str = "tui.settled-input.v1";
+/// Only clients that negotiated OSC 99 o=unfocused may use this optional feed.
+/// A v1 client would render every alert regardless of terminal focus.
+pub const TUI_ALERTS_CAPABILITY: &str = "tui.alerts.v2";
+/// Bound each plain-text payload independently of terminal escape encoding.
+pub const TUI_ALERT_TEXT_BYTES: usize = 256;
+/// Discard alert data buffered longer than this; never replay it on reconnect.
+pub const TUI_ALERT_TTL_MS: u64 = 1_000;
+
+/// Require an explicit opt-in at subscription too: v1 sent an empty object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "onlyWhen", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TuiAlertsSubscribeParams {
+    Unfocused {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TuiAlert {
+    pub title: String,
+    pub body: String,
+    /// Same-host CLOCK_MONOTONIC milliseconds when the daemon offered it.
+    pub offered_monotonic_ms: u64,
+}
+
+impl TuiAlert {
+    /// One line of plain text; strip terminal control and directional format
+    /// characters before allowing it to cross a presentation boundary.
+    pub fn plain_text(input: &str, max_bytes: usize) -> String {
+        let max_bytes = max_bytes.min(TUI_ALERT_TEXT_BYTES);
+        input[..input.floor_char_boundary(max_bytes)]
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+            .collect()
+    }
+
+    pub fn is_fresh(&self, now_ms: u64) -> bool {
+        now_ms
+            .checked_sub(self.offered_monotonic_ms)
+            .is_some_and(|age| age < TUI_ALERT_TTL_MS)
+    }
+}
 /// The owner client may require the actor's narrower Tree eligibility checks.
 /// Check support before sending: older daemons tolerate unknown fields.
 pub const TREE_ELIGIBILITY_CAPABILITY: &str = "agents.tree-eligibility.v1";
 /// Owner-only idle Park and promptless Unpark, separate from guarded r/x/c.
 pub const TREE_PARK_CAPABILITY: &str = "agents.tree-park.v1";
 
-/// Desktop focus/visibility telemetry for the connected TUI.
+/// Legacy selection reports are accepted for compatibility but ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TuiPresenceParams {
@@ -105,8 +149,7 @@ pub struct TuiPresenceParams {
     pub focused_agent_id: Option<AgentId>,
 }
 
-/// Distinct reporting paths on the same presence method: desktop selection
-/// on the command connection, and ntfy input only on the live event feed.
+/// Current clients report only ntfy input on the live event feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, rename_all_fields = "camelCase")]
 pub enum TuiPresence {
@@ -220,7 +263,7 @@ pub struct RpcResponse {
 
 macro_rules! notifications {
     ($($(#[$doc:meta])* $constant:ident: $wire:literal => $variant:ident $(($payload:ty))?),* $(,)?) => {
-        /// Server push after `events.subscribe`, or claims for a bridge.
+        /// Server push on a subscription or a live bridge connection.
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
         #[serde(tag = "method", content = "params")]
         #[allow(clippy::large_enum_variant, reason = "keep frequently emitted agent rows inline")]
@@ -255,6 +298,8 @@ notifications! {
     /// Read the live Pi scope on this bridge connection, without changing it.
     BRIDGE_MODEL_SCOPE: "bridge.modelScope" => BridgeModelScope(ModelScopeQuery),
     BRIDGE_PANEL: "bridge.panel" => BridgePanel(crate::panel::BridgePanelCall),
+    /// Best-effort delivery to a single live OSC 99 subscriber only.
+    TUI_ALERT: "tui.alert" => TuiAlert(TuiAlert),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]

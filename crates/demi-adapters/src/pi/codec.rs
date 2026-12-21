@@ -1002,7 +1002,10 @@ impl PiCodec {
                 let id = self.next_message_id('u');
                 let text = text_of(&m["content"]);
                 let start = out.len();
-                let origin = self.pending_prompts.user_end(&text, out);
+                let (origin, attachment_prompt_excerpt) = self
+                    .pending_prompts
+                    .user_end(&text, out)
+                    .unwrap_or_default();
                 ProjectReport::user_end(&mut self.project_report, m, &out[start..]);
                 let (project_result, topic_origin, notice) = project_opening
                     .map(|opening| {
@@ -1029,6 +1032,7 @@ impl PiCodec {
                 };
                 let mut meta = DemiMeta {
                     origin,
+                    attachment_prompt_excerpt,
                     project_result,
                     coordination_notice: notice.filter(|_| origin == Some(Origin::Demi)),
                     ..Default::default()
@@ -1509,6 +1513,23 @@ impl PiCodec {
             // idle agent only queue (S3).
             HarnessCommand::Send { text, mode, origin } => {
                 vec![self.prompt(text, *mode, *origin, DemiMeta::default())]
+            }
+            HarnessCommand::SendIdle {
+                text,
+                origin,
+                attachment_prompt_excerpt,
+            } => {
+                let mut prompt = self.prompt(
+                    text,
+                    SendMode::Auto,
+                    *origin,
+                    DemiMeta {
+                        attachment_prompt_excerpt: Some(attachment_prompt_excerpt.clone()),
+                        ..Default::default()
+                    },
+                );
+                prompt.as_object_mut().unwrap().remove("streamingBehavior");
+                vec![prompt]
             }
             HarnessCommand::DeliverProjectResult { text, provenance } => {
                 vec![self.prompt(

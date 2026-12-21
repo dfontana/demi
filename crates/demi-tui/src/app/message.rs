@@ -1,10 +1,8 @@
 //! Timed Notices and an explicitly dismissed, session-local Recovery reader.
 
 use super::{
-    App, Worker, board::safe_inline, centered_rect, mouse::wheel_delta, plain_text,
-    scroll_into_view,
+    App, board::safe_inline, centered_rect, mouse::wheel_delta, plain_text, scroll_into_view,
 };
-use crate::clipboard::ClipboardWrite;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton::Left, MouseEventKind,
 };
@@ -163,6 +161,7 @@ enum NoticeIssue {
 }
 
 struct Notice {
+    failed_send: Option<AgentId>,
     severity: Severity,
     text: String,
     detail: Option<String>,
@@ -234,6 +233,7 @@ impl Feedback {
         let text = message_text(text);
         if !text.trim().is_empty() {
             self.notice = Some(Notice {
+                failed_send: None,
                 severity,
                 text,
                 detail: None,
@@ -275,7 +275,6 @@ impl Feedback {
         });
     }
 
-    #[cfg(test)]
     pub(super) fn open(&mut self) -> bool {
         let Some(text) = self.notice_snapshot(Instant::now()) else {
             return false;
@@ -343,6 +342,32 @@ impl App {
     pub(super) fn notice(&mut self, severity: Severity, text: impl Into<String>) {
         self.message.replace(severity, &text.into(), Instant::now());
         self.dirty = true;
+    }
+
+    pub(super) fn send_failure_notice(
+        &mut self,
+        id: &AgentId,
+        severity: Severity,
+        text: impl Into<String>,
+    ) {
+        self.notice(severity, text);
+        if let Some(notice) = &mut self.message.notice {
+            notice.failed_send = Some(id.clone());
+        }
+    }
+
+    /// A confirmed retry supersedes only the temporary failure banner for
+    /// this recipient. Clipped banners in Issues and open readers stay put.
+    pub(super) fn clear_send_failure_notice(&mut self, id: &AgentId) {
+        if self
+            .message
+            .notice
+            .take_if(|notice| notice.failed_send.as_ref() == Some(id))
+            .is_some()
+        {
+            self.message.preview = Rect::default();
+            self.dirty = true;
+        }
     }
 
     /// A compact banner with a scrollable receipt in the existing notice reader.
@@ -505,7 +530,7 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn message_key(&mut self, key: KeyEvent, worker: Option<&Worker>, now: Instant) {
+    pub(super) fn message_key(&mut self, key: KeyEvent, now: Instant) {
         let Some(mut reader) = self.message.overlay.take() else {
             return;
         };
@@ -515,7 +540,7 @@ impl App {
         }
         if let ReaderView::Issues(view) = &mut reader.view {
             reader.body.drag = None;
-            self.issue_key(view, &mut reader.body, key, worker, now);
+            self.issue_key(view, &mut reader.body, key, now);
         } else if key.modifiers.is_empty() {
             reader.body.drag = None;
             reader.body.scroll_key(key.code);
@@ -528,7 +553,6 @@ impl App {
         view: &mut IssueReader,
         body: &mut ReaderBody,
         key: KeyEvent,
-        worker: Option<&Worker>,
         now: Instant,
     ) {
         let entries = &self.message.issues;
@@ -586,7 +610,7 @@ impl App {
                     }
                 }
                 KeyCode::Char('e') if index.is_some() => {
-                    view.note = Some(match self.export_issues(worker) {
+                    view.note = Some(match self.export_issues() {
                         Ok(()) => (Severity::Info, "Opened issue summary in $EDITOR".into()),
                         Err(error) => (Severity::Error, message_text(&error)),
                     });
@@ -601,16 +625,35 @@ impl App {
         });
     }
 
-    fn copy_diagnostic(&mut self, text: String, label: &str) -> (Severity, String) {
-        match self.clipboard.offer_text(text) {
-            Ok(ClipboardWrite::Local) => {
-                (Severity::Info, format!("{label} copied to host clipboard"))
-            }
-            Ok(ClipboardWrite::Terminal) => (Severity::Info, format!("{label} sent to terminal")),
-            Err(_) => (
-                Severity::Error,
-                "Copy unavailable · select in terminal".into(),
-            ),
+    fn copy_diagnostic(&mut self, text: String, label: &'static str) -> (Severity, String) {
+        match self.begin_copy(
+            text,
+            super::copy::Feedback::Diagnostic(label),
+            Instant::now(),
+        ) {
+            Ok(true) => (Severity::Info, format!("{label} copied")),
+            Ok(false) => (Severity::Info, format!("Copying {label}…")),
+            Err(error) => (Severity::Error, error),
+        }
+    }
+
+    pub(super) fn finish_diagnostic_copy(&mut self, label: &str, result: Result<(), String>) {
+        let note = match result {
+            Ok(()) => (Severity::Info, format!("{label} copied")),
+            Err(error) => (Severity::Error, error),
+        };
+        if let Some(Reader {
+            view: ReaderView::Issues(view),
+            ..
+        }) = &mut self.message.overlay
+            && view
+                .note
+                .as_ref()
+                .is_some_and(|(_, text)| *text == format!("Copying {label}…"))
+        {
+            view.note = Some(note);
+        } else {
+            self.notice(note.0, note.1);
         }
     }
 
@@ -1650,7 +1693,7 @@ mod tests {
     fn overlay_copies_graphemes_beyond_banner_expiry_and_resize_cancels_drag() {
         let mut app = App::default();
         let clipboard = Clipboard::default();
-        app.clipboard = Box::new(clipboard.clone());
+        app.clipboard = Some(Box::new(clipboard.clone()));
         app.notice(Severity::Info, "one 界\nline two");
         for ch in [' ', 'c', 'n'] {
             press(&mut app, KeyCode::Char(ch));
@@ -1917,23 +1960,23 @@ mod tests {
         issue_screen(&mut app, &mut tiny);
         let d = key(KeyCode::Char('d'));
         let start = Instant::now();
-        app.message_key(d, None, start);
+        app.message_key(d, start);
         assert_eq!(app.message.issues.len(), 4);
         release_d(&mut app);
         let mut regular = Terminal::new(TestBackend::new(40, 22)).unwrap();
         app.terminal_resized();
         issue_screen(&mut app, &mut regular);
-        app.message_key(d, None, start);
+        app.message_key(d, start);
         issue_screen(&mut app, &mut regular);
         assert_eq!(app.message.issues.len(), 3);
-        app.message_key(d, None, start + LEGACY_DISMISS_QUIET);
+        app.message_key(d, start + LEGACY_DISMISS_QUIET);
         assert_eq!(
             app.message.issues.len(),
             3,
             "known release mode does not time out"
         );
         release_d(&mut app);
-        app.message_key(d, None, start + LEGACY_DISMISS_QUIET);
+        app.message_key(d, start + LEGACY_DISMISS_QUIET);
         assert_eq!(app.message.issues.len(), 2);
     }
 
@@ -1948,14 +1991,12 @@ mod tests {
             issue_screen(&mut app, &mut terminal);
             app.message_key(
                 key(KeyCode::Char('d')),
-                None,
                 start + Duration::from_millis(ticks * 200),
             );
             assert_eq!(app.message.issues.len(), 3);
         }
         app.message_key(
             key(KeyCode::Char('d')),
-            None,
             start + Duration::from_millis(1800) + LEGACY_DISMISS_QUIET,
         );
         assert_eq!(app.message.issues.len(), 2);
@@ -1965,19 +2006,12 @@ mod tests {
     fn yank_has_truthful_inline_results_and_keeps_the_viewport_on_success_or_failure() {
         struct Offer {
             text: Clipboard,
-            offered: Result<ClipboardWrite, String>,
+            offered: Result<(), String>,
         }
         impl TextClipboard for Offer {
             fn set_text(&mut self, text: String) -> Result<(), String> {
-                self.text.set_text(text)
-            }
-            fn offer_text(&mut self, text: String) -> Result<ClipboardWrite, String> {
-                self.set_text(text)?;
-                match &self.offered {
-                    Ok(ClipboardWrite::Terminal) => Ok(ClipboardWrite::Terminal),
-                    Ok(ClipboardWrite::Local) => Ok(ClipboardWrite::Local),
-                    Err(error) => Err(error.clone()),
-                }
+                self.text.set_text(text)?;
+                self.offered.clone()
             }
         }
         let mut app = App::default();
@@ -2000,17 +2034,13 @@ mod tests {
         let scroll = issue_state(&app).1.scroll;
         assert!(scroll > 0);
         for (offered, feedback) in [
-            (Ok(ClipboardWrite::Terminal), "Body sent to terminal"),
-            (Ok(ClipboardWrite::Local), "Body copied to host clipboard"),
-            (
-                Err("no clipboard".into()),
-                "Copy unavailable · select in terminal",
-            ),
+            (Ok(()), "Body copied"),
+            (Err("Copy unavailable".into()), "Copy unavailable"),
         ] {
-            app.clipboard = Box::new(Offer {
+            app.clipboard = Some(Box::new(Offer {
                 text: clipboard.clone(),
                 offered,
-            });
+            }));
             press(&mut app, KeyCode::Char('y'));
             let screen = issue_screen(&mut app, &mut terminal);
             assert!(screen.contains(feedback) && screen.contains("fixture offline"));

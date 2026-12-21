@@ -65,7 +65,6 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
             rate_limit: crate::config::RateLimit::default(),
             notify: demi_protocol::daemon::NotificationSettings::default(),
             ntfy: None,
-            desktop_notify_command: vec![],
             pi_agent_dir: dir.join("pi-agent"),
             defaults: crate::config::Defaults::default(),
             launch_env: crate::config::LaunchEnv::default(),
@@ -80,7 +79,6 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
         bus: broadcast::channel(16).0,
         notifications: crate::notifications::NotificationService::new(
             demi_protocol::daemon::NotificationSettings::default(),
-            vec![],
         ),
         push: Arc::default(),
         agents: Mutex::new(HashMap::new()),
@@ -93,6 +91,7 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
         deliveries: crate::delivery::Router::default(),
         panels: Default::default(),
         artifacts: Default::default(),
+        attachments: Default::default(),
     })
 }
 
@@ -147,6 +146,7 @@ pub(crate) fn lightweight_opening(d: &Daemon, id: &str, text: &str) -> (AgentRec
     lead.run_status = RunStatus::Starting;
     let intent = LaunchIntent {
         prompt: Some(Prompt {
+            files: None,
             text: text.into(),
             origin: Origin::Human,
             mode: demi_protocol::daemon::SendMode::Auto,
@@ -156,6 +156,7 @@ pub(crate) fn lightweight_opening(d: &Daemon, id: &str, text: &str) -> (AgentRec
     d.reg
         .insert_lightweight_project(
             &demi_protocol::project::ProjectCreateParams {
+                files: None,
                 director_id: director.id,
                 operation_id: ulid(),
                 text: text.into(),
@@ -214,6 +215,35 @@ pub(crate) fn director_record(id: AgentId) -> AgentRecord {
     director.spec.role = Role::Director;
     director.depth = 0;
     director
+}
+
+/// Advance a stub writer across the real registry boundary without starting
+/// a harness. The actor fixture controls when its own launch catches up.
+pub(crate) fn rotate_stub_director(d: &Daemon, id: &AgentId) {
+    let rec = d.reg.require_agent(id).unwrap();
+    let expected = d.reg.conversation(id).unwrap();
+    d.reg
+        .set_launch_exit(id, expected.launch, &json!({}))
+        .unwrap();
+    d.reg
+        .set_lifecycle(id, &Lifecycle::Parked { auto: None })
+        .unwrap();
+    d.reg
+        .rotate_conversation(
+            &demi_protocol::conversation::FreshParams {
+                id: id.clone(),
+                name: rec.name,
+                expected,
+                operation_id: ulid(),
+            },
+            &rec.session_ref,
+            &SessionRef::Pi {
+                session_file: d.cfg.paths.agent_dir(id).join(format!("{}.jsonl", ulid())),
+            },
+        )
+        .unwrap();
+    d.reg.insert_launch(id, expected.launch + 1).unwrap();
+    d.reg.set_lifecycle(id, &Lifecycle::Running).unwrap();
 }
 
 /// A normalized driver for actor tests: it records what it encodes (each

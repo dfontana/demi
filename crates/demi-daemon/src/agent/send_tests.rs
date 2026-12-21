@@ -23,6 +23,7 @@ async fn reserved_panel_send_refused_before_live_preflight_and_after_staged_cata
     let mut world = ConnectedActor::new("panel-send");
     world.actor.d.panels.test_discovered(&world.actor.id);
     let prompt = Prompt {
+        files: None,
         text: "/inventory local".into(),
         mode: SendMode::Auto,
         origin: Origin::Demi,
@@ -180,6 +181,7 @@ async fn runtime_distinguishes_a_turn_receipt_from_an_unrelated_control() {
     a.receipts.controls.insert(
         "prompt".into(),
         PendingControl::CompactionPrompt(Prompt {
+            files: None,
             text: "last queued message".into(),
             mode: SendMode::Auto,
             origin: Origin::Demi,
@@ -224,6 +226,7 @@ async fn tree_interrupt_returns_held_tail_but_never_invents_a_queue_receipt() {
     let mut w = ConnectedActor::new("tree-interrupt-tail");
     w.actor.status = RunStatus::Thinking;
     let held = [Prompt {
+        files: None,
         text: "unsent tail".into(),
         mode: SendMode::Auto,
         origin: Origin::Human,
@@ -404,6 +407,7 @@ async fn accepted_staged_prompt_is_not_journaled_until_pipe_enqueue() {
     assert!(!world.actor.conn.as_ref().unwrap().input_pending());
     world.actor.send_running(
         Prompt {
+            files: None,
             text: "accepted prompt".into(),
             mode: SendMode::Auto,
             origin: Origin::Demi,
@@ -449,6 +453,7 @@ async fn attach_waits_for_staged_preflight_and_following_prompts() {
     for text in ["/custom continue", "after preflight"] {
         world.actor.send_running(
             Prompt {
+                files: None,
                 text: text.into(),
                 mode: SendMode::Auto,
                 origin: Origin::Demi,
@@ -505,7 +510,13 @@ async fn attach_waits_for_staged_preflight_and_following_prompts() {
         world.actor.prompt_received(id);
         world
             .actor
-            .control_response(id.into(), Ok(ControlResponse::Prompt { handled: false }))
+            .control_response(
+                id.into(),
+                Ok(ControlResponse::Prompt {
+                    handled: false,
+                    started: true,
+                }),
+            )
             .await;
     }
     world.actor.attach_poll().await;
@@ -518,6 +529,7 @@ async fn no_reply_send_preflight_validates_then_writes_follow_up() {
     let mut world = ConnectedActor::new("send-test");
     world.actor.send_running(
         Prompt {
+            files: None,
             text: "/custom continue".into(),
             mode: SendMode::FollowUp,
             origin: Origin::Demi,
@@ -576,7 +588,10 @@ async fn no_reply_send_preflight_validates_then_writes_follow_up() {
         .actor
         .control_response(
             "request-1".into(),
-            Ok(ControlResponse::Prompt { handled: false }),
+            Ok(ControlResponse::Prompt {
+                handled: false,
+                started: true,
+            }),
         )
         .await;
     assert!(world.actor.receipts.controls.is_empty());

@@ -124,9 +124,18 @@ fn owner_prompt(event: &AgentEvent) -> Option<String> {
     // Artifact feedback shares the durable inbound lane. The exact current
     // or legacy header can suppress positive owner attribution, never prove
     // a sender or authorize an operation.
-    (DemiMeta::read(chunk.meta.as_ref()).origin == Some(Origin::Human)
-        && !demi_protocol::envelope::has_external_review_header(words))
-    .then(|| demi_protocol::delivery::owner_prompt_excerpt(words))
+    let meta = DemiMeta::read(chunk.meta.as_ref());
+    if meta.origin != Some(Origin::Human)
+        || demi_protocol::envelope::has_external_review_header(words)
+    {
+        return None;
+    }
+    if let Some(excerpt) = meta.attachment_prompt_excerpt {
+        // This is already bounded and flattened from the original draft by
+        // the adapter, not extracted from the recipient's projected body.
+        return Some(excerpt);
+    }
+    Some(demi_protocol::delivery::owner_prompt_excerpt(words))
 }
 
 /// The owner's own text, without the paragraphs Demi prepends to a prompt

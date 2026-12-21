@@ -111,9 +111,21 @@ fn offline_report_uses_caller_paths_and_creates_nothing() {
         ("zmx (attach):", "missing"),
         ("curl (ntfy):", "not configured"),
         ("Viewer (review):", "not configured"),
+        (
+            "Terminal:",
+            "skipped (requires one foreground tty for input and output)",
+        ),
         ("Daemon:", "not running (no socket at this location)"),
     ] {
         row(&report, label, expected);
+    }
+    for code in [
+        "Clipboard 5522:",
+        "Drops 72:",
+        "Desktop 99:",
+        "Status 7501:",
+    ] {
+        assert!(!report.contains(code), "{report}");
     }
     let mut entries: Vec<_> = fs::read_dir(world.0.path())
         .unwrap()

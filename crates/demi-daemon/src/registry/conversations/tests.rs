@@ -431,6 +431,7 @@ fn rotation_preserves_identity_topics_verified_history_updates_and_receipts() {
 
 fn prompt() -> Prompt {
     Prompt {
+        files: None,
         text: "must not lose this".into(),
         mode: SendMode::Auto,
         origin: Origin::Human,
@@ -643,6 +644,7 @@ fn later_project_launch_options_cannot_downgrade_rotation_fence() {
             director_id: root.id.clone(),
             operation_id: ulid(),
             text: format!("project {lead}"),
+            files: None,
             model: Some("provider/model".into()),
             thinking: Some("high".into()),
             repository: None,
@@ -703,6 +705,7 @@ fn binding_and_rotation_fences_compose_in_either_order() {
         lead.spec.parent_id.clone_from(&lead.parent_id);
         lead.lifecycle = Lifecycle::Queued;
         let create = ProjectCreateParams {
+            files: None,
             director_id: root.id.clone(),
             operation_id: ulid(),
             text: "  Keep the exact opening  \n".into(),

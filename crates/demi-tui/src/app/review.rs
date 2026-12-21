@@ -105,7 +105,11 @@ impl App {
                 Severity::Warning,
                 "Draft unchanged; exact lead/workspace changed; notes remain in tuicr. Select the original target before importing.".to_owned(),
             )
-        } else if self.mutation_pending() || !self.editor.text().is_empty() {
+        } else if self.mutation_pending()
+            || !self.editor.text().is_empty()
+            || self.has_attachment_refs(&notes.lead)
+            || self.attachment_check_exists(&notes.lead)
+        {
             (
                 Severity::Warning,
                 "Draft unchanged; saved notes remain in tuicr. Return from this review when the destination draft is empty; Send stays explicit.".to_owned(),
@@ -213,6 +217,32 @@ mod tests {
         ] {
             assert!(notice.contains(expected), "{expected}: {notice}");
         }
+    }
+
+    #[test]
+    fn file_only_draft_is_not_an_empty_target_for_external_notes() {
+        let (mut app, _feed) = crate::app::test_support::connected_app();
+        let mut lead = lead_row();
+        lead.role = Role::Worker;
+        lead.attachment_writer = Some(1);
+        app.agents = vec![lead];
+        app.selected = Some("lead".into());
+        app.sync_editor_agent();
+        app.focus = Focus::Input;
+        app.apply_attachment_generation(Some("cache".into()));
+        let target = app.attachment_import_target().unwrap();
+        assert!(app.append_attachment_refs(
+            &target,
+            vec![demi_protocol::attachment::AttachmentRef {
+                id: "file-id".into(),
+                name: "file.png".into(),
+                bytes: 10,
+            }]
+        ));
+        app.offer_review_notes("Review viewer ended".into(), notes());
+        assert!(app.editor.text().is_empty());
+        assert_eq!(app.current_attachment_refs().len(), 1);
+        assert!(app.notice_text().contains("notes remain in tuicr"));
     }
 
     #[test]

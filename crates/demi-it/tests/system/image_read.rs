@@ -239,7 +239,8 @@ fn normalized_image_fixture_keeps_quiet_summary_and_exact_preview_selectable() {
     fallback.wait_for("read summary on a non-Kitty terminal", WAIT, |t| {
         mode_shown(t, "Quiet") && read_summary_shown(t, "shot-a.png", "12×7")
     });
-    assert!(!fallback.output_contains(b"\x1b_G"));
+    assert!(fallback.output_contains(probe));
+    assert!(!fallback.output_contains(KITTY_TRANSFER));
     click_text(&mut fallback, "shot-a.png");
     fallback.wait_for("text fallback for the selected image", WAIT, |t| {
         t.shown("[image: image/png 12×7]")
@@ -411,7 +412,8 @@ fn scripted_pi_read_tool_events_replay_and_follow_the_real_chat_mode_journey() {
     fallback.wait_for("non-Kitty history replay", WAIT, |t| {
         mode_shown(t, "Quiet") && read_summary_shown(t, "shot-a.png", "12×7")
     });
-    assert!(!fallback.output_contains(b"\x1b_G"));
+    assert!(fallback.output_contains(probe));
+    assert!(!fallback.output_contains(KITTY_TRANSFER));
     click_text(&mut fallback, "shot-a.png");
     fallback.wait_for("non-Kitty image label", WAIT, |t| {
         t.shown("[image: image/png 12×7]")

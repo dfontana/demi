@@ -84,6 +84,11 @@ pub enum CoordinationNoticeKind {
 pub struct DemiMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// Original owner draft excerpt for a witnessed attachment send. The
+    /// prompt body includes local references for the recipient; this excerpt
+    /// is the only part intended for automatic owner-prompt attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_prompt_excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_result: Option<ProjectResultProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

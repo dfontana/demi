@@ -455,6 +455,7 @@ pub(super) fn control_response(response: &super::PiResponse) -> Option<Output> {
         match response.command.as_str() {
             wire::PROMPT => Ok(ControlResponse::Prompt {
                 handled: response.data["disposition"].as_str() == Some("handled"),
+                started: response.data["disposition"].as_str() == Some("started"),
             }),
             wire::GET_COMMANDS => Ok(ControlResponse::Commands(commands::discover_commands(
                 &response.data,
@@ -1073,10 +1074,40 @@ mod tests {
         assert!(matches!(
             &d.decode(reply.as_bytes(), Timestamp(2))[..],
             [Output::Control {
-                result: Ok(ControlResponse::Prompt { handled: true }),
+                result: Ok(ControlResponse::Prompt { handled: true, started: false }),
                 ..
             }, Output::Accepted { id, result: Ok(()) }] if id == "d1"
         ));
+    }
+
+    #[test]
+    fn idle_prompt_start_requires_explicit_disposition() {
+        let h = harness(Path::new("/nonexistent"));
+        for data in [
+            json!({"disposition":"started"}),
+            json!({"disposition":"handled"}),
+            json!({"disposition":"queued"}),
+            json!({"disposition":true}),
+            json!({}),
+            Value::Null,
+        ] {
+            let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+            let encoded = d
+                .encode(&HarnessCommand::SendIdle {
+                    text: "read the attachment".into(),
+                    origin: Origin::Human,
+                    attachment_prompt_excerpt: "read the attachment".into(),
+                })
+                .unwrap();
+            let id = &encoded.response_ids[0];
+            let reply =
+                json!({"type":"response","id":id,"command":"prompt","success":true,"data":data});
+            let result = d.decode(reply.to_string().as_bytes(), Timestamp(2));
+            assert!(
+                matches!(result.first(), Some(Output::Control { request_id, result: Ok(ControlResponse::Prompt { started, .. }) }) if request_id == id && *started == (data["disposition"] == "started")),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]

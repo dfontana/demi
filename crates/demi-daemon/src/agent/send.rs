@@ -198,8 +198,13 @@ impl Actor {
         let conn = self.conn.as_ref().ok_or(AGENT_NOT_RUNNING)?;
         let has_staged = conn.has_staged_input();
         let stage = policy == InputPolicy::Staged || (has_staged && prompt.is_some());
-        let completes_preflight =
-            prompt.is_some() && matches!(tag.as_ref(), Some(WriteTag::Control(_)));
+        // A slash preflight removes its own receipt before staging the
+        // validated prompt. A new Send cannot claim a still-pending barrier.
+        let completes_preflight = prompt.is_some()
+            && matches!(tag.as_ref(), Some(WriteTag::Control(_)))
+            && conn
+                .staged_barrier()
+                .is_some_and(|id| !self.receipts.controls.contains_key(id));
         if stage {
             // Accepted input can exceed the combined pipe budget, but every
             // line must fit before the batch becomes part of the actor FIFO.
@@ -287,7 +292,7 @@ impl Actor {
             {
                 Ok(record) => {
                     if let Some(WriteTag::Control(id)) = &tag
-                        && let Some(PendingControl::ProjectOpening(index)) =
+                        && let Some(PendingControl::ProjectOpening { index, .. }) =
                             self.receipts.controls.get(id)
                     {
                         self.opening_input[*index] = None;
@@ -353,7 +358,7 @@ impl Actor {
         }
     }
 
-    fn validate_prompt(&self, text: &str) -> Result<()> {
+    pub(super) fn validate_prompt(&self, text: &str) -> Result<()> {
         match &self.commands {
             Some(commands) => self.validate_prompt_with_commands(text, commands),
             None => self.d.cfg.harness.validate_prompt(text),
@@ -550,6 +555,9 @@ impl Actor {
             .checked_sub(self.compaction_queued)
             .ok_or("compaction queue changed")?;
         let prompt = held.remove(start);
+        if prompt.files.is_some() {
+            return Err("Project files cannot be sent as compaction input".into());
+        }
         self.validate_prompt(&prompt.text)?;
         let command = HarnessCommand::Send {
             text: prompt.text.clone(),
@@ -623,6 +631,7 @@ impl Actor {
                 let intent = match task {
                     Some(task) => LaunchIntent {
                         prompt: Some(Prompt {
+                            files: None,
                             text: task,
                             mode: SendMode::Auto,
                             origin: Origin::Demi,
@@ -778,15 +787,29 @@ impl Actor {
 
     pub(super) fn submit_running_prompt(
         &mut self,
-        Prompt { text, mode, origin }: Prompt,
+        Prompt {
+            text,
+            mode,
+            origin,
+            files,
+        }: Prompt,
         disposition: Disposition,
         reply: Option<oneshot::Sender<Result<Disposition>>>,
         policy: InputPolicy,
         opening_index: Option<usize>,
     ) {
+        if files.is_some() {
+            let error = "Project files require the verified opening writer";
+            self.opening_admission_failed(opening_index, error);
+            answer(reply, Err(error.into()));
+            return;
+        }
         let pending = if let Some(index) = opening_index {
             debug_assert!(reply.is_none());
-            PendingControl::ProjectOpening(index)
+            PendingControl::ProjectOpening {
+                index,
+                files: false,
+            }
         } else {
             PendingControl::Prompt { reply, disposition }
         };
@@ -830,8 +853,10 @@ impl Actor {
     }
 
     /// Guarded Tree Resume still checks its target on the receipt path.
-    pub(super) async fn resume(&mut self, repair: bool) -> Result<()> {
-        let rec = self.resume_target().map_err(|error| error.to_string())?;
+    pub(super) async fn resume(&mut self, owner: bool, repair: bool) -> Result<()> {
+        let rec = self
+            .resume_target(owner)
+            .map_err(|error| error.to_string())?;
         self.resume_admitted(&rec, repair).await
     }
 
@@ -850,6 +875,7 @@ impl Actor {
         });
         let intent = LaunchIntent {
             prompt: resume.map(|text| Prompt {
+                files: None,
                 text,
                 mode: SendMode::Auto,
                 origin: Origin::Demi,

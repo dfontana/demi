@@ -95,9 +95,6 @@ enum Cmd {
     /// Diagnose infrastructure, recover terminal sessions, and maintain managed caches.
     #[command(subcommand)]
     Repair(RepairAction),
-    /// Internal desktop notification helper, launched with the TUI's session environment.
-    #[command(name = "__notify", hide = true)]
-    Notify { summary: String, body: String },
 }
 
 #[derive(Subcommand)]
@@ -203,7 +200,7 @@ enum DataAction {
 
 #[derive(Subcommand)]
 enum RepairAction {
-    /// Check paths, runtime executables, and an existing daemon without changing state.
+    /// Check paths, executables, the foreground terminal and an existing daemon.
     Doctor,
     /// Inspect and prune managed cache scopes.
     #[command(subcommand)]
@@ -366,26 +363,13 @@ fn guard_entry(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
     status.code().unwrap_or(125)
 }
 
-fn notify(summary: &str, body: &str) -> Result<()> {
-    notify_rust::Notification::new()
-        .appname("demi")
-        .summary(summary)
-        .body(body)
-        .show()
-        .map(|_| ())
-        .map_err(|e| format!("show desktop notification: {e}"))
-}
-
 /// Runs `demi` with full process arguments; returns the exit code.
 pub fn main(args: Vec<String>) -> i32 {
     if let Some(code) = internal(&args) {
         return code;
     }
-    match Cli::parse_from(&args).cmd {
-        // The notification helper needs no paths or client.
-        Some(Cmd::Notify { summary, body }) => exit_code(notify(&summary, &body)),
-        cmd => exit_code(Paths::from_env().and_then(|p| run(&p, cmd))),
-    }
+    let cmd = Cli::parse_from(&args).cmd;
+    exit_code(Paths::from_env().and_then(|p| run(&p, cmd)))
 }
 
 fn exit_code(result: Result<()>) -> i32 {
@@ -407,7 +391,6 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
         Some(Cmd::Daemon {
             action: Some(action),
         }) => daemon(paths, action),
-        Some(Cmd::Notify { summary, body }) => notify(&summary, &body),
         Some(Cmd::Repair(RepairAction::Doctor)) => doctor::run(paths),
         Some(Cmd::Repair(RepairAction::Attach {
             agent,
@@ -582,17 +565,6 @@ mod tests {
     }
 
     #[test]
-    fn notification_helper_stays_parseable_but_hidden() {
-        let cli =
-            Cli::try_parse_from(["demi", "__notify", "Worker finished", "Task complete"]).unwrap();
-        assert!(
-            matches!(cli.cmd, Some(Cmd::Notify { summary, body }) if summary == "Worker finished" && body == "Task complete")
-        );
-        let help = Cli::command().render_help().to_string();
-        assert!(!help.contains("__notify"), "{help}");
-    }
-
-    #[test]
     fn public_cli_has_exact_leaves_with_parseable_help() {
         use std::collections::BTreeSet;
         fn leaves(command: &clap::Command, prefix: &str, names: &mut BTreeSet<String>) {
@@ -675,7 +647,7 @@ mod tests {
         assert!(short.contains("With no command, opens the interactive TUI."));
         assert!(short.contains("-h, --help") && short.contains("-V, --version"));
         assert!(short.contains("Preview a cache prune; deletion requires --apply"));
-        assert!(short.contains("Check paths, runtime executables, and an existing daemon"));
+        assert!(short.contains("Check paths, executables, the foreground terminal"));
 
         let (_, rest) = short.split_once("Commands:\n").unwrap();
         let (tree, _) = rest.split_once("\n\nOptions:\n").unwrap();

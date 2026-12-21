@@ -1,6 +1,7 @@
 //! Owner-only creation of a workspace-free project lead. It enters the
 //! ordinary admission FIFO with its own writer and no workspace placement.
 use super::*;
+use crate::attachments::{Hub, ProjectOpeningFiles};
 use crate::registry::TxError;
 use crate::workspace::{BoardStore, ProjectRepository};
 use demi_protocol::agent::{McpSel, SpawnSpec};
@@ -73,8 +74,13 @@ impl Daemon {
                 return Ok(receipt);
             }
             self.require_open().map_err(TxError::Refused)?;
-            self.validate_lightweight_opening(&p.text)
+            self.validate_lightweight_opening(&p.text, p.files.is_some())
                 .map_err(TxError::Refused)?;
+            if let Some(files) = &p.files
+                && (files.draft.id != p.director_id || files.draft.authority.is_some())
+            {
+                return Err("Files belong to another project draft".into());
+            }
             if p.model.is_some() || p.thinking.is_some() {
                 self.cfg
                     .harness
@@ -107,82 +113,102 @@ impl Daemon {
             let _gate = self.admission.lock().unwrap();
             self.require_open().map_err(TxError::Refused)?;
             self.check_planning_parent().map_err(TxError::Refused)?;
-            let id = AgentId(ulid());
-            let parent = self.cfg.paths.agent_dir(&id);
-            match parent.symlink_metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("check planning directory: {error}").into()),
-                Ok(_) => return Err("the new planning directory is already in use".into()),
+            // File-bearing submissions use the private cache slot reserved for
+            // this draft. The same transaction publishes both the lead and
+            // its opening; a refused insert never gives a writer the slot.
+            match &p.files {
+                Some(files) => Hub::create_project(self, files, |opening| {
+                    self.insert_new_project(&p, repository.as_ref(), Some(opening))
+                })?,
+                None => self.insert_new_project(&p, repository.as_ref(), None)?,
             }
-            let cwd = parent.join("planning");
-            let model = self.cfg.defaults.model.clone();
-            let thinking = self.cfg.defaults.thinking.clone();
-            let harness = self.cfg.harness.id();
-            let parent_id = Some(p.director_id.clone());
-            let spec = SpawnSpec {
-                // This is owner input, not a dispatch task to reconstruct at
-                // launch zero. Unsent input is kept by the ordinary queue.
-                task: None,
-                name: None,
-                role: Role::Worker,
-                parent_id: parent_id.clone(),
-                origin: Some(Origin::Human),
-                harness: Some(harness.clone()),
-                model: model.clone(),
-                thinking,
-                tools: self
-                    .cfg
-                    .defaults
-                    .tools
-                    .as_ref()
-                    .map(|tools| tools.join(",")),
-                cwd: cwd.clone(),
-                workspace: None,
-                mcp: Some(self.cfg.defaults.mcp.clone().unwrap_or(McpSel::Inherit)),
-                env: Default::default(),
-                limits: None,
-                no_queue: false,
-            };
-            let mut rec = AgentRecord {
-                session_ref: self.cfg.harness.new_session(&id),
-                id,
-                name: String::new(),
-                role: Role::Worker,
-                parent_id,
-                depth: 1,
-                harness,
-                model,
-                cwd,
-                workspace_id: None,
-                lifecycle: Lifecycle::Queued,
-                run_status: RunStatus::Starting,
-                last_status_before_interrupt: None,
-                usage: None,
-                stop_intent: None,
-                spec,
-                created_at: now(),
-            };
-            let intent = LaunchIntent {
-                prompt: Some(Prompt {
-                    text: p.text.clone(),
-                    mode: SendMode::Auto,
-                    origin: Origin::Human,
-                }),
-                followups: Vec::new(),
-            };
-            self.reg.insert_lightweight_project(
-                &p,
-                &mut rec,
-                &intent,
-                self.cfg.limits.current().max_depth,
-                repository.as_ref(),
-            )?
         };
         if inserted {
             self.publish_row(&created.lead_id);
             self.drain_queue();
         }
         Ok(created)
+    }
+
+    fn insert_new_project(
+        &self,
+        p: &ProjectCreateParams,
+        repository: Option<&ProjectRepository>,
+        files: Option<ProjectOpeningFiles>,
+    ) -> std::result::Result<(ProjectCreated, bool), TxError> {
+        let id = files
+            .as_ref()
+            .map_or_else(|| AgentId(ulid()), |f| f.lead_id.clone());
+        let parent = self.cfg.paths.agent_dir(&id);
+        match parent.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("check planning directory: {error}").into()),
+            Ok(_) => return Err("the new planning directory is already in use".into()),
+        }
+        let cwd = parent.join("planning");
+        let model = self.cfg.defaults.model.clone();
+        let thinking = self.cfg.defaults.thinking.clone();
+        let harness = self.cfg.harness.id();
+        let parent_id = Some(p.director_id.clone());
+        let spec = SpawnSpec {
+            // This is owner input, not a dispatch task to reconstruct at
+            // launch zero. Unsent input is kept by the ordinary queue.
+            task: None,
+            name: None,
+            role: Role::Worker,
+            parent_id: parent_id.clone(),
+            origin: Some(Origin::Human),
+            harness: Some(harness.clone()),
+            model: model.clone(),
+            thinking,
+            tools: self
+                .cfg
+                .defaults
+                .tools
+                .as_ref()
+                .map(|tools| tools.join(",")),
+            cwd: cwd.clone(),
+            workspace: None,
+            mcp: Some(self.cfg.defaults.mcp.clone().unwrap_or(McpSel::Inherit)),
+            env: Default::default(),
+            limits: None,
+            no_queue: false,
+        };
+        let mut rec = AgentRecord {
+            session_ref: self.cfg.harness.new_session(&id),
+            id,
+            name: String::new(),
+            role: Role::Worker,
+            parent_id,
+            depth: 1,
+            harness,
+            model,
+            cwd,
+            workspace_id: None,
+            lifecycle: Lifecycle::Queued,
+            run_status: RunStatus::Starting,
+            last_status_before_interrupt: None,
+            usage: None,
+            stop_intent: None,
+            spec,
+            created_at: now(),
+        };
+        let intent = LaunchIntent {
+            prompt: Some(Prompt {
+                text: p.text.clone(),
+                files: files.map(Box::new),
+                mode: SendMode::Auto,
+                origin: Origin::Human,
+            }),
+            followups: Vec::new(),
+        };
+        self.reg.insert_lightweight_project(
+            p,
+            &mut rec,
+            &intent,
+            self.cfg.limits.current().max_depth,
+            repository,
+        )
     }
 
     async fn verify_project_repository(&self, requested: &str) -> Result<ProjectRepository> {
@@ -301,12 +327,14 @@ impl Daemon {
         Ok(())
     }
 
-    fn validate_lightweight_opening(&self, text: &str) -> Result<()> {
+    fn validate_lightweight_opening(&self, text: &str, has_files: bool) -> Result<()> {
         if !self.cfg.harness.supports_lightweight() {
             return Err("the configured harness cannot start a workspace-free project".into());
         }
         let trimmed = text.trim();
-        if trimmed.is_empty() || text.len() > demi_protocol::topics::MAX_TOPIC_TEXT_BYTES {
+        if (trimmed.is_empty() && !has_files)
+            || text.len() > demi_protocol::topics::MAX_TOPIC_TEXT_BYTES
+        {
             return Err("start a project with a nonblank prompt of at most 64 KiB".into());
         }
         // There is no addressed writer or verified command catalogue before

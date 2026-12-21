@@ -125,6 +125,7 @@ mod tests {
         assert!(!eligible());
         d.reg.set_status(&child.id, RunStatus::Idle).unwrap();
         let prompt = Prompt {
+            files: None,
             text: "later".into(),
             mode: SendMode::FollowUp,
             origin: Origin::Agent,

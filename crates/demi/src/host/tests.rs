@@ -119,7 +119,12 @@ fn project_repository_transport_never_downgrades_a_bound_create() {
     std::fs::create_dir(&paths.runtime).unwrap();
     let listener = UnixListener::bind(paths.socket()).unwrap();
     let peer = std::thread::spawn(move || {
-        for (advertised, expected) in [(false, None), (false, Some(false)), (true, Some(true))] {
+        for (advertised, expected) in [
+            (false, None), // a bound operation cannot be downgraded
+            (false, None), // chat files alone cannot support project files
+            (false, Some(false)),
+            (true, Some(true)),
+        ] {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -129,7 +134,12 @@ fn project_repository_transport_never_downgrades_a_bound_create() {
             assert!(reader.read_line(&mut line).unwrap() > 0);
             let hello: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(hello["method"], "hello");
-            let mut capabilities = vec![AUTHORITY_CAPABILITY, LIGHTWEIGHT_PROJECTS_CAPABILITY];
+            let mut capabilities = vec![
+                AUTHORITY_CAPABILITY,
+                LIGHTWEIGHT_PROJECTS_CAPABILITY,
+                demi_protocol::attachment::CAPABILITY,
+                "attachments.generation.fixture",
+            ];
             if advertised {
                 capabilities.push(PROJECT_REPOSITORY_CAPABILITY);
             }
@@ -165,6 +175,7 @@ fn project_repository_transport_never_downgrades_a_bound_create() {
     });
     let transport = TuiReceiptTransport(paths);
     let bound = ProjectCreateParams {
+        files: None,
         director_id: "root".into(),
         operation_id: "op".into(),
         text: "Discuss it".into(),
@@ -180,6 +191,22 @@ fn project_repository_transport_never_downgrades_a_bound_create() {
         repository: None,
         ..bound.clone()
     };
+    let with_files = ProjectCreateParams {
+        files: Some(demi_protocol::attachment::ProjectAttachments {
+            draft: AttachmentDraft {
+                id: unbound.director_id.clone(),
+                draft_id: "local".into(),
+                cache_generation: "fixture".into(),
+                authority: None,
+            },
+            attachments: vec!["file".into()],
+        }),
+        ..unbound.clone()
+    };
+    assert!(matches!(
+        transport.project_create(with_files),
+        Err(OperationError::NotAttempted(reason)) if reason.contains("files in New project")
+    ));
     assert_eq!(transport.project_create(unbound).unwrap().lead_id.0, "lead");
     assert_eq!(transport.project_create(bound).unwrap().lead_id.0, "lead");
     peer.join().unwrap();
@@ -505,7 +532,7 @@ fn old_daemon_boards_capability_is_not_an_empty_board() {
 }
 
 #[test]
-fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
+fn typed_host_reconnects_without_sending_selection_or_replaying_a_refusal() {
     let tmp = socket_test_dir();
     let paths = Paths {
         runtime: tmp.path().join("rt"),
@@ -522,7 +549,7 @@ fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            for method in ["hello", "tui.presence", "agents.configure"] {
+            for method in ["hello", "agents.configure"] {
                 let mut line = String::new();
                 assert!(reader.read_line(&mut line).unwrap() > 0);
                 let request: Value = serde_json::from_str(&line).unwrap();
@@ -530,17 +557,10 @@ fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
                 let mut response = json!({"jsonrpc":"2.0", "id":request["id"]});
                 response["result"] = match method {
                     "hello" => {
-                        assert_eq!(request["params"]["client"], "tui");
-                        assert!(request["params"]["desktopEnvironment"].is_object());
+                        assert_eq!(request["params"]["client"], "terminal_tui");
+                        assert!(request["params"].get("desktopEnvironment").is_none());
                         assert!(request["params"].get("agentId").is_none());
                         json!({"daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION})
-                    }
-                    "tui.presence" => {
-                        assert_eq!(
-                            request["params"],
-                            json!({"visible":true,"focusedAgentId":"AAA"})
-                        );
-                        json!({})
                     }
                     "agents.configure" => {
                         assert_eq!(
@@ -563,10 +583,6 @@ fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
         }
     });
     let mut host = TuiHost::new(paths);
-    host.presence = Some(TuiPresenceParams {
-        visible: true,
-        focused_agent_id: Some(AgentId::from("AAA")),
-    });
     assert_eq!(
         host.configure(&AgentId::from("AAA"), None, Some("low".into()), Some(0))
             .unwrap_err(),

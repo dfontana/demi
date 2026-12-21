@@ -149,7 +149,15 @@ impl Stdio {
     }
 
     pub fn check_input(&self, lines: &[String]) -> std::result::Result<(), InputError> {
-        self.check_capacity(lines.len(), self.validate_input(lines)?)
+        let bytes = self.validate_input(lines)?;
+        // A new read behind an admission barrier must also fit alongside
+        // every frame already waiting for the pipe.
+        let count = lines.len() + self.staged.len();
+        if count > INPUT_LINES {
+            return Err(InputError::Full);
+        }
+        let staged_bytes: usize = self.staged.iter().map(|input| input.line.len() + 1).sum();
+        self.check_capacity(count, bytes + staged_bytes)
     }
 
     pub fn stage_input(
@@ -205,6 +213,10 @@ impl Stdio {
             self.staged_waiting = None;
             self.close_drained_input();
         }
+    }
+
+    pub fn staged_barrier(&self) -> Option<&str> {
+        self.staged_waiting.as_deref()
     }
 
     pub fn has_staged_input(&self) -> bool {
