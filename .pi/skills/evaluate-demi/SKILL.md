@@ -8,8 +8,8 @@ description: Judge Demi workflow evidence against the owner's intent and UX guid
 Read the request, [UX guidance](../../../docs/UX.md) and the evidence from
 [experience-demi](../experience-demi/SKILL.md). Start from what the owner can
 see and do. Use implementation details to investigate a finding afterward.
-For review-only work, report findings inline without editing or publishing
-unless explicitly requested.
+For an internal critique, report findings inline without editing or publishing.
+For an owner-facing review artifact, publish it without waiting for approval.
 
 ## Decide what needs another pass
 
@@ -41,9 +41,9 @@ Follow [Review artifacts](../../../docs/guide.md#review-artifacts).
 When available, stage only reviewed, sanitized files under
 `$DEMI_ARTIFACT_STAGE/<key>/`. For a single Markdown page call
 `artifact_publish({key, title, entry: "index.md", files: ["index.md"]})`.
-Check the receipt before sharing the link. Have the same creator reuse the
-key on revisions. Include both sides of a comparison in the current bundle
-because publication replaces the previous version.
+Check the receipt before sharing the link. When comments call for changes,
+have the same creator revise and republish with the same key. Include both
+sides of a comparison because publication replaces the previous bundle.
 
 If hosting or the tool is unavailable, give the review inline and state the
 limitation. Do not change daemon settings. Apply feedback the owner sends,

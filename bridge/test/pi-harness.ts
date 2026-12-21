@@ -28,6 +28,7 @@ export class JourneyPeer {
   private readonly sockets = new Set<Socket>();
   private readonly bridges = new Set<Socket>();
   private readonly workers = new Map<string, Record<string, unknown>>();
+  private readonly artifactKeys = new Set<string>();
   private readonly server: Server;
   private readonly refusedAcks = new Set<string>();
   private nextWorker = 0;
@@ -146,14 +147,17 @@ export class JourneyPeer {
         if (accepted) this.reply(socket, request, {}); else this.replyError(socket, request, -32001, "journey peer refused this acknowledgement");
         return;
       }
-      case "artifacts.publish":
+      case "artifacts.publish": {
+        const key = String(params.key), created = !this.artifactKeys.has(key);
+        this.artifactKeys.add(key);
         this.reply(socket, request, {
           receipt: {
             creator: "pi-journey-worker", key: params.key, title: params.title, entry: params.entry,
             updated_at_ms: 1, url: "http://127.0.0.1:4873/r/fixture/",
-          }, created: true, warnings: [],
+          }, created, warnings: [],
         });
         return;
+      }
       case "boards.repos": this.reply(socket, request, [{ repoId: "repo:1", repoRoot: "/repo" }]); return;
       case "boards.repoThreads": this.reply(socket, request, { items: [], next: null }); return;
       case "boards.thread": this.reply(socket, request, unsafeThread()); return;
@@ -168,6 +172,7 @@ export class JourneyPeer {
 
   private row(id: string, name = id === "pi-journey-director" ? "Demi" : id, cwd?: unknown): Record<string, unknown> {
     return this.workers.get(id) ?? { id, name, role: id === "pi-journey-director" ? "director" : "worker", harness: "pi",
+      ...(id === "pi-journey-worker" ? { parentId: "pi-journey-director" } : {}),
       lifecycle: { state: "running" }, status: "idle", openRequests: 0, ...(cwd === undefined ? {} : { cwd }) };
   }
 

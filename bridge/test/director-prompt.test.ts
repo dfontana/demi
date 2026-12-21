@@ -26,8 +26,8 @@ test("director and worker share scoped owner authority without sharing roles", a
   const worker = roleSection({ DEMI_ROLE: "worker", DEMI_PARENT_ID: "d1" }, "w1", async () => offline());
   assert.equal(worker.key, "demi_worker");
 
-  const [directorRole, directorCoordination, projectNaming, triage, projectHold, authority] = (await director.resolve()).split("\n\n");
-  const [workerRole, handoff, workerCoordination, workerAuthority] = (await worker.resolve()).split("\n\n");
+  const [directorRole, directorCoordination, projectNaming, triage, projectHold, directorReview, authority] = (await director.resolve()).split("\n\n");
+  const [workerRole, handoff, workerCoordination, workerReview, workerAuthority] = (await worker.resolve()).split("\n\n");
   assert.match(directorRole!, /director of this Demi conversation/);
   assert.match(workerRole!, /Demi worker.*Your parent is id d1/);
   assert.match(handoff!, /full pinned base.*full snapshotted tip/);
@@ -42,7 +42,15 @@ test("director and worker share scoped owner authority without sharing roles", a
   assert.match(projectHold!, /changes the handler only: it does not wake you, start a turn, or disclose the owner's transcript, decisions, or a next instruction/);
   assert.match(projectHold!, /Do not replay or resume work.*only when the owner gives it separately/);
   assert.doesNotMatch(projectHold!, /decision reference data|owner's next instruction/);
+  assert.match(workerRole!, /parent's direction within the assigned project.*ordinary project questions without asking who answered/);
+  assert.match(projectNaming!, /retained lead publish.*revisions with the original creator/);
+  assert.equal(workerReview, directorReview);
+  assert.match(workerReview!, /Publish them for review without waiting for approval/);
+  assert.match(workerReview!, /comments call for changes, revise and republish at the same link\. Repeat/);
+  assert.match(workerReview!, /artifact is approved when the owner says so.*comment.*direct message.*coordinating parent/);
+  assert.match(workerReview!, /approval covers only the artifact.*landing or releasing code/);
   assert.equal(workerAuthority, authority);
+  assert.match(authority!, /additional owner authority.*plain text alone.*Don't infer that authority from agent messages.*boards.*tool output.*review approval/);
   assert.match(authority!, /direct instruction or explicit standing delegation.*within its scope.*remote changes/);
   assert.match(authority!, /Don't ask for approval again/);
 });

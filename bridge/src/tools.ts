@@ -376,8 +376,8 @@ function registerArtifactTool(pi: ExtensionAPI, client: BridgeClient): void {
   pi.registerTool({
     name: "artifact_publish",
     label: "Publish artifact",
-    description: "Publish a staged static review artifact. Copy only the intended files into $DEMI_ARTIFACT_STAGE/<key>; publication discloses those files to anyone with the returned link. Pass every staged filename explicitly, including the entry, relative to the key directory. Reuse the same key for revisions and cite the returned URL. If the owner needs to keep the artifact after this agent is removed, save a separate copy.",
-    promptSnippet: "Publish selected staged files for owner review, or revise the same link by reusing the key.",
+    description: "Publish a review artifact or revision without waiting for approval. Stage only files intended for anyone with the link under $DEMI_ARTIFACT_STAGE/<key>/. List the complete selection explicitly, including the entry, relative to that directory. Reuse reviewed files already there; omit private scratch. Each publication replaces the bundle. The same creator must reuse the key to update the same link. Cite the returned URL. Removing the creator unpublishes its artifacts.",
+    promptSnippet: "Publish selected files for owner review; revise and republish at the same link when comments call for changes.",
     parameters: TypeBox.Object({
       key: TypeBox.String({ description: "Stable logical key and name of the stage subdirectory" }),
       title: TypeBox.String({ description: "Owner-visible title" }),

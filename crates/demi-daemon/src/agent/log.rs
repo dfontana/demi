@@ -121,8 +121,8 @@ fn owner_prompt(event: &AgentEvent) -> Option<String> {
         return None;
     };
     let words = owners_words(&text.text);
-    // Artifact feedback shares the durable inbound lane. The reserved
-    // external header can suppress positive owner attribution, never prove
+    // Artifact feedback shares the durable inbound lane. The exact current
+    // or legacy header can suppress positive owner attribution, never prove
     // a sender or authorize an operation.
     (DemiMeta::read(chunk.meta.as_ref()).origin == Some(Origin::Human)
         && !demi_protocol::envelope::has_external_review_header(words))
