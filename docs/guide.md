@@ -45,6 +45,8 @@ Set aside and Set aside list are retired. `Space p s` and `Space p f` are not co
 
 Only consequential actions use a separate review, including Delete, Kill/Interrupt and explicit send/retry. A painted same-letter key such as `q quit TUI` or `r resume` is tapped separately; intervening printable input disarms it. Explicit key-release terminals distinguish a held key from a new tap, but legacy SSH byte streams may not. On those clients pause briefly between repeated acknowledgment or dismissal keys. A settled-turn label is history, not proof of delivery, landing, integration or safe deletion; see the [Desk reference](project-desk/README.md).
 
+Some terminals, including Termius, can send an arrow tap as a repeat without an initial press. Demi treats the first such event as a tap. Hold to navigate; for a second `Alt+↑` queue action, release and tap again or, if the client sends no release, pause for a second first.
+
 ## Owner-led projects
 
 Use **New project** (`Space n` in General or `n` at the Desk top) for an owner-held lead under the exact director. Opening is local; the first request creates a separate session with no workspace or director turn. The new lead's chat is separate from General. It uses the ordinary project lead tools and coordination rules. It can cooperate with workspace-free descendants as well as dispatch to a verified checkout. See the [README walkthrough](../README.md#owner-led-projects) for launch choices and repository binding.
@@ -66,6 +68,8 @@ The exact director/topic address stays with its project. Native session actions 
 ## Project reports
 
 At successful settlement, a direct project lead can contribute its latest report only when the final answer starts with exactly `Outcome: complete`, `Outcome: chat` or `Outcome: blocked`, followed by a nonblank body. Only a verified `complete` report appears in **Updates**; chat, blocked, missing and unverifiable outcomes do not. The verified first line is hidden in the lead’s **Quiet** chat and report excerpts. It remains in **All/raw**, Pi's original transcript and delivered text, so it may appear in a General mail preview. Updates shows one latest unacknowledged report per project, not ordinary activity. From the list, `Space p l` opens the selected lead without acknowledgment. In chat, `Space v` switches between Quiet and All; `Space u` opens Updates again. Open a report to its visible detail; `a` acknowledges only that exact visible detail and advances. `l Lead & ack` or clicking the available **Lead & ack** opens that exact lead chat and acknowledges only after navigation succeeds. If the detail is loading, unavailable or already covered, `l Lead` navigates without acknowledgment. A frozen detail keeps its original Turn N, never a newer replacement. No bulk action is available. A checkpoint is not chat-read state or a delivery receipt.
+
+Tool use alone does not disqualify a report. Pi startup, extension status lines and saved extension data need not interrupt verification. A steer can count as part of the same run only if Demi verifies its consumption and a fresh answer follows. Queued work still pending, ambiguous input or a change of handler can prevent a report even when the chat looks complete.
 
 A compatible headless Pi bridge can ask for one formatting correction before settlement when the outcome is missing or invalid and the run is attributable. Pi 1.10 documents `agent_before_settle` as a last actionable hook that can add context and request a continuation, not veto settlement. Pi may suppress that continuation on abort, errors remain hard exits, and the correction cannot force a valid answer or prove the work correct. Older or unsupported Pi/bridge combinations and interactive Attach without the required evidence do not guess or run a post-settlement correction. If the Desk shows **Report missing**, inspect the exact lead chat and use ordinary Send for a fresh wrap-up; Demi does not wake, retry or replay the task. See the [architecture contract](architecture.md#project-reports-and-before-settle-limits).
 
@@ -193,9 +197,9 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 
 Upgrade the daemon, CLI/TUI and embedded Pi bridge as a matching runtime. A client-only update does not replace a running daemon or a bridge already loaded by Pi. Restart the daemon before using session actions such as `/model`, `/thinking`, `/compact`, Copy or Export. An older daemon can accept the connection without enforcing the new checks that the conversation is still the one you selected. Back up before a state transition, keep durable state separate from disposable caches, and never edit a registry version marker or strip its ledger rows to make an older binary start.
 
-**Upgrading to v0.1.4:** Live handoffs require the matching updated CLI/TUI, daemon and Pi bridge. Restart the daemon and relaunch Pi writers to load the updated bridge before handing back live work. Updates shows only verified complete lead reports; existing cutoffs remain, but earlier replies are not backfilled. Inbox still holds decisions. See [Project reports](#project-reports) for the Pi requirements and what to do if a report is missing.
+**Upgrading to v0.1.5:** Let active work finish, restart the daemon and relaunch Pi writers with the matching bridge. The [project report](#project-reports) fixes apply to new runs only. Updates keeps existing cutoffs and does not backfill earlier replies. There is no new registry version since v0.1.4.
 
-Private Attach history protection is not retroactive. A session that finished Attach before this upgrade may have no record of its audience. Keep the project owner-held if that history must remain private. Use a separate clean project for shared work rather than handing back that conversation.
+**Coming from before v0.1.4?** Private Attach history protection is not retroactive. A session that finished Attach before v0.1.4 may have no record of its audience. Keep the project owner-held if that history must remain private. Use a separate clean project for shared work rather than handing back that conversation.
 
 **Coming from before v0.1.3?** Review existing **New project** leads before relaunching or attaching. They use ordinary Pi tools and extensions instead of the previous planning-only restrictions. New leads record `[defaults].tools` at creation; changing this setting does not retroactively restrict older leads. A lead without a saved MCP choice uses the configured default. Review the Pi launcher’s explicit restrictions before resuming work.
 
@@ -251,8 +255,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.4 -r main@origin
-   jj git push --remote origin --tag v0.1.4
+   jj tag set v0.1.5 -r main@origin
+   jj git push --remote origin --tag v0.1.5
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -262,7 +266,7 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-unknown-linux-gnu.tar.gz`
    - `demi-aarch64-apple-darwin.tar.gz`
 
-   Smoke-test that public version, e.g. `mise exec github:dfontana/demi@0.1.4 -- demi --version` → `demi 0.1.4`.
+   Smoke-test that public version, e.g. `mise exec github:dfontana/demi@0.1.5 -- demi --version` → `demi 0.1.5`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 

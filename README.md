@@ -4,7 +4,7 @@
 
 ## Install and start
 
-**Upgrading to v0.1.4?** Read [Upgrade and rollback](docs/guide.md#upgrade-and-rollback) before switching. Back up before using live handoffs or owner-held Attach: older daemons cannot open Registry 9.
+**Upgrading to v0.1.5?** Read [Upgrade and rollback](docs/guide.md#upgrade-and-rollback) before switching. Back up before using live handoffs or owner-held Attach: older daemons cannot open Registry 9.
 
 Put Pi on `PATH`, along with [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach.
 
