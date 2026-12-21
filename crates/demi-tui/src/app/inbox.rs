@@ -664,7 +664,12 @@ impl App {
         }
     }
 
-    pub(super) fn inbox_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
+    pub(super) fn inbox_key(
+        &mut self,
+        key: KeyEvent,
+        worker: Option<&Worker>,
+        inferred_arrow: bool,
+    ) {
         if matches!(key.code, CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab)
             && self.shared_key(key)
         {
@@ -677,7 +682,13 @@ impl App {
         if !self.inbox.detail_open {
             self.inbox_list_key(key);
         } else {
+            // An inferred arrow tap can navigate, even to another request,
+            // but isn't evidence that the Enter used to open it was released.
+            let review_enter = self.inbox.forms.last_review_enter;
             self.inbox_detail_key(key, worker);
+            if inferred_arrow {
+                self.inbox.forms.last_review_enter = review_enter;
+            }
         }
     }
 

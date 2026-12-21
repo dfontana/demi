@@ -494,6 +494,29 @@ fn inbox_owns_every_row_and_confirmed_receipt_keeps_chat_draft_private() {
 }
 
 #[test]
+fn inferred_arrow_taps_do_not_release_the_enter_that_opened_a_request() {
+    use CrosstermKeyCode::{Down, Right};
+    for (arrow, modifiers, request) in [
+        (Down, KeyModifiers::NONE, "A"),
+        (Right, KeyModifiers::ALT, "B"),
+    ] {
+        let mut app = app();
+        app.inbox.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
+        app.open_inbox();
+        app.key(enter());
+        app.key(KeyEvent::new_with_kind(
+            arrow,
+            modifiers,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(app.inbox_detail_id(), Some(&RequestId::from(request)));
+        app.key(enter()); // A legacy CR can be the tail of the first Enter.
+        assert!(app.pending.is_none());
+        assert!(screen(&mut app, 54, 28).contains("Pause or release Enter"));
+    }
+}
+
+#[test]
 fn legacy_enter_burst_extends_the_review_gap_and_release_allows_default() {
     let mut app = app();
     app.inbox.requests = vec![request("exact", "agent-a", json!({"type":"boolean"}))];

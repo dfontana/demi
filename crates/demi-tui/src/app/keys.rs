@@ -48,13 +48,46 @@ impl App {
         self.key_with_worker(key, None)
     }
 
+    // Termius can send only Repeat for a tap. Promote the first report
+    // before routing; let motion repeat, but don't re-arm one-shot actions
+    // on a redraw, focus change or receipt. Without releases we need quiet
+    // since the *last* report, not since the start of a hold.
+    fn normalize_arrow(&mut self, mut key: KeyEvent, now: Instant) -> KeyEvent {
+        use CrosstermKeyCode::{Down, Left, Right, Up};
+        if !matches!(key.code, Up | Down | Left | Right) {
+            return key;
+        }
+        self.arrow_bursts.retain(|(first, last)| {
+            now.saturating_duration_since(*last) < super::inbox::LEGACY_REVIEW_QUIET
+                && (first.code != key.code || key.kind == KeyEventKind::Repeat)
+        });
+        if key.kind == KeyEventKind::Release {
+            return key;
+        }
+        // A real Press owns that arrow even if the modifiers change during
+        // a hold. With only Repeat reports, Left and Alt+Left are distinct.
+        if let Some((_, last)) = self.arrow_bursts.iter_mut().find(|(first, _)| {
+            first.code == key.code
+                && (first.kind == KeyEventKind::Press || first.modifiers == key.modifiers)
+        }) {
+            *last = now;
+        } else {
+            self.arrow_bursts.push((key, now));
+            key.kind = KeyEventKind::Press;
+        }
+        key
+    }
+
     pub(super) fn key_with_worker(
         &mut self,
         key: KeyEvent,
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
+        let now = Instant::now();
+        let original_kind = key.kind;
+        let key = self.normalize_arrow(key, now);
         let owner = self.input_owner();
-        let held_enter = self.artifacts.enter_held(key, Instant::now());
+        let held_enter = self.artifacts.enter_held(key, now);
         if held_enter && self.artifacts.fence_enter_after_unpublish {
             // A byte-only terminal can repeat Enter as a fresh-looking press.
             // Never let the tail of confirmation copy the next link or reach chat.
@@ -164,7 +197,7 @@ impl App {
                 }
             }
             InputOwner::Leader => return self.leader_key(key),
-            InputOwner::Pane => self.pane_key(key, worker),
+            InputOwner::Pane => self.pane_key(key, worker, original_kind != key.kind),
             InputOwner::Confirmation => unreachable!(),
         }
         if review_enter
@@ -190,7 +223,7 @@ impl App {
         }
     }
 
-    fn pane_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
+    fn pane_key(&mut self, key: KeyEvent, worker: Option<&Worker>, inferred_arrow: bool) {
         if self.try_open_leader(key) {
             return;
         }
@@ -212,7 +245,7 @@ impl App {
             return;
         }
         match focus {
-            Focus::Inbox => self.inbox_key(key, worker),
+            Focus::Inbox => self.inbox_key(key, worker, inferred_arrow),
             Focus::Input => self.input_key(key, worker),
             Focus::Board => self.board_key(key),
             Focus::Artifacts => self.artifacts_key(key),
@@ -500,12 +533,17 @@ impl App {
             && key.code == CrosstermKeyCode::Up
             && !matches!(self.focus, Focus::Inbox | Focus::Board)
         {
+            // Consume the burst tail even after a receipt or target change:
+            // it isn't another take-back and must not reach the editor.
+            if key.kind != KeyEventKind::Press {
+                return true;
+            }
             if self.topic_id().is_some() {
                 self.notice(Severity::Info, "Review the director’s queue in General");
                 return true;
             }
             if let Some(id) = self.selected.clone()
-                && self.route_recover_held(&id, key.kind == KeyEventKind::Press)
+                && self.route_recover_held(&id)
             {
                 return true;
             }

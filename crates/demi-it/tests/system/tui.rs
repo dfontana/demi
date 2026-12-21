@@ -1994,6 +1994,34 @@ fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
 }
 
 #[test]
+fn repeat_only_arrows_move_between_inbox_drafts_without_answering() {
+    let (world, peer, mut terminal) = adversarial_world("inbox", 28, 54);
+    terminal.send(b"iCHAT\x1b[27u\x1b[27u i");
+    wait_shown(&mut terminal, "Enter review");
+    terminal.send(b"\x1b[1;1:2B");
+    terminal.wait_for("Down highlights B", WAIT, |t| desk_selected(t, "w2"));
+    terminal.send(b"\x1b[1;1:2A\r");
+    wait_shown(&mut terminal, "default-A");
+    terminal.send(b"!\x1b[1;3:3C\x1b[1;3:2C\x1b[1;3:2C");
+    wait_shown(&mut terminal, "default-B");
+    terminal.send(b"X\x1b[1;1:2D-\x1b[1;1:2CY");
+    wait_shown(&mut terminal, "default-B-XY");
+    terminal.send(b"\x1b[1;3:2D");
+    wait_shown(&mut terminal, "default-A!");
+    // No releases: after a second of quiet a second Alt+Left tap
+    // wraps back to B. Neither the first burst nor this tap answers.
+    terminal.collect(Duration::from_millis(1100));
+    terminal.send(b"\x1b[1;3:2D");
+    wait_shown(&mut terminal, "default-B-XY");
+    terminal.send(b"\x1b[27u\x1b[27u\x1b[27u");
+    terminal.wait_for("return to unsent chat", WAIT, |t| {
+        t.shown("CHAT") && addressed(t, "w1")
+    });
+    assert!(peer.responses().is_empty() && peer.sent().is_empty());
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
 fn inbox_pending_editor_command_gets_question_mark_before_help() {
     let (world, peer, mut terminal) = adversarial_world("inbox-help", 28, 110);
     terminal.key(b" i");
@@ -4201,6 +4229,205 @@ fn tui_takes_back_the_compaction_queue_without_touching_native_input() {
         !journal.contains("take back this text") && !journal.contains("\"type\":\"clear_queue\"")
     );
     tui.expect_signal_exit(Signal::SIGTERM);
+}
+
+// CSI 1;<modifiers>:<event>A. Some terminals omit the initial Press.
+const ALT_UP_HELD: &[u8] = b"\x1b[1;3:1A\x1b[1;3:2A\x1b[1;3:2A\x1b[1;3:3A";
+const ALT_UP_REPEATS: &[u8] = b"\x1b[1;3:2A\x1b[1;3:2A";
+const ALT_UP_CASES: [(&str, &str, &[u8]); 4] = [
+    ("INSERT", "press then repeat", ALT_UP_HELD),
+    ("NORMAL", "press then repeat", ALT_UP_HELD),
+    ("INSERT", "repeat only", ALT_UP_REPEATS),
+    ("NORMAL", "repeat only", ALT_UP_REPEATS),
+];
+
+fn alt_up_negative_control(tui: &mut TuiPty, mode: &str) {
+    let in_mode = |t: &TuiPty| t.footer().split_whitespace().next() == Some(mode);
+    tui.send(b"iLocal draft");
+    if mode == "NORMAL" {
+        tui.send(b"\x1b[27u");
+    }
+    tui.wait_for("draft in the requested mode", WAIT, |t| {
+        in_mode(t)
+            && t.screen_rows()
+                .iter()
+                .any(|r| r.trim_end() == "Local draft")
+    });
+    // Standalone release, extra modifier, then a real hold with Ctrl
+    // released before Up. None is a fresh Alt+Up.
+    tui.send(b"\x1b[1;3:3A\x1b[1;7:2A\x1b[1;7:3A\x1b[1;7:1A\x1b[1;3:2A\x1b[1;1:3A");
+    // A subsequent visible edit fences the prior PTY input, not just its write.
+    tui.send(if mode == "NORMAL" {
+        b"\x1b[Fa!\x1b[27u"
+    } else {
+        b"\x1b[F!"
+    });
+    tui.wait_for(
+        "draft stays editable after the negative controls",
+        WAIT,
+        |t| {
+            in_mode(t)
+                && t.screen_rows()
+                    .iter()
+                    .any(|r| r.trim_end() == "Local draft!")
+        },
+    );
+}
+
+fn restored_above_draft(tui: &TuiPty, text: &str) -> bool {
+    tui.screen_rows().windows(3).any(|rows| {
+        rows.iter()
+            .map(|row| row.trim_end())
+            .eq([text, "", "Local draft!"])
+    })
+}
+
+#[test]
+fn tui_alt_up_repeat_takes_back_running_native_steer() {
+    const STEER: &str = "Owner steer still queued";
+    const HINT: &str = "alt+↑ to edit your queued messages";
+    for (mode, case, input) in ALT_UP_CASES {
+        let mut world = World::for_tui();
+        let gate = world.pi_gate("keep the director's current turn running");
+        let mut turn = common::pi_text_exchange("Start a long turn", "Long turn completed");
+        turn["emit"]
+            .as_array_mut()
+            .unwrap()
+            .insert(3, json!({"wait":gate.path()}));
+        world.expect_case("director", vec![
+            turn,
+            json!({"expect":{"type":"prompt","message":STEER,"streamingBehavior":"steer"},"emit":[
+                {"record":{"type":"queue_update","steering":[STEER],"followUp":[]}},
+                {"reply":{"success":true,"data":{"disposition":"queued"}}}
+            ]}),
+            json!({"expect":{"type":"clear_queue"},"emit":[
+                {"record":{"type":"queue_update","steering":[],"followUp":[]}},
+                {"reply":{"success":true,"data":{"steering":[STEER],"followUp":[]}}}
+            ]}),
+        ]);
+        world.start_daemon(&[]);
+        let mut owner = world.client();
+        let director = common::ensure_director(&mut owner);
+        owner.ok(
+            "agents.send",
+            json!({"id":director,"text":"Start a long turn"}),
+        );
+        let release = gate.wait_for_peer();
+        owner.until(&director, "director working", |r| r["status"] == "thinking");
+        owner.ok(
+            "agents.send",
+            json!({"id":director,"text":STEER,"mode":"steer"}),
+        );
+        let queued = owner.until(&director, "owner's native steering identified", |r| {
+            r["queued"][0]["text"] == STEER && r["queued"][0]["origin"] == "human"
+        })["queued"]
+            .clone();
+        assert_eq!(queued[0]["followUp"], false);
+
+        let journal =
+            || fs::read_to_string(world.agent_dir(&director).join("events.1.log")).unwrap();
+        let mut tui = TuiPty::spawn(&world, 26, 100, &[]);
+        wait_recipient(&mut tui, "director");
+        wait_shown(&mut tui, HINT);
+        alt_up_negative_control(&mut tui, mode);
+        assert!(
+            tui.shown(HINT) && !tui.shown("Taking back"),
+            "{mode}:\n{}",
+            tui.screen()
+        );
+        assert_eq!(owner.row(&director)["queued"], queued);
+        assert!(!journal().contains("\"type\":\"clear_queue\""));
+
+        tui.send(input);
+        tui.wait_for(
+            &format!("{mode} {case}: one confirmed take-back ahead of the newer draft"),
+            WAIT,
+            |t| {
+                !t.shown(HINT)
+                    && restored_above_draft(t, STEER)
+                    && t.shown("1 queued message(s) returned to director's draft")
+            },
+        );
+        assert!(owner.row(&director)["queued"].is_null());
+        assert_eq!(owner.row(&director)["status"], "thinking");
+        release.release();
+        wait_shown(&mut tui, "Long turn completed");
+        assert!(restored_above_draft(&tui, STEER));
+        let journal = journal();
+        assert_eq!(journal.matches("\"type\":\"clear_queue\"").count(), 1);
+        assert_eq!(journal.matches("\"type\":\"prompt\"").count(), 2);
+        assert!(!journal.contains("\"type\":\"abort\""));
+        tui.expect_signal_exit(Signal::SIGTERM);
+    }
+}
+
+#[test]
+fn tui_alt_up_repeat_recovers_dormant_owner_project_input() {
+    const OPENING: &str = "Review the held opening";
+    const HINT: &str = "Held by Demi: 1 · Alt+↑ recover";
+    for (mode, case, input) in ALT_UP_CASES {
+        let mut world = World::for_tui();
+        world.config("[limits]\nmax_running = 1\n");
+        let gate = world.pi_gate("occupy the only worker slot");
+        let mut turn = common::pi_text_exchange("Occupy the slot", "Slot released");
+        turn["emit"]
+            .as_array_mut()
+            .unwrap()
+            .insert(3, json!({"wait":gate.path()}));
+        world.expect_case("worker", vec![turn]);
+        world.start_daemon(&[]);
+        let mut owner = world.client();
+        let director = common::ensure_director(&mut owner);
+        let holder = owner.spawn_named(&world.path("work"), "Occupy the slot", "Slot holder");
+        let release = gate.wait_for_peer();
+        let receipt = owner.ok(
+            "project.create",
+            json!({
+                "directorId":director,"operationId":"01M9TH7A28JVDZ30P89K9R0042","text":OPENING
+            }),
+        );
+        let lead = receipt["leadId"].as_str().unwrap();
+        let name = receipt["name"].as_str().unwrap();
+        assert_eq!(owner.row(lead)["lifecycle"]["state"], "queued");
+        owner.ok("agents.stop", json!({"id":lead,"mode":"park"}));
+        let parked = owner.row(lead);
+        let batch = &parked["heldRecovery"];
+        assert!(batch.is_string());
+        assert_eq!(parked["held"], 1);
+        assert_eq!(parked["projectAuthority"]["handler"], "owner");
+
+        let mut tui = TuiPty::spawn(&world, 26, 100, &[]);
+        wait_recipient(&mut tui, "director");
+        choose_project_chat(&mut tui, name);
+        wait_shown(&mut tui, HINT);
+        alt_up_negative_control(&mut tui, mode);
+        assert!(tui.shown(HINT), "{mode}:\n{}", tui.screen());
+        assert!(!restored_above_draft(&tui, OPENING));
+        assert_eq!(&owner.row(lead)["heldRecovery"], batch);
+
+        tui.send(input);
+        tui.wait_for(
+            &format!("{mode} {case}: held opening recovered ahead of the newer draft"),
+            WAIT,
+            |t| {
+                addressed_to(t, name)
+                    && !t.shown(HINT)
+                    && restored_above_draft(t, OPENING)
+                    && t.shown("1 held message(s) returned")
+            },
+        );
+        release.release();
+        owner.idle(&holder);
+        let recovered = owner.row(lead);
+        assert_eq!(recovered["lifecycle"]["state"], "parked");
+        assert!(recovered["held"].is_null() && recovered["heldRecovery"].is_null());
+        assert_eq!(
+            recovered["lastHeldRecovery"]["expectedHeldRecovery"],
+            *batch
+        );
+        assert!(!world.agent_dir(lead).join("events.1.log").exists());
+        tui.expect_signal_exit(Signal::SIGTERM);
+    }
 }
 
 #[test]

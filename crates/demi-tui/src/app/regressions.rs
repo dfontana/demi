@@ -2218,6 +2218,34 @@ fn inbox_answer_editor_can_replace_a_character_with_space() {
 }
 
 #[test]
+fn repeat_only_arrows_match_press_in_insert_normal_select_and_pending_commands() {
+    use CrosstermKeyCode::{Down, Esc, Left, Right, Up};
+    for normal_prefix in [None, Some(""), Some("v"), Some("g"), Some("r")] {
+        let mut pressed = app();
+        let mut repeated = app();
+        for app in [&mut pressed, &mut repeated] {
+            app.focus = Focus::Input;
+            app.editor = Editor::new("alpha\nbravo\ncharlie");
+            if let Some(prefix) = normal_prefix {
+                app.key(code(Esc));
+                type_text(app, prefix);
+            }
+        }
+        for arrow in [Left, Left, Up, Up, Right, Down] {
+            pressed.key(code(arrow));
+            repeated.key(repeat(arrow));
+            assert_eq!(
+                pressed.editor.cursor_offset(),
+                repeated.editor.cursor_offset()
+            );
+            assert_eq!(pressed.editor.mode(), repeated.editor.mode());
+            assert_eq!(pressed.editor.text(), repeated.editor.text());
+            assert!(repeated.pending.is_none());
+        }
+    }
+}
+
+#[test]
 fn input_navigation_uses_the_rendered_width_and_cursor_row() {
     let mut app = app();
     app.focus = Focus::Input;
@@ -3604,7 +3632,7 @@ fn clipped_root_leader_can_scroll_without_dispatching_or_starting_a_drag() {
         "keyboard scroll works in the opposite direction"
     );
     for _ in 0..20 {
-        app.key(code(CrosstermKeyCode::Down));
+        app.key(repeat(CrosstermKeyCode::Down));
     }
     let end = screen(&mut app, 28, 9);
     assert!(
@@ -9198,6 +9226,54 @@ fn footer_mcp_follows_selection_without_crowding_errors_or_adding_an_editor_row(
 }
 
 #[test]
+fn alt_up_repeat_tails_cannot_take_another_queue_or_escape_a_modal() {
+    use CrosstermKeyCode::{Esc, Up};
+    use KeyEventKind::{Press, Release, Repeat};
+    let alt_up = |kind| KeyEvent::new_with_kind(Up, KeyModifiers::ALT, kind);
+    for first in [Press, Repeat] {
+        let mut app = app();
+        for agent in &mut app.agents {
+            agent.queued.push(QueuedMessage {
+                text: agent.name.clone(),
+                follow_up: false,
+                origin: Some(Origin::Human),
+            });
+        }
+        app.key(KeyEvent::new(Up, KeyModifiers::CONTROL | KeyModifiers::ALT));
+        app.key(alt_up(Repeat)); // Ctrl released while still holding Up.
+        assert!(app.pending.is_none(), "modifier drift is not a tap");
+        app.key(alt_up(Release));
+
+        app.key(key('?'));
+        app.key(alt_up(first));
+        app.key(code(Esc));
+        app.key(alt_up(Repeat));
+        assert!(!app.help && app.pending.is_none());
+
+        app.key(alt_up(Release));
+        assert!(app.pending.is_none());
+        app.key(alt_up(first));
+        let Some(Work::Dequeue(id)) = app.pending.take() else {
+            panic!("expected one {first:?} take-back");
+        };
+        assert_eq!(id, AgentId::from("agent-a"));
+        app.complete(Completion::Dequeued {
+            id,
+            result: Ok(Default::default()),
+        });
+        app.selected = Some("agent-b".into());
+        app.key(alt_up(Repeat));
+        assert!(app.pending.is_none(), "a hold can't follow the new target");
+
+        // An explicit new Press is sufficient even without a Release.
+        app.key(alt_up(Press));
+        assert!(
+            matches!(app.pending, Some(Work::Dequeue(ref id)) if id == &AgentId::from("agent-b"))
+        );
+    }
+}
+
+#[test]
 fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
     let mut app = app();
     app.agents[0].queued = vec![
@@ -9382,10 +9458,23 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none() && !app.popup.slash_chosen);
     assert_eq!(app.editor.text(), "@");
-    app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::CONTROL));
-    assert_eq!(app.popup.slash_index, 0);
-    assert!(!app.popup.slash_chosen);
-    app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::SHIFT));
+    for modifiers in [
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ] {
+        app.key(KeyEvent::new_with_kind(
+            CrosstermKeyCode::Down,
+            modifiers,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(app.popup.slash_index, 0);
+        assert!(!app.popup.slash_chosen);
+    }
+    app.key(KeyEvent::new_with_kind(
+        CrosstermKeyCode::Down,
+        KeyModifiers::SHIFT,
+        KeyEventKind::Repeat,
+    ));
     assert_eq!(app.popup.slash_index, 1);
     assert!(app.popup.slash_chosen);
     app.key(repeat(CrosstermKeyCode::Enter));

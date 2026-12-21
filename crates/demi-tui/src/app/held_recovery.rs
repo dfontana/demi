@@ -258,7 +258,7 @@ impl App {
 
     /// Returns true when this key belongs to the project path, even on drift
     /// or refusal. The caller must not fall through to the native queue path.
-    pub(super) fn route_recover_held(&mut self, id: &AgentId, is_press: bool) -> bool {
+    pub(super) fn route_recover_held(&mut self, id: &AgentId) -> bool {
         // Keep even a painted intent for the previous selection: the new
         // selection is not a license to fall through to its native queue.
         let painted = self.held_recovery.painted.clone();
@@ -268,9 +268,6 @@ impl App {
             .any(|row| &row.id == id && row.held_recovery.is_some());
         if painted.is_none() && !dormant {
             return false;
-        }
-        if !is_press {
-            return true;
         }
         if !self.drain_feed() || painted.is_none() || self.recover_held_evidence(id) != painted {
             self.notice(

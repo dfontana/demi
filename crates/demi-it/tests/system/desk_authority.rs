@@ -145,10 +145,15 @@ fn desk_triangle_toggles_only_the_painted_branch_and_preserves_the_chat() {
             |t: &TuiPty| arrow(t, '▾', LEAD).is_some() && t.shown(WORKER) && t.shown(NESTED);
         let collapsed =
             |t: &TuiPty| arrow(t, '▸', LEAD).is_some() && !t.shown(WORKER) && !t.shown(NESTED);
-        tui.send(b"\x1b[C");
-        tui.wait_for("Right opens the full nested branch", WAIT, expanded);
-        tui.send(b"\x1b[D");
-        tui.wait_for("Left closes the full nested branch", WAIT, collapsed);
+        for (right, left) in [
+            (b"\x1b[C".as_slice(), b"\x1b[D".as_slice()),
+            (b"\x1b[1;1:2C".as_slice(), b"\x1b[1;1:2D".as_slice()),
+        ] {
+            tui.send(right);
+            tui.wait_for("Right opens the full nested branch", WAIT, expanded);
+            tui.send(left);
+            tui.wait_for("Left closes the full nested branch", WAIT, collapsed);
+        }
 
         let (x, y) = arrow(&tui, '▸', LEAD).unwrap();
         tui.key(
