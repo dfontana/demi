@@ -41,7 +41,7 @@ mod project_result;
 mod project_wait;
 use pending::PendingPrompts;
 use project_reply::{ProjectReply, ReplySource};
-use project_report::ProjectReport;
+use project_report::{ProjectReport, ReportPath};
 use project_result::{ProjectOpening, ProjectPrompt, ProjectWitness};
 use project_wait::WaitSources;
 
@@ -573,11 +573,14 @@ impl PiCodec {
                 && !self.run_open
                 && !self.is_busy()
                 && self.pending_prompts.is_empty()
-                && let Some(attempt) = self.project_witness.next_attempt()
-                && let Some(text) = r["message"].as_str()
             {
-                self.project_prompt =
-                    ProjectPrompt::from_input(&self.agent_id, &r, id, text, attempt);
+                self.project_prompt = ProjectPrompt::from_input(
+                    &self.agent_id,
+                    &r,
+                    id,
+                    &self.project_witness,
+                    self.hydrating.is_some(),
+                );
             }
             self.pending_prompts.input(&r, id);
         }
@@ -677,6 +680,9 @@ impl PiCodec {
             &self.agent_id,
             self.project_witness.running_identity(),
         ) {
+            // A terminal report marker cannot belong to a pending opening.
+            self.project_prompt
+                .take_if(|p| p.report_path.reject_exception());
             return;
         }
         self.project_witness
@@ -685,9 +691,19 @@ impl PiCodec {
             .wait_sources
             .marker(r, &self.agent_id, self.project_witness.running())
         {
+            self.project_prompt
+                .take_if(|p| p.report_path.reject_exception());
+            if let Some(report) = &mut self.project_report {
+                report.unverified_waits += 1;
+            }
             return;
         }
         let wait_source = self.wait_sources.observe(r, self.project_witness.running());
+        if wait_source.is_some()
+            && let Some(report) = &mut self.project_report
+        {
+            report.unverified_waits = report.unverified_waits.saturating_sub(1);
+        }
         // A user end is checked after the pending-prompt decoder so the
         // report can require consumption from this exact stream record.
         if !(r["type"] == "agent_settled"
@@ -998,8 +1014,10 @@ impl PiCodec {
                         if self.dialogs.is_empty() {
                             self.project_report = ProjectReport::from_opening(&opening, m);
                         }
-                        self.project_reply =
-                            Some(ProjectReply::from_opening(opening, m, id.clone()));
+                        if opening.report_path != ReportPath::ReportOnly {
+                            self.project_reply =
+                                Some(ProjectReply::from_opening(opening, m, id.clone()));
+                        }
                         sources
                     })
                     .unwrap_or_default();

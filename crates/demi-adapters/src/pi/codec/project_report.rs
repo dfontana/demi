@@ -33,7 +33,80 @@ struct Marker {
     digest: String,
 }
 
+/// Only an ordinary Send can use the extra report evidence. Once used, it
+/// can never establish reply attribution or change the raw fallback result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReportPath {
+    Strict,
+    Ordinary,
+    ReportOnly,
+}
+
+impl ReportPath {
+    // An out-of-place private marker must not be mistaken for ordinary
+    // status traffic. Drop a candidate already using the report exception,
+    // or disallow that exception without changing the strict paths.
+    pub(super) fn reject_exception(&mut self) -> bool {
+        std::mem::replace(self, Self::Strict) == Self::ReportOnly
+    }
+
+    pub(super) fn accept_metadata(&mut self, r: &Value) -> bool {
+        if *self == Self::Strict || !report_metadata(r) {
+            return false;
+        }
+        *self = Self::ReportOnly;
+        true
+    }
+}
+
+// Pi 1.10 session-format: CustomEntry persists opaque extension state;
+// CustomMessageEntry, even with display:false, adds model context instead.
+// RPC setStatus is a fire-and-forget footer update (omission clears it).
+// Private bridge markers are handled before either verifier, never here.
+fn report_metadata(r: &Value) -> bool {
+    let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let extension_key = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            let key = s.trim();
+            !key.is_empty()
+                && !key
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("demi"))
+        })
+    };
+    match r["type"].as_str() {
+        Some("entry_appended") => {
+            let entry = &r["entry"];
+            r.as_object().is_some_and(|obj| obj.len() == 2)
+                && entry["type"] == "custom"
+                && extension_key(&entry["customType"])
+                && nonempty(&entry["id"])
+                && nonempty(&entry["timestamp"])
+                && entry
+                    .get("parentId")
+                    .is_some_and(|v| v.is_null() || nonempty(v))
+                && entry
+                    .as_object()
+                    .is_some_and(|obj| obj.len() == 5 + usize::from(obj.contains_key("data")))
+        }
+        Some("extension_ui_request") => {
+            r["method"] == "setStatus"
+                && nonempty(&r["id"])
+                && extension_key(&r["statusKey"])
+                && r.get("statusText").is_none_or(Value::is_string)
+                && r.as_object()
+                    .is_some_and(|obj| obj.len() == 4 + usize::from(obj.contains_key("statusText")))
+        }
+        _ => false,
+    }
+}
+
 pub(super) struct ProjectReport {
+    path: ReportPath,
+    // Each WaitSources proof consumes exactly one earlier private marker,
+    // with the same tool id and result digest. An unmatched marker must not
+    // become ordinary footer traffic on the new report-only path.
+    pub(super) unverified_waits: usize,
     segment: Segment,
     phase: Phase,
     // Keep resolved ids until outer settlement so they can't be reused by a
@@ -113,6 +186,8 @@ impl ProjectReport {
             return None;
         }
         Some(Self {
+            path: opening.report_path,
+            unverified_waits: 0,
             segment: Segment::Opening {
                 user: fingerprint(message),
                 system: opening.system,
@@ -185,7 +260,8 @@ impl ProjectReport {
                         | Phase::Stream { .. }
                         | Phase::ToolTurn(_)
                 )
-                && let Some((id, text)) = ordinary_steer(r)
+                && r["streamingBehavior"] == "steer"
+                && let Some((id, text)) = ordinary_send(r)
                 && id != report.opening_id
                 && let Entry::Vacant(entry) = report.steers.entry(id.to_owned())
             {
@@ -310,6 +386,7 @@ impl ProjectReport {
             {
                 phase
             }
+            (phase, _) if self.path.accept_metadata(r) => phase,
             (phase, "session_info_changed" | "thinking_level_changed") => phase,
             (phase, "entry_appended")
                 if matches!(
@@ -508,7 +585,10 @@ impl ProjectReport {
         let Phase::Settling(reply, authority) = report.phase else {
             return None;
         };
-        if message_id.as_ref() != Some(&reply.id) || digest(text) != reply.digest {
+        if message_id.as_ref() != Some(&reply.id)
+            || digest(text) != reply.digest
+            || (report.path == ReportPath::ReportOnly && report.unverified_waits != 0)
+        {
             return None;
         }
         match (status?, authority, reply.stop) {
@@ -520,7 +600,9 @@ impl ProjectReport {
             }
             (TurnStatus::Aborted, None, "aborted")
             | (TurnStatus::Error | TurnStatus::RateLimited, None, "error") => {
-                if let Segment::Corrected(Some(original)) = report.segment {
+                if report.path != ReportPath::ReportOnly
+                    && let Segment::Corrected(Some(original)) = report.segment
+                {
                     *message_id = Some(original.id);
                     *text = original.text;
                 }
@@ -583,13 +665,13 @@ impl Segment {
     }
 }
 
-fn ordinary_steer(r: &Value) -> Option<(&str, &str)> {
+pub(super) fn ordinary_send(r: &Value) -> Option<(&str, &str)> {
     let id = r["id"].as_str().filter(|id| !id.is_empty())?;
     let text = r["message"].as_str()?;
     // The shim logs exactly the ordinary Send schema. Don't accept optional
     // or mixed metadata (even null fields), images, or command/expansion input.
     (r["type"] == wire::PROMPT
-        && r["streamingBehavior"] == "steer"
+        && matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp"))
         && !text.trim().is_empty()
         && !text.trim_start().starts_with('/')
         && r.as_object().is_some_and(|fields| fields.len() == 5)

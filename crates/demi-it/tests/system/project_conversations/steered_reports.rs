@@ -31,6 +31,9 @@ fn steer_at_tool(
         record("message_end", &assistant),
         json!({"record":{"type":"tool_execution_start","toolCallId":id,"toolName":"read","args":args}}),
         json!({"wait":gate.path()}),
+        json!({"record":{"type":"entry_appended","entry":{"type":"custom","customType":"todo",
+            "id":format!("todo-{at}"),"parentId":id,"timestamp":"2026-06-01T12:00:00.000Z",
+            "data":{"checked":true}}}}),
         json!({"record":{"type":"tool_execution_end","toolCallId":id,"toolName":"read","isError":false,
             "result":{"content":tool["content"]}}}),
         record("message_start", &tool),
@@ -71,6 +74,17 @@ fn run_steered(
     ];
     let mut opening = director_exchange(&input, output, Some(u64::from(turn)));
     let records = opening["emit"].as_array_mut().unwrap();
+    if turn == 1 {
+        // The shim can journal the first Send before Pi's startup output.
+        records.splice(
+            0..0,
+            [
+                json!({"record":project_witness("ready", 0)}),
+                json!({"record":{"type":"extension_ui_request","method":"setStatus",
+                "id":"footer","statusKey":"tools","statusText":"Ready"}}),
+            ],
+        );
+    }
     let first_assistant = records
         .iter()
         .position(|event| event["record"]["message"]["role"] == "assistant")
@@ -178,7 +192,6 @@ fn run_steered(
 #[test]
 fn fresh_report_after_two_director_steers() {
     let mut world = World::sandbox();
-    enable_worker_witness(&mut world);
     world.start_daemon(&[]);
     let mut owner = world.client();
     let root = ensure_director(&mut owner);

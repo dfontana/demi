@@ -11,6 +11,9 @@ use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "pi_project_report/metadata.rs"]
+mod metadata;
+
 const EPOCH: &str = "report-fixture";
 const PROMPT: &str = "Finish integrating the patch";
 const FINISHED: &str = "Outcome: complete\nFixed the bug.";
@@ -474,10 +477,20 @@ fn start_tool(c: &mut PiCodec, index: u64, name: &str) -> [Value; 2] {
     let tool = json!({"role":"assistant","timestamp":3*index,"stopReason":"toolUse","content":[
         {"type":"toolCall","id":id,"name":name,"arguments":{}}
     ]});
-    let result = json!({"role":"toolResult","timestamp":3*index+2,"toolCallId":id,"toolName":name,"content":[
+    let result = json!({"role":"toolResult","timestamp":3*index+2,"toolCallId":id,"toolName":name,"isError":false,"content":[
         {"type":"text","text":"Synthetic tool result"}
     ]});
     out(c, json!({"type":"message_start","message":tool}));
+    out(
+        c,
+        json!({"type":"message_update","assistantMessageEvent":{
+        "type":"toolcall_start","id":id,"toolName":name,"contentIndex":0}}),
+    );
+    out(
+        c,
+        json!({"type":"message_update","assistantMessageEvent":{
+        "type":"toolcall_end","toolCall":tool["content"][0],"contentIndex":0}}),
+    );
     out(c, json!({"type":"message_end","message":tool}));
     out(
         c,
@@ -487,10 +500,12 @@ fn start_tool(c: &mut PiCodec, index: u64, name: &str) -> [Value; 2] {
 }
 
 fn finish_tool(c: &mut PiCodec, [tool, result]: &[Value; 2], scenario: &str) {
-    out(
-        c,
-        json!({"type":"tool_execution_end","toolCallId":result["toolCallId"],"toolName":result["toolName"],"result":{"content":result["content"]},"isError":false}),
-    );
+    if scenario != "missing wait end" {
+        out(
+            c,
+            json!({"type":"tool_execution_end","toolCallId":result["toolCallId"],"toolName":result["toolName"],"result":{"content":result["content"]},"isError":false}),
+        );
+    }
     out(c, json!({"type":"message_start","message":result}));
     out(c, json!({"type":"message_end","message":result}));
     let mut end = json!({"type":"turn_end","message":tool,"toolResults":[result]});
@@ -710,6 +725,7 @@ fn incomplete_or_competing_steer_evidence_keeps_settlement_raw() {
         let mut c = ready();
         let opening = opening(&mut c, 1, "started");
         let turn = start_tool(&mut c, 1, "read");
+        out(&mut c, metadata::custom(1, "todo"));
         let mut steer = steer_input(&mut c, STEER1, Origin::Director);
         match scenario {
             "followUp" => steer["streamingBehavior"] = json!("followUp"),
@@ -1016,9 +1032,14 @@ fn intact_empty_failed_correction_preserves_only_the_original_raw_answer() {
         "unverified correction",
         "retry",
         "failed stop but done",
+        "report only",
     ] {
         let mut c = ready();
-        let user = opening(&mut c, 1, "started");
+        let id = input(&mut c, PROMPT);
+        if scenario == "report only" {
+            out(&mut c, metadata::custom(0, "todo"));
+        }
+        let user = begin(&mut c, 1, "started", &id, PROMPT);
         let original = "The work is finished, but this answer is missing the report header.";
         let first = stream(&mut c, 101, "stop", &[original]);
         manifest(&mut c, &[user, first], false);

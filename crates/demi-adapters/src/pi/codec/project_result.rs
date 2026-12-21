@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::project_reply::ProjectReply;
+use super::project_report::{ReportPath, ordinary_send};
 use super::wire;
 
 const STATUS_KEY: &str = "demi.project_origin.v1";
@@ -62,17 +63,6 @@ enum WitnessPhase {
 }
 
 impl ProjectWitness {
-    pub(super) fn next_attempt(&self) -> Option<u32> {
-        match self.state {
-            WitnessState::Active {
-                attempt,
-                phase: WitnessPhase::Idle,
-                ..
-            } => attempt.checked_add(1),
-            _ => None,
-        }
-    }
-
     pub(super) fn running(&self) -> bool {
         self.running_identity().is_some()
     }
@@ -223,10 +213,12 @@ pub(super) struct ProjectPrompt {
     topic: Option<demi_protocol::topics::TopicLinkV2>,
     notice: Option<CoordinationNotice>,
     phase: Phase,
+    pub(super) report_path: ReportPath,
     system: Option<u64>,
 }
 
 pub(super) struct ProjectOpening {
+    pub(super) report_path: ReportPath,
     pub(super) prompt_id: String,
     pub(super) provenance: Option<ProjectResultProvenance>,
     pub(super) topic: Option<demi_protocol::topics::TopicLinkV2>,
@@ -235,6 +227,7 @@ pub(super) struct ProjectOpening {
 }
 
 enum Phase {
+    Ready,
     Prepared(u32),
     Receipt(u32),
     Running(u32),
@@ -258,9 +251,30 @@ impl ProjectPrompt {
         root: &AgentId,
         r: &Value,
         id: &str,
-        text: &str,
-        attempt: u32,
+        witness: &ProjectWitness,
+        hydrating: bool,
     ) -> Option<Self> {
+        let text = r["message"].as_str()?;
+        let ordinary = !hydrating && ordinary_send(r).is_some();
+        let (phase, report_path) = match witness.state {
+            // The shim can write stdin before Pi binds session_start. Hold
+            // just this one ordinary prompt; require the real ready/0 marker
+            // before preparation/1, never infer an epoch from later traffic.
+            WitnessState::New if ordinary => (Phase::Ready, ReportPath::ReportOnly),
+            WitnessState::Active {
+                attempt,
+                phase: WitnessPhase::Idle,
+                ..
+            } => (
+                Phase::Prepared(attempt.checked_add(1)?),
+                if ordinary {
+                    ReportPath::Ordinary
+                } else {
+                    ReportPath::Strict
+                },
+            ),
+            _ => return None,
+        };
         let meta: DemiMeta = serde_json::from_value(r["_meta"]["demi"].clone()).ok()?;
         let topic = meta.topic_link();
         if topic.is_none() && (meta.topic_origin.is_some() || meta.topic_origin_v2.is_some()) {
@@ -309,7 +323,8 @@ impl ProjectPrompt {
             provenance,
             topic,
             notice,
-            phase: Phase::Prepared(attempt),
+            phase,
+            report_path,
             system: None,
         })
     }
@@ -319,6 +334,7 @@ impl ProjectPrompt {
             return;
         };
         pending.phase = match (pending.phase, marker.kind) {
+            (Phase::Ready, MarkerKind::Ready) => Phase::Prepared(1),
             (Phase::Prepared(attempt), MarkerKind::Prepared) if attempt == marker.attempt => {
                 Phase::Receipt(attempt)
             }
@@ -336,6 +352,7 @@ impl ProjectPrompt {
         let msg = &r["message"];
         pending.phase = match (pending.phase, kind) {
             (phase, "response") if read_only(&r["command"]) => phase,
+            (phase, _) if pending.report_path.accept_metadata(r) => phase,
             (phase, "entry_appended")
                 if matches!(
                     r["entry"]["type"].as_str(),
@@ -372,6 +389,7 @@ impl ProjectPrompt {
                 if msg["timestamp"].as_u64() == Some(at) && intact_user(msg, &pending.text) =>
             {
                 return Some(ProjectOpening {
+                    report_path: pending.report_path,
                     prompt_id: pending.id,
                     provenance: pending.provenance,
                     topic: pending.topic,
