@@ -1,4 +1,6 @@
 use super::*;
+
+mod live;
 use crate::daemon::test_support::{
     director_record, install_handle, question, record, scratch_daemon, settle,
 };
@@ -282,7 +284,7 @@ async fn take_handback_and_authority_are_owner_only_with_idempotent_exact_receip
     owner
         .refusal(
             rpc_method::AGENTS_SEND,
-            json!({"id":t.worker.id,"text":"look is not ownership","authority":t.fence(0)}),
+            json!({"id":t.worker.id,"text":"unfenced TUI input"}),
         )
         .await;
     // Identical names, untrusted IDs, or deeper worker rows do not prove the lead edge.
@@ -551,7 +553,7 @@ async fn artifact_feedback_reaches_exact_worker_under_either_handler() {
     owner
         .refusal(
             rpc_method::AGENTS_SEND,
-            json!({"id":t.worker.id,"text":"no implicit owner Send","authority":t.fence(0)}),
+            json!({"id":t.worker.id,"text":"no implicit owner Send"}),
         )
         .await;
     assert!(mailbox.try_recv().is_err());
@@ -1427,14 +1429,9 @@ async fn director_wait_suppresses_only_results_it_can_claim_after_handback() {
         "ordinary delegated result",
     );
     pump_once(&d);
-    let mut batch = lead_rx
-        .try_recv()
-        .expect("director wait must not stall private in-branch mail");
-    let claim = batch.admit(&d, "inside".into()).unwrap().unwrap();
-    assert_eq!(claim.kind, BridgeClaimKind::Deliveries);
-    assert!(claim.text.contains("private branch result"));
-    assert!(!claim.text.contains("ordinary delegated result"));
-    batch.accept();
+    // The private child result cannot start a new delegated parent turn.
+    // It still has a pending route for the owner, not the director's wait.
+    assert!(lead_rx.try_recv().is_err());
     let mut note = root_rx.try_recv().unwrap();
     let claim = note.admit(&d, "return".into()).unwrap().unwrap();
     assert_eq!(claim.kind, BridgeClaimKind::Handback);
@@ -1444,6 +1441,19 @@ async fn director_wait_suppresses_only_results_it_can_claim_after_handback() {
     assert_eq!(claimed.deliveries().len(), 1);
     assert_eq!(claimed.deliveries()[0].text, "ordinary delegated result");
     claimed.commit().unwrap();
+    let private = crate::delivery::wait(
+        d.clone(),
+        None,
+        WaitParams {
+            ids: Some(vec![t.worker.id.clone()]),
+            timeout_ms: Some(0),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(private.deliveries().len(), 1);
+    assert_eq!(private.deliveries()[0].text, "private branch result");
+    private.commit().unwrap();
     settle(
         &d.reg,
         &t.worker,
@@ -1826,20 +1836,23 @@ async fn headless_return_notes_carry_only_the_exact_coordination_source_and_orig
         check_delete(handback.then_some("Handback applied. Its earlier delivery is queued for"));
         let revision = if handback { 2 } else { 0 };
         let queued_take = t.take(revision, None);
-        let check_take =
-            async |owner: &mut Peer, method: &str, params: &TakeParams, message: &str| {
-                let receipt: TransferReceipt = owner.result(method, json!(params)).await;
-                assert!(
-                    matches!(&receipt.disposition, TransferDisposition::Refused { reason }
+        let check_take = async |owner: &mut Peer,
+                                method: &str,
+                                params: &TakeParams,
+                                message: &str| {
+            let receipt: TransferReceipt = owner.result(method, json!(params)).await;
+            assert!(
+                matches!(&receipt.disposition, TransferDisposition::Refused { reason }
                 if reason.starts_with(&format!("At refusal: {message}"))
-                    && !reason.contains("Space p c") && reason.contains("Do not resend")),
-                    "{receipt:?}"
-                );
-                assert_eq!(receipt.authority.handler, ProjectHandler::Director);
-                assert_eq!(receipt.authority.revision, revision);
-                assert_eq!(receipt.note_status, None);
-                receipt
-            };
+                    && reason.contains("Space p c") == (method == rpc_method::PROJECT_TAKE_QUIET && message.contains("queued"))
+                    && reason.contains("Do not resend")),
+                "{receipt:?}"
+            );
+            assert_eq!(receipt.authority.handler, ProjectHandler::Director);
+            assert_eq!(receipt.authority.revision, revision);
+            assert_eq!(receipt.note_status, None);
+            receipt
+        };
         let queued_message = if handback {
             "Handback applied. Its earlier delivery is queued for"
         } else {

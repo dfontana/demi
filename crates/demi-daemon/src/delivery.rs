@@ -518,7 +518,7 @@ fn covers_worker(d: &Daemon, scope: &Scope, worker: &AgentId) -> Result<bool> {
 
 fn covers_result(d: &Daemon, scope: &Scope, route: &PendingResultRoute) -> Result<bool> {
     if let (Some(caller), Some(lead)) = (&scope.caller, &route.private_lead)
-        && !d.reg.authority(caller)?.is_some_and(|a| &a.lead_id == lead)
+        && !d.reg.accepts_private(caller, lead)?
     {
         return Ok(false);
     }
@@ -603,7 +603,14 @@ pub(crate) async fn wait_admitted(
                 if !covers_result(&d, scope, &route)? {
                     continue;
                 }
-                if let Ok(permit) = route_permit(&d, caller.as_ref(), &route.worker) {
+                if let Ok(permit) = d.reg.coordination.admit_delivery(
+                    &d.reg,
+                    caller.as_ref(),
+                    &route.worker,
+                    route.private_lead.as_ref(),
+                    None,
+                    false,
+                ) {
                     // Recheck the epoch and scope acquired before creating the claim.
                     if covers_result(&d, scope, &route)? {
                         ids.push(route.id.clone());
@@ -847,25 +854,6 @@ fn push_batch(parent: AgentId, target: PushTarget, reservation: Reservation) {
     }
 }
 
-fn route_permit(
-    d: &Daemon,
-    recipient: Option<&AgentId>,
-    source: &AgentId,
-) -> Result<crate::authority::Permit> {
-    let permit =
-        d.reg
-            .coordination
-            .admit(&d.reg, recipient, source, crate::authority::Action::Read)?;
-    if let Some(recipient) = recipient {
-        for lead in permit.leads() {
-            if d.reg.unresolved_bridge_offer(lead, recipient)? {
-                return Err("a prior bridge delivery has not been confirmed".into());
-            }
-        }
-    }
-    Ok(permit)
-}
-
 fn finish_note(d: &Daemon, note: &crate::registry::ReturnNote, acknowledged: bool) {
     if let Err(e) = d.reg.finish_return_note(note, acknowledged) {
         eprintln!("demid: handback note receipt: {e}");
@@ -877,7 +865,14 @@ fn pump_return_notes(d: &Arc<Daemon>) -> Result<()> {
     for note in d.reg.queued_returns()? {
         // Reserve the exact lead-to-director boundary from staging through
         // receipt. The registry changes queued -> attempting before any IO.
-        let Ok(permit) = route_permit(d, Some(&note.director), &note.lead) else {
+        let Ok(permit) = d.reg.coordination.admit_delivery(
+            &d.reg,
+            Some(&note.director),
+            &note.lead,
+            None,
+            None,
+            true,
+        ) else {
             continue;
         };
         let target = {
@@ -969,7 +964,14 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
             }
         }
         let Some(parent) = route.parent else { continue };
-        if let Ok(permit) = route_permit(d, Some(&parent), &route.worker) {
+        if let Ok(permit) = d.reg.coordination.admit_delivery(
+            &d.reg,
+            Some(&parent),
+            &route.worker,
+            route.private_lead.as_ref(),
+            None,
+            true,
+        ) {
             let group = groups.entry(parent).or_default();
             group.0.push(route.id.clone());
             group.2.deliveries.insert(route.id, permit);
@@ -977,7 +979,14 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
     }
     for (parent, request) in d.reg.pending_request_routes()? {
         if !s.reserved_requests.contains(&request.request.id)
-            && let Ok(permit) = route_permit(d, Some(&parent), &request.request.agent_id)
+            && let Ok(permit) = d.reg.coordination.admit_delivery(
+                &d.reg,
+                Some(&parent),
+                &request.request.agent_id,
+                None,
+                Some(&request.request.id),
+                true,
+            )
         {
             let group = groups.entry(parent).or_default();
             group.2.requests.insert(request.request.id.clone(), permit);
@@ -1009,6 +1018,9 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
     result?;
     pump_return_notes(d)
 }
+
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

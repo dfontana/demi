@@ -40,6 +40,8 @@ pub(super) fn authority_mutation(method: &str) -> bool {
         rpc_method::PROJECT_TAKE
             | rpc_method::PROJECT_TAKE_QUIET
             | rpc_method::PROJECT_HANDBACK_QUIET
+            | rpc_method::PROJECT_HANDBACK_LIVE
+            | rpc_method::PROJECT_TAKE_ARCHIVE
             | rpc_method::DIRECTOR_NEW
             | rpc_method::DIRECTOR_FRESH
             | rpc_method::AGENTS_SEND
@@ -113,6 +115,12 @@ pub(super) fn admit_rpc(
                 .map(params)
                 .transpose()?;
             if let Some((r, _)) = d.reg.request(&request).map_err(refused)? {
+                if !may_see_request(d, caller, &request).map_err(refused)? {
+                    return Err(no_effect(
+                        NoEffect::Refused,
+                        "this request stays with the owner",
+                    ));
+                }
                 permits.push(grant(
                     &r.agent_id,
                     Action::Respond {
@@ -234,6 +242,82 @@ pub(super) fn admit_rpc(
         _ => {}
     }
     Ok(permits)
+}
+
+/// The handler may change while a request is still open. Access to that
+/// request and its reply follows the original audience, not the new handler.
+pub(super) fn may_see_request(
+    d: &Daemon,
+    caller: Option<&AgentId>,
+    request: &RequestId,
+) -> crate::util::Result<bool> {
+    if let Some(caller) = caller
+        && let Some(lead) = d.reg.private_request(request)?
+    {
+        return d.reg.accepts_private(caller, &lead);
+    }
+    Ok(true)
+}
+
+pub(super) fn visible_requests(
+    d: &Daemon,
+    caller: Option<&AgentId>,
+    id: &AgentId,
+) -> std::result::Result<Vec<InteractionRequest>, RpcError> {
+    let mut rows = Vec::new();
+    for request in d.reg.open_requests(Some(id)).map_err(refused)? {
+        if may_see_request(d, caller, &request.id).map_err(refused)? {
+            rows.push(request);
+        }
+    }
+    Ok(rows)
+}
+
+/// Transcript, copy/export and a raw attach all expose the same conversation.
+pub(super) fn require_history_access(
+    d: &Daemon,
+    caller: Option<&AgentId>,
+    id: &AgentId,
+) -> std::result::Result<(), RpcError> {
+    if let Some(caller) = caller
+        && let Some(a) = d.reg.authority(id).map_err(refused)?
+        && !d.reg.accepts_private(caller, &a.lead_id).map_err(refused)?
+        && d.reg.protected_history(id).map_err(refused)?
+    {
+        return Err(no_effect(
+            NoEffect::Refused,
+            "this conversation contains earlier private work",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn visible_row(
+    d: &Daemon,
+    caller: Option<&AgentId>,
+    rec: &crate::registry::AgentRecord,
+) -> crate::util::Result<demi_protocol::agent::AgentRow> {
+    let mut row = d.reg.row(rec)?;
+    if let Some(caller) = caller
+        && let Some(a) = &row.project_authority
+        && !d.reg.accepts_private(caller, &a.lead_id)?
+        && d.reg.protected_history(&rec.id)?
+    {
+        // These fields are arbitrary harness text, not bare status facts.
+        row.queued.clear();
+        row.widgets.clear();
+        row.extension_status.clear();
+        row.last_activity = None;
+        match &mut row.lifecycle {
+            Lifecycle::Interrupted { reason } => *reason = None,
+            Lifecycle::Failed { message } => *message = "earlier private work failed".into(),
+            _ => {}
+        }
+        row.open_requests = visible_requests(d, Some(caller), &rec.id)
+            .map_err(|_| "cannot determine request visibility".to_string())?
+            .len() as u32;
+    }
+    Ok(row)
 }
 
 /// A canonical offered choice is safe to preview, but free-form fields, URL

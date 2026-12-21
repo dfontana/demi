@@ -7,8 +7,8 @@ use demi_protocol::{
     agent::Role,
     authority::{
         AuthorityFence, HandbackQuietParams, ProjectAuthority, ProjectAuthorityParams,
-        ProjectAuthorityResult, ProjectHandler, ReturnNoteStatus, TakeParams, TransferDisposition,
-        TransferReceipt,
+        ProjectAuthorityResult, ProjectHandler, ReturnNoteStatus, TakeArchiveParams, TakeParams,
+        TransferDisposition, TransferReceipt,
     },
     ids::{AgentId, RequestId},
 };
@@ -39,11 +39,14 @@ pub(super) struct DirectWork {
     pub(super) fresh: bool,
     pub(super) quiet_supported: bool,
     pub(super) quiet_take_supported: bool,
+    pub(super) live_supported: bool,
+    last_painted_width: u16,
     sequence: u64,
     epoch: u64,
     due: Option<ReadAuthority>,
     answer_baseline: Option<AnswerBaseline>,
-    send_baseline: Option<(AgentId, AuthorityFence, u64)>,
+    send_baseline: Option<(AgentId, ProjectAuthority, u64, bool)>,
+    pub(super) send_paint_clipped: Option<AgentId>,
     transfers: HashMap<AgentId, Transfer>,
     // Hold stale paints while the push/snapshot catches up to an acknowledged revision.
     observed: HashMap<AgentId, ProjectAuthority>,
@@ -69,7 +72,9 @@ pub(crate) struct ReadAuthority {
 #[derive(Clone)]
 pub(crate) enum TransferCommand {
     TakeQuiet(TakeParams),
+    TakeArchive(TakeArchiveParams),
     HandbackQuiet(HandbackQuietParams),
+    HandbackLive(HandbackQuietParams),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +83,7 @@ pub(super) struct DirectScope {
     pub(super) name: String,
     epoch: u64,
     take_request: Option<RequestId>,
+    pub(super) live_handback: bool,
 }
 
 impl DirectScope {
@@ -101,6 +107,7 @@ struct Transfer {
     operation_id: String,
     phase: TransferPhase,
     epoch: u64,
+    live: bool,
 }
 
 impl Transfer {
@@ -134,8 +141,14 @@ pub(super) enum TransferExitState {
 struct Review {
     epoch: u64,
     before: ProjectAuthority,
-    request: RequestId,
+    request: Option<RequestId>,
     open_count: usize,
+    archive: Option<ArchiveScope>,
+}
+
+struct ArchiveScope {
+    notice_ids: Vec<String>,
+    requests: Vec<RequestId>,
 }
 
 struct Dialog {
@@ -152,6 +165,11 @@ struct Dialog {
 enum Screen {
     Loading,
     Review(Review),
+    ArchiveOffer {
+        receipt: Option<TransferReceipt>,
+        message: String,
+        review: Review,
+    },
     Progress {
         from_review: bool,
     },
@@ -281,6 +299,12 @@ impl App {
             );
         };
         match authority.handler {
+            ProjectHandler::Director if self.direct.live_supported => self
+                .inbox
+                .requests
+                .iter()
+                .any(|r| &r.agent_id == id)
+                .then_some("Request pending · Enter in chat"),
             ProjectHandler::Director if self.direct.quiet_take_supported => {
                 Some("Send unavailable · Space p h Take over")
             }
@@ -301,19 +325,26 @@ impl App {
         if let Some(reason) = self.direct_send_block(id) {
             return Err(reason);
         }
-        let current = self.direct_ready_authority(id).as_ref().map(fence);
+        let current = self.direct_ready_authority(id);
         if let Some(current) = &current
             && !self
                 .direct
                 .send_baseline
                 .as_ref()
-                .is_some_and(|(at, painted, epoch)| {
-                    at == id && painted == current && *epoch == self.direct.epoch
+                .is_some_and(|(at, painted, epoch, live)| {
+                    at == id
+                        && painted == current
+                        && *epoch == self.direct.epoch
+                        && *live == self.direct.live_supported
                 })
         {
-            return Err("Review the current handler before sending; draft kept");
+            return Err(if self.direct.send_paint_clipped.as_ref() == Some(id) {
+                "Enlarge terminal to show Send audience; draft kept"
+            } else {
+                "Review the current handler before sending; draft kept"
+            });
         }
-        Ok(current)
+        Ok(current.as_ref().map(fence))
     }
 
     pub(super) fn direct_send_fence(&mut self, id: &AgentId) -> Option<Option<AuthorityFence>> {
@@ -328,6 +359,7 @@ impl App {
 
     pub(super) fn direct_clear_composer_paint(&mut self) {
         self.direct.send_baseline = None;
+        self.direct.send_paint_clipped = None;
     }
 
     pub(super) fn direct_paint_composer(&mut self, id: &AgentId) {
@@ -336,7 +368,14 @@ impl App {
         }
         self.direct.send_baseline = self
             .direct_ready_authority(id)
-            .map(|a| (id.clone(), fence(&a), self.direct.epoch));
+            .map(|a| (id.clone(), a, self.direct.epoch, self.direct.live_supported));
+    }
+
+    pub(super) fn direct_shared_reply(&self, id: &AgentId) -> bool {
+        self.direct.live_supported
+            && self
+                .direct_ready_authority(id)
+                .is_some_and(|a| a.handler == ProjectHandler::Director)
     }
 
     pub(super) fn direct_valid_send_fence(&self, submission: &Submission) -> bool {
@@ -353,7 +392,13 @@ impl App {
             op.operation_id == operation_id
                 && op.epoch == self.direct.epoch
                 && self.guarded_connection_ready()
-                && self.toggle_supported(op.before.handler)
+                && (if op.live {
+                    self.direct.live_supported
+                } else {
+                    self.toggle_supported(op.before.handler)
+                        && (op.before.handler != ProjectHandler::Owner
+                            || !self.direct.live_supported)
+                })
                 && self.direct_wire_authority(lead).as_ref() == Some(&op.before)
         })
     }
@@ -463,6 +508,7 @@ impl App {
             None
         };
         Some(DirectScope {
+            live_handback: before.handler == ProjectHandler::Owner && self.direct.live_supported,
             before,
             name,
             epoch: self.direct.epoch,
@@ -486,7 +532,7 @@ impl App {
     pub(super) fn toggle_supported(&self, handler: ProjectHandler) -> bool {
         match handler {
             ProjectHandler::Director => self.direct.quiet_take_supported,
-            ProjectHandler::Owner => self.direct.quiet_supported,
+            ProjectHandler::Owner => self.direct.live_supported || self.direct.quiet_supported,
         }
     }
 
@@ -514,7 +560,9 @@ impl App {
             Some("Wait for the connection, then open the command again.")
         } else if self.direct_scope_for(&lead).as_ref() != Some(&scope) {
             Some("Project handler or request changed; open the command again.")
-        } else if handler == ProjectHandler::Owner && self.pending_project_request(&lead).is_some()
+        } else if handler == ProjectHandler::Owner
+            && !scope.live_handback
+            && self.pending_project_request(&lead).is_some()
         {
             Some("Open Inbox and resolve the pending request first.")
         } else {
@@ -547,12 +595,19 @@ impl App {
                 operation_id: operation_id.clone(),
                 expected_open_request_id: None,
             }),
-            ProjectHandler::Owner => TransferCommand::HandbackQuiet(HandbackQuietParams {
-                lead_id: lead.clone(),
-                director_id: scope.before.director_id.clone(),
-                expected_revision: scope.before.revision,
-                operation_id: operation_id.clone(),
-            }),
+            ProjectHandler::Owner => {
+                let params = HandbackQuietParams {
+                    lead_id: lead.clone(),
+                    director_id: scope.before.director_id.clone(),
+                    expected_revision: scope.before.revision,
+                    operation_id: operation_id.clone(),
+                };
+                if scope.live_handback {
+                    TransferCommand::HandbackLive(params)
+                } else {
+                    TransferCommand::HandbackQuiet(params)
+                }
+            }
         };
         if self.queue(Work::ProjectTransfer {
             lead: lead.clone(),
@@ -566,6 +621,7 @@ impl App {
                     operation_id,
                     phase: TransferPhase::Submitted,
                     epoch: scope.epoch,
+                    live: scope.live_handback,
                 },
             );
         }
@@ -698,6 +754,7 @@ impl App {
         self.direct.fresh = false;
         self.direct.quiet_supported = false;
         self.direct.quiet_take_supported = false;
+        self.direct.live_supported = false;
         self.direct.epoch = self.direct.epoch.wrapping_add(1);
         self.direct.due = None;
         if let Some(dialog) = &mut self.direct.dialog {
@@ -769,7 +826,7 @@ impl App {
         }
         let Intent::ReviewTake(expected_request) = request.intent else {
             let current = authority.filter(|a| observed && self.direct_at_least_observed(a));
-            let mut message = if let Some(a) = current {
+            let mut message = if let Some(a) = &current {
                 format!(
                     "Current on read: {} · revision {}.\nDirector ID: {}",
                     handler_name(a.handler),
@@ -786,7 +843,46 @@ impl App {
             } else {
                 message.push_str("\nA read never repeats a transfer.");
             }
-            self.direct_screen(lead, Screen::Evidence { receipt, message });
+            if current.is_some() && !data.protected_members.is_empty() {
+                for id in &data.protected_members {
+                    message.push_str("\nStill finishing privately: ");
+                    message.push_str(&safe_inline(&id.0));
+                }
+                message.push_str("\nSend separately after it settles, or take over.");
+            }
+            let review = current
+                .filter(|a| {
+                    still_current
+                        && Some(a) == request.expected.as_ref()
+                        && self.direct.live_supported
+                        && a.handler == ProjectHandler::Director
+                        && !data.queued_notice_ids.is_empty()
+                })
+                .map(|before| {
+                    let mut requests = data.pending_requests;
+                    requests.sort_by(|a, b| a.0.cmp(&b.0));
+                    Review {
+                        epoch: self.direct.epoch,
+                        before,
+                        request: requests.first().cloned(),
+                        open_count: requests.len(),
+                        archive: Some(ArchiveScope {
+                            notice_ids: data.queued_notice_ids,
+                            requests,
+                        }),
+                    }
+                });
+            let screen = if let Some(review) = review.filter(|r| self.review_take_current(r)) {
+                message.push_str("\nQueued replies are eligible for archive before Take over.");
+                Screen::ArchiveOffer {
+                    receipt,
+                    message,
+                    review,
+                }
+            } else {
+                Screen::Evidence { receipt, message }
+            };
+            self.direct_screen(lead, screen);
             return;
         };
         let Some(authority) = authority else {
@@ -813,8 +909,9 @@ impl App {
             Screen::Review(Review {
                 epoch: self.direct.epoch,
                 before: authority,
-                request: expected_request,
+                request: Some(expected_request),
                 open_count: data.pending_requests.len(),
+                archive: None,
             }),
         );
     }
@@ -859,16 +956,26 @@ impl App {
     }
 
     fn review_take_current(&self, review: &Review) -> bool {
-        review.epoch == self.direct.epoch
-            && self.direct_ready_authority(&review.before.lead_id).as_ref() == Some(&review.before)
-            && self.guarded_connection_ready()
-            && self.direct.quiet_take_supported
-            && self.inbox.requests.iter().any(|r| {
-                r.id == review.request
-                    && self
-                        .direct_lineage(&r.agent_id)
-                        .is_some_and(|(lead, _)| lead == &review.before.lead_id)
-            })
+        if review.epoch != self.direct.epoch
+            || self.direct_ready_authority(&review.before.lead_id).as_ref() != Some(&review.before)
+            || !self.guarded_connection_ready()
+        {
+            return false;
+        }
+        let requests = self.inbox.requests.iter().filter(|r| {
+            self.direct_lineage(&r.agent_id)
+                .is_some_and(|(lead, _)| lead == &review.before.lead_id)
+        });
+        if let Some(archive) = &review.archive {
+            let mut current: Vec<_> = requests.map(|r| r.id.clone()).collect();
+            current.sort_by(|a, b| a.0.cmp(&b.0));
+            self.direct.live_supported && current == archive.requests
+        } else {
+            self.direct.quiet_take_supported
+                && requests
+                    .into_iter()
+                    .any(|r| Some(&r.id) == review.request.as_ref())
+        }
     }
 
     fn begin_direct_transfer(&mut self, review: Review) {
@@ -892,13 +999,22 @@ impl App {
                 return;
             }
         };
-        let command = TransferCommand::TakeQuiet(TakeParams {
+        let take = TakeParams {
             lead_id: lead.clone(),
             director_id: review.before.director_id.clone(),
             expected_revision: review.before.revision,
             operation_id: operation_id.clone(),
-            expected_open_request_id: Some(review.request.clone()),
-        });
+            expected_open_request_id: review.request.clone(),
+        };
+        let command = if let Some(archive) = &review.archive {
+            TransferCommand::TakeArchive(TakeArchiveParams {
+                take,
+                expected_notice_ids: archive.notice_ids.clone(),
+                expected_request_ids: archive.requests.clone(),
+            })
+        } else {
+            TransferCommand::TakeQuiet(take)
+        };
         if !self.queue(Work::ProjectTransfer {
             lead: lead.clone(),
             operation_id: operation_id.clone(),
@@ -915,6 +1031,7 @@ impl App {
                 operation_id,
                 phase: TransferPhase::Submitted,
                 epoch: review.epoch,
+                live: review.archive.is_some(),
             },
         );
         self.direct_screen(&lead, Screen::Progress { from_review: true });
@@ -934,6 +1051,7 @@ impl App {
         else {
             return;
         };
+        let live_handback = transfer.live && transfer.before.handler == ProjectHandler::Owner;
         let dialog = self.direct.dialog.as_ref().filter(|d| d.lead == lead);
         let for_operation = dialog
             .is_some_and(|d| matches!(d.screen, Screen::Progress { .. } | Screen::Evidence { .. }));
@@ -959,8 +1077,22 @@ impl App {
                             ProjectHandler::Director => "Handed back",
                             ProjectHandler::Owner => "Took over",
                         };
-                        let message = transfer_confirmation(action, &self.agent_name(&lead));
-                        self.notice(Severity::Info, &message);
+                        let mut message = transfer_confirmation(action, &self.agent_name(&lead));
+                        if live_handback {
+                            let detail = "Earlier work stays private.";
+                            let full = format!("{message} {detail}");
+                            // Keep the receipt intact at the last painted width and
+                            // under the banner's 80-cell preview cap.
+                            let width = usize::from(self.direct.last_painted_width).min(80);
+                            if Line::raw(full.as_str()).width() <= width {
+                                self.notice(Severity::Info, &full);
+                            } else {
+                                self.notice_detail(Severity::Info, message, detail.into());
+                            }
+                            message = full;
+                        } else {
+                            self.notice(Severity::Info, &message);
+                        }
                         if in_review {
                             self.direct.dialog = None;
                         }
@@ -1107,6 +1239,19 @@ impl App {
             }
             KeyCode::PageUp if plain => dialog.scroll = dialog.scroll.saturating_sub(6),
             KeyCode::PageDown if plain => dialog.scroll = dialog.scroll.saturating_add(6),
+            KeyCode::Char('a')
+                if press
+                    && plain
+                    && dialog.painted
+                    && matches!(dialog.screen, Screen::ArchiveOffer { .. }) =>
+            {
+                let Screen::ArchiveOffer { review, .. } =
+                    std::mem::replace(&mut dialog.screen, Screen::Loading)
+                else {
+                    unreachable!();
+                };
+                self.direct_screen(&lead, Screen::Review(review));
+            }
             KeyCode::Enter if press && plain && dialog.painted => match &dialog.screen {
                 Screen::Review(_) => {
                     let Screen::Review(review) =
@@ -1147,6 +1292,7 @@ impl App {
     }
 
     pub(super) fn draw_direct(&mut self, frame: &mut Frame<'_>, available: Rect) {
+        self.direct.last_painted_width = available.width;
         if self.input_owner() != InputOwner::Direct || available.width < 8 || available.height < 5 {
             if let Some(dialog) = &mut self.direct.dialog {
                 dialog.painted = false;
@@ -1165,7 +1311,9 @@ impl App {
             Screen::Review(review) => Some(review),
             _ => None,
         };
-        let stale_review = review.is_some_and(|review| !self.review_take_current(review));
+        let stale_review = review.is_some_and(|review| !self.review_take_current(review))
+            || matches!(&dialog.screen, Screen::ArchiveOffer { review, .. }
+                if !self.review_take_current(review));
         let (heading, text, mut hint) = dialog_copy(&dialog.screen, transfer, self.link.connected);
         let inner = surface::sheet(frame, available, heading, true);
         let mut scope = vec![Line::from(vec![
@@ -1228,7 +1376,7 @@ impl App {
             && hint
                 .spans
                 .first()
-                .is_some_and(|span| span.content == "Enter")
+                .is_some_and(|span| span.content == "Enter" || span.content == "a")
         {
             hint = direct_hint("Resize to continue", "Esc", "close");
             dialog.painted = false;
@@ -1270,6 +1418,7 @@ fn earlier_delivery(status: ReturnNoteStatus) -> &'static str {
         ReturnNoteStatus::Queued => "Earlier delivery: awaiting acknowledgement.",
         ReturnNoteStatus::Acknowledged => "Earlier delivery: acknowledged.",
         ReturnNoteStatus::Unconfirmed => "Earlier delivery: unconfirmed.",
+        ReturnNoteStatus::Archived => "Earlier delivery: archived, not sent.",
     }
 }
 
@@ -1306,20 +1455,51 @@ fn dialog_copy(
             ],
             esc("close"),
         ),
-        Screen::Review(review) => (
-            surface::title("Take over this project?", theme::ACCENT),
-            vec![
+        Screen::Review(review) => {
+            let mut text = vec![
                 surface::title("Your decision", theme::ACCENT),
                 "Take over this lead and its branch.".into(),
                 "Other projects stay with their director.".into(),
                 Line::default(),
                 surface::field("Open requests", &review.open_count.to_string()),
-                surface::field("Reviewed request", &review.request.0),
-                "No answer or prompt will be sent.".into(),
-                Line::styled("Earlier actions may still finish.", surface::CONSEQUENCE),
-            ],
-            review_actions("take over", "cancel"),
-        ),
+            ];
+            if let Some(request) = &review.request {
+                text.push(surface::field("Reviewed request", &request.0));
+            }
+            if let Some(archive) = &review.archive {
+                for request in &archive.requests {
+                    if Some(request) != review.request.as_ref() {
+                        text.push(surface::field("Also open", &request.0));
+                    }
+                }
+                text.extend([
+                    surface::field("Queued replies", &archive.notice_ids.len().to_string()),
+                    Line::styled(
+                        "Archive queued replies instead of sending them to this director.",
+                        surface::CONSEQUENCE,
+                    ),
+                    Line::styled(
+                        "This permanently removes the queued reply text. Earlier answers still stand.",
+                        surface::CONSEQUENCE,
+                    ),
+                ]);
+            }
+            text.push("No answer or prompt will be sent.".into());
+            text.push(Line::styled(
+                "Earlier actions may still finish.",
+                surface::CONSEQUENCE,
+            ));
+            let (heading, action) = if review.archive.is_some() {
+                ("Archive replies and take over?", "archive & take")
+            } else {
+                ("Take over this project?", "take over")
+            };
+            (
+                surface::title(heading, theme::ACCENT),
+                text,
+                review_actions(action, "cancel"),
+            )
+        }
         Screen::Progress { .. } => {
             let mut text = operation();
             text.push(Line::default());
@@ -1345,7 +1525,10 @@ fn dialog_copy(
                 esc("browse without changing authority"),
             )
         }
-        Screen::Evidence { receipt, message } => {
+        Screen::Evidence { receipt, message }
+        | Screen::ArchiveOffer {
+            receipt, message, ..
+        } => {
             let mut text = operation();
             text.extend(surface::body(message, surface::CONSEQUENCE));
             if let Some(receipt) = receipt {
@@ -1358,7 +1541,14 @@ fn dialog_copy(
             (
                 surface::title("Transfer details", theme::ACCENT),
                 text,
-                review_actions("check status", "close"),
+                if matches!(screen, Screen::ArchiveOffer { .. }) {
+                    surface::actions(&[
+                        ("a", "review archive & take", theme::ACCENT),
+                        ("Esc", "close", theme::MUTED),
+                    ])
+                } else {
+                    review_actions("check status", "close")
+                },
             )
         }
     }

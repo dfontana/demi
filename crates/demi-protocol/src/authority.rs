@@ -8,6 +8,7 @@ use crate::ids::{AgentId, RequestId};
 pub const AUTHORITY_CAPABILITY: &str = "project.authority.v1";
 pub const QUIET_TAKE_CAPABILITY: &str = "project.takeQuiet.v1";
 pub const QUIET_HANDBACK_CAPABILITY: &str = "project.handbackQuiet.v1";
+pub const LIVE_HANDOFF_CAPABILITY: &str = "project.liveHandoff.v1";
 pub const MAX_RETURN_NOTE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -61,6 +62,12 @@ pub struct ProjectAuthorityResult {
     pub receipt: Option<TransferReceipt>,
     pub pending_requests: Vec<RequestId>,
     pub confirmed_outcome: Option<ConfirmedOutcome>,
+    /// Exactly the unattempted notices for which the owner may review archive-and-take.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_notice_ids: Vec<String>,
+    /// Members still finishing earlier private work under a delegated handler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_members: Vec<AgentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -75,6 +82,16 @@ pub struct TakeParams {
     /// For quiet Take, absence requires no open or answering request in the branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_open_request_id: Option<RequestId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TakeArchiveParams {
+    pub take: TakeParams,
+    /// Sorted operation IDs from the same authority read; never a wildcard.
+    pub expected_notice_ids: Vec<String>,
+    /// The complete painted pending set, sorted by exact request ID.
+    pub expected_request_ids: Vec<RequestId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -120,6 +137,8 @@ pub enum TransferDisposition {
 pub enum ReturnNoteStatus {
     Queued,
     Acknowledged,
+    /// The owner explicitly retired an unattempted notice with a Take.
+    Archived,
     /// Admission was attempted, but acceptance is not proved. No automatic retry.
     Unconfirmed,
 }

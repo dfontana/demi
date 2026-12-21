@@ -12,7 +12,9 @@ use demi_protocol::acp::{
 use demi_protocol::agent::{
     AgentRow, Lifecycle, McpSel, Role, SpawnSpec, StopReason, WorkspaceReq,
 };
-use demi_protocol::authority::{AUTHORITY_CAPABILITY, AuthorityFence, ProjectHandler};
+use demi_protocol::authority::{
+    AUTHORITY_CAPABILITY, AuthorityFence, LIVE_HANDOFF_CAPABILITY, ProjectHandler,
+};
 use demi_protocol::cache::{CacheEntry, CacheListResult, CachePruneParams};
 use demi_protocol::control::ModelInfo;
 use demi_protocol::daemon::{
@@ -21,6 +23,8 @@ use demi_protocol::daemon::{
 use demi_protocol::history::RemoveWorkspace;
 use demi_protocol::ids::{AgentId, WorkspaceId};
 use demi_protocol::interaction::{InteractionResponse, RequestBody};
+
+use crate::client::CallError;
 
 use super::{
     AgentAction, CacheAction, Client, Cmd, DataAction, DirectorAction, Dispatch, InboxAction,
@@ -392,8 +396,12 @@ fn send(
     } else {
         SendMode::Auto
     };
-    let authority = cli_send_authority(c.has_capability(AUTHORITY_CAPABILITY), &a)?;
-    let result = c.send_cli(a.id.clone(), text.join(" "), mode, authority)?;
+    let live_handoff = c.has_capability(LIVE_HANDOFF_CAPABILITY);
+    let authority = cli_send_authority(c.has_capability(AUTHORITY_CAPABILITY), live_handoff, &a)?;
+    let live_fenced = live_handoff && authority.is_some();
+    let result = c
+        .send_cli(a.id.clone(), text.join(" "), mode, authority)
+        .map_err(|error| cli_send_error(&a.name, live_fenced, error))?;
     let label = match result {
         Disposition::Sent => "sent",
         Disposition::Relaunched => "relaunched",
@@ -403,8 +411,18 @@ fn send(
     Ok(())
 }
 
+fn cli_send_error(name: &str, live_fenced: bool, error: CallError) -> String {
+    if live_fenced && error.no_effect().is_none() {
+        // Loss of the reply does not prove the daemon didn't accept the draft.
+        format!("{name}: send not confirmed; check the conversation before retrying: {error}")
+    } else {
+        error.into()
+    }
+}
+
 fn cli_send_authority(
     authority_capability: bool,
+    live_handoff: bool,
     agent: &AgentRow,
 ) -> Result<Option<AuthorityFence>> {
     let Some(authority) = &agent.project_authority else {
@@ -412,21 +430,25 @@ fn cli_send_authority(
         // the daemon still enforces current project authority.
         return Ok(None);
     };
-    match authority.handler {
-        ProjectHandler::Owner if authority_capability => Ok(Some(AuthorityFence {
+    if authority_capability && (authority.handler == ProjectHandler::Owner || live_handoff) {
+        return Ok(Some(AuthorityFence {
             lead_id: authority.lead_id.clone(),
             revision: authority.revision,
-        })),
-        ProjectHandler::Owner => Err(format!(
+        }));
+    }
+    if live_handoff || authority.handler == ProjectHandler::Owner {
+        return Err(format!(
             "{}: the daemon does not advertise project authority fencing; refresh before sending directly",
             agent.name
-        )),
-        ProjectHandler::Director if authority.revision > 0 => Err(format!(
+        ));
+    }
+    if authority.revision > 0 {
+        return Err(format!(
             "{}: the director currently handles this project; with an up-to-date daemon, open its chat and use Space p h to take over before sending directly",
             agent.name
-        )),
-        ProjectHandler::Director => Ok(None),
+        ));
     }
+    Ok(None)
 }
 
 fn cli_response_fence(authority_capability: bool, agent: &AgentRow) -> Option<AuthorityFence> {
@@ -921,7 +943,7 @@ mod tests {
     fn native_send_fences_the_exact_owner_row_and_refuses_handed_back_projects() {
         let owner = authority_fixture("owner", 7);
         assert_eq!(
-            cli_send_authority(true, &owner).unwrap(),
+            cli_send_authority(true, false, &owner).unwrap(),
             Some(AuthorityFence {
                 lead_id: AgentId::from("lead-1"),
                 revision: 7,
@@ -930,31 +952,61 @@ mod tests {
         assert_eq!(owner.id, AgentId::from("worker-1"));
 
         let handed_back = authority_fixture("director", 8);
-        let error = cli_send_authority(true, &handed_back).unwrap_err();
+        let error = cli_send_authority(true, false, &handed_back).unwrap_err();
         assert!(error.contains("Space p h to take over"));
         assert!(
-            cli_send_authority(true, &authority_fixture("director", 0))
+            cli_send_authority(true, false, &authority_fixture("director", 0))
                 .unwrap()
                 .is_none()
         );
     }
 
     #[test]
+    fn native_send_fences_delegated_rows_only_with_live_negotiation() {
+        for revision in [0, 8] {
+            let delegated = authority_fixture("director", revision);
+            assert_eq!(
+                cli_send_authority(true, true, &delegated).unwrap(),
+                Some(AuthorityFence {
+                    lead_id: AgentId::from("lead-1"),
+                    revision
+                })
+            );
+            assert!(cli_send_authority(false, true, &delegated).is_err());
+        }
+    }
+
+    #[test]
+    fn live_cli_send_distinguishes_lost_receipt_from_no_effect() {
+        let lost = CallError::message("connection closed");
+        assert_eq!(
+            cli_send_error("worker", true, lost.clone()),
+            "worker: send not confirmed; check the conversation before retrying: connection closed"
+        );
+        assert_eq!(cli_send_error("worker", false, lost), "connection closed");
+        let not_attempted = CallError::not_attempted("unusable connection");
+        assert_eq!(
+            cli_send_error("worker", true, not_attempted),
+            "unusable connection"
+        );
+    }
+
+    #[test]
     fn native_send_preserves_legacy_semantics_without_authority_evidence() {
         let transferred_owner = authority_fixture("owner", 4);
-        assert!(cli_send_authority(false, &transferred_owner).is_err());
+        assert!(cli_send_authority(false, false, &transferred_owner).is_err());
         assert!(
-            cli_send_authority(true, &transferred_owner)
+            cli_send_authority(true, false, &transferred_owner)
                 .unwrap()
                 .is_some()
         );
         assert!(
-            cli_send_authority(false, &unknown_authority_fixture())
+            cli_send_authority(false, false, &unknown_authority_fixture())
                 .unwrap()
                 .is_none()
         );
         assert!(
-            cli_send_authority(false, &authority_fixture("director", 0))
+            cli_send_authority(false, false, &authority_fixture("director", 0))
                 .unwrap()
                 .is_none()
         );

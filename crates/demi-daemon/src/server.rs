@@ -349,6 +349,8 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 rpc_method::PROJECT_RECOVER_HELD
                     | rpc_method::PROJECT_TAKE_QUIET
                     | rpc_method::PROJECT_HANDBACK_QUIET
+                    | rpc_method::PROJECT_HANDBACK_LIVE
+                    | rpc_method::PROJECT_TAKE_ARCHIVE
                     | rpc_method::ARTIFACTS_UNPUBLISH
             )
         {
@@ -992,6 +994,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         capabilities.push(authority::AUTHORITY_CAPABILITY.into());
         capabilities.push(authority::QUIET_TAKE_CAPABILITY.into());
         capabilities.push(authority::QUIET_HANDBACK_CAPABILITY.into());
+        capabilities.push(authority::LIVE_HANDOFF_CAPABILITY.into());
         if d.cfg.harness.supports_lightweight() {
             capabilities.push(project::LIGHTWEIGHT_PROJECTS_CAPABILITY.into());
             capabilities.push(project::PROJECT_REPOSITORY_CAPABILITY.into());
@@ -1555,6 +1558,26 @@ async fn call(
                 .await
                 .map_err(transaction_write_error)?)
         }
+        rpc_method::PROJECT_TAKE_ARCHIVE => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let p: authority::TakeArchiveParams = params(p)?;
+            validate_operation_id(&p.take.operation_id)?;
+            ok(d.reg
+                .coordination
+                .transfer(d, Transfer::TakeArchive(&p))
+                .await
+                .map_err(transaction_write_error)?)
+        }
+        rpc_method::PROJECT_HANDBACK_LIVE => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let p: HandbackQuietParams = params(p)?;
+            validate_operation_id(&p.operation_id)?;
+            ok(d.reg
+                .coordination
+                .transfer(d, Transfer::HandbackLive(&p))
+                .await
+                .map_err(transaction_write_error)?)
+        }
         rpc_method::PROJECT_HANDBACK => {
             require_authority_owner(caller_kind, caller_id.as_ref())?;
             let p: HandbackParams = params(p)?;
@@ -1782,7 +1805,13 @@ async fn call(
         rpc_method::AGENTS_LIST => {
             let rows: crate::util::Result<Vec<_>> = visible_agents(d, caller_id.as_ref())?
                 .iter()
-                .map(|a| if owner { d.owner_row(a) } else { d.reg.row(a) })
+                .map(|a| {
+                    if owner {
+                        d.owner_row(a)
+                    } else {
+                        visible_row(d, caller_id.as_ref(), a)
+                    }
+                })
                 .collect();
             ok(rows.map_err(refused)?)
         }
@@ -1808,13 +1837,13 @@ async fn call(
             // Consistency for the native tools, not an access control.
             let requests = match &caller_id {
                 Some(caller) if !is_in_subtree(d, caller, &p.id, false)? => Vec::new(),
-                _ => d.reg.open_requests(Some(&p.id)).map_err(refused)?,
+                _ => visible_requests(d, caller_id.as_ref(), &p.id)?,
             };
             ok(AgentDetail {
                 row: if owner {
                     d.owner_row(&rec)
                 } else {
-                    d.reg.row(&rec)
+                    visible_row(d, caller_id.as_ref(), &rec)
                 }
                 .map_err(refused)?,
                 requests,
@@ -1834,7 +1863,7 @@ async fn call(
             ok(if owner {
                 d.owner_row(&rec)
             } else {
-                d.reg.row(&rec)
+                visible_row(d, caller_id.as_ref(), &rec)
             }
             .map_err(refused)?)
         }
@@ -1843,12 +1872,14 @@ async fn call(
             ok(d.spawn(spec, caller_id.as_ref()).await.map_err(refused)?)
         }
         rpc_method::AGENTS_SEND => {
+            let fenced_human = owner && p.get("authority").is_some_and(|value| !value.is_null());
             let p: SendParams = params(p)?;
             authorize_target(d, caller_id.as_ref(), &p.id, "send to", true)?;
             let text = attribute_message(d, caller_id.as_ref(), &p.id, p.text).await?;
             let mode = p.mode;
             let origin = caller_origin(d, caller_id.as_ref())?;
             ok(ask(d, &p.id, |reply| Cmd::Send {
+                fenced_human,
                 conversation_generation: p.conversation_generation.or(implicit_send_generation),
                 text,
                 mode,
@@ -1932,6 +1963,14 @@ async fn call(
         rpc_method::AGENTS_CONTROL => {
             let p: AgentControlParams = params(p)?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "control")?;
+            if matches!(
+                p.action,
+                demi_protocol::control::AgentControl::CopyAssistantText
+                    | demi_protocol::control::AgentControl::ExportHtml { .. }
+                    | demi_protocol::control::AgentControl::GetSessionName
+            ) {
+                require_history_access(d, caller_id.as_ref(), &p.id)?;
+            }
             let conversation_generation = tui_conversation_generation(
                 p.conversation_generation,
                 caller_kind,
@@ -2082,6 +2121,7 @@ async fn call(
         rpc_method::ATTACH_BEGIN => {
             let p: AttachBeginParams = params(p)?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "attach to")?;
+            require_history_access(d, caller_id.as_ref(), &p.id)?;
             ok(ask(d, &p.id, |reply| Cmd::AttachBegin {
                 force: p.force,
                 reply,
@@ -2120,6 +2160,7 @@ async fn call(
                 ));
             }
             let rec = visible_agent(d, caller_id.as_ref(), &p.id)?;
+            require_history_access(d, caller_id.as_ref(), &rec.id)?;
             let before = p.before;
             let live = if let Some(h) = d.existing_handle(&p.id) {
                 let (tx, rx) = oneshot::channel();
@@ -2193,7 +2234,7 @@ async fn call(
                         .can_read(&d.reg, caller_id.as_ref(), &id)
                         .map_err(refused)?
                     {
-                        requests.extend(d.reg.open_requests(Some(&id)).map_err(refused)?);
+                        requests.extend(visible_requests(d, caller_id.as_ref(), &id)?);
                     }
                 }
                 requests.sort_by(|a, b| {
@@ -2226,6 +2267,12 @@ async fn call(
                 && !is_in_subtree(d, caller, &req.agent_id, false)?
             {
                 return Err(refused("request is outside the caller's subtree"));
+            }
+            if !may_see_request(d, caller_id.as_ref(), &p.request_id).map_err(refused)? {
+                return Err(no_effect(
+                    NoEffect::Refused,
+                    "this request stays with the owner",
+                ));
             }
             if matches!(state, RequestState::Answered | RequestState::Answering) {
                 return Err(refused("already answered"));

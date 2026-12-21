@@ -58,6 +58,8 @@ methods! {
     PROJECT_AUTHORITY: "project.authority", ProjectAuthorityParams => ProjectAuthorityResult;
     PROJECT_TAKE: "project.take", TakeParams => TransferReceipt;
     PROJECT_TAKE_QUIET: "project.takeQuiet", TakeParams => TransferReceipt;
+    PROJECT_TAKE_ARCHIVE: "project.takeArchive", TakeArchiveParams => TransferReceipt;
+    PROJECT_HANDBACK_LIVE: "project.handbackLive", HandbackQuietParams => TransferReceipt;
     PROJECT_HANDBACK: "project.handback", HandbackParams => TransferReceipt;
     PROJECT_HANDBACK_QUIET: "project.handbackQuiet", HandbackQuietParams => TransferReceipt;
     PROJECT_NEW_LEAD_REPLIES: "project.newLeadReplies", NewLeadRepliesParams => Vec<AgentId>;

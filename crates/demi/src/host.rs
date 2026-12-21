@@ -11,8 +11,9 @@ use demi_protocol::artifact::{
 };
 use demi_protocol::authority::{
     AUTHORITY_CAPABILITY, AuthorityFence, AuthorityParams, HandbackQuietParams,
-    ProjectAuthorityParams, ProjectAuthorityResult, QUIET_HANDBACK_CAPABILITY,
-    QUIET_TAKE_CAPABILITY, TakeParams, TransferReceipt,
+    LIVE_HANDOFF_CAPABILITY, ProjectAuthorityParams, ProjectAuthorityResult,
+    QUIET_HANDBACK_CAPABILITY, QUIET_TAKE_CAPABILITY, TakeArchiveParams, TakeParams,
+    TransferReceipt,
 };
 use demi_protocol::chat::{
     self, ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
@@ -114,6 +115,16 @@ fn require_owner_authority(client: &Client, paths: &Paths) -> CallResult<()> {
     if inherited_agent_id(paths).is_some() || !client.has_capability(AUTHORITY_CAPABILITY) {
         return Err(CallError::not_attempted(
             "Owner project authority unavailable on this connection",
+        ));
+    }
+    Ok(())
+}
+
+fn require_live_handoff(client: &Client, paths: &Paths) -> CallResult<()> {
+    require_owner_authority(client, paths)?;
+    if !client.has_capability(LIVE_HANDOFF_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Live project handoffs unavailable on this connection",
         ));
     }
     Ok(())
@@ -293,12 +304,20 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
         mode: SendMode,
         authority: Option<AuthorityFence>,
         conversation_generation: Option<u32>,
+        live_handoff: bool,
     ) -> OperationResult<Disposition> {
+        if live_handoff && authority.is_none() {
+            return Err(OperationError::NotAttempted(
+                "Shared project replies require a current authority fence".into(),
+            ));
+        }
         if authority.is_none() && conversation_generation.is_none() {
             return self.send(id, text, mode);
         }
         let mut client = self.connect()?;
-        if authority.is_some() {
+        if live_handoff {
+            require_live_handoff(&client, &self.0).map_err(operation_error)?;
+        } else if authority.is_some() {
             require_owner_authority(&client, &self.0).map_err(operation_error)?;
         }
         if conversation_generation.is_some() {
@@ -334,6 +353,18 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
             .map_err(operation_error)
     }
 
+    fn project_take_archive(&self, params: TakeArchiveParams) -> OperationResult<TransferReceipt> {
+        let mut client = self.connect()?;
+        require_live_handoff(&client, &self.0).map_err(operation_error)?;
+        client
+            .request(
+                method::PROJECT_TAKE_ARCHIVE,
+                &params,
+                "decode archive and takeover receipt",
+            )
+            .map_err(operation_error)
+    }
+
     fn project_handback_quiet(
         &self,
         params: HandbackQuietParams,
@@ -345,6 +376,21 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
                 method::PROJECT_HANDBACK_QUIET,
                 &params,
                 "decode quiet handback receipt",
+            )
+            .map_err(operation_error)
+    }
+
+    fn project_handback_live(
+        &self,
+        params: HandbackQuietParams,
+    ) -> OperationResult<TransferReceipt> {
+        let mut client = self.connect()?;
+        require_live_handoff(&client, &self.0).map_err(operation_error)?;
+        client
+            .request(
+                method::PROJECT_HANDBACK_LIVE,
+                &params,
+                "decode live handback receipt",
             )
             .map_err(operation_error)
     }
@@ -487,6 +533,7 @@ impl demi_tui::Host for TuiHost {
             project_authority_available: require_owner_authority(client, &self.paths).is_ok(),
             quiet_handback_available: require_quiet_handback(client, &self.paths).is_ok(),
             quiet_take_available: require_quiet_take(client, &self.paths).is_ok(),
+            live_handoff_available: require_live_handoff(client, &self.paths).is_ok(),
             director_topics_available: require_director_topics(client).is_ok(),
             lightweight_projects_available: require_lightweight_projects(client, &self.paths)
                 .is_ok(),

@@ -38,6 +38,7 @@ fn with_push(dir: &Path, extra: &str) -> (Actor, PathBuf, mpsc::UnboundedReceive
             notification_restored: a.notification_restored.clone(),
             delivery_hold: a.delivery_hold.clone(),
             rpc_live: Arc::default(),
+            protection: a.protection.boundary.clone(),
             done: watch::channel(false).1,
         },
     );
@@ -109,6 +110,7 @@ async fn ntfy_fresh_root_attention_does_not_wait_for_an_unrelated_actor() {
                 notification_restored: restored.clone(),
                 delivery_hold: Arc::new(AtomicBool::new(false)),
                 rpc_live: Arc::default(),
+                protection: Arc::default(),
                 done: watch::channel(false).1,
             },
         );

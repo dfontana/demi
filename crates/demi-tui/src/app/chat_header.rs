@@ -183,6 +183,12 @@ impl ChatHeader {
         !self.badges[Badge::Inbox as usize].is_empty()
     }
 
+    pub(super) fn authority_painted(&self, id: &AgentId) -> bool {
+        self.painted_recipient.as_ref() == Some(id)
+            && !self.identity.is_empty()
+            && !self.badges[Badge::Handler as usize].is_empty()
+    }
+
     pub(super) fn clear_picker_hits(&mut self) {
         if let Some(detail) = &mut self.detail {
             detail.clear_hits();

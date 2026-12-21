@@ -457,6 +457,112 @@ fn immediate_attach_waits_for_prompt_receipt_before_closing_rpc_stdin() {
 }
 
 #[test]
+fn held_attach_history_survives_handback_even_without_a_settled_result() {
+    for case in ["private", "read-only", "restart"] {
+        let mut w = World::for_attach();
+        w.start_attach();
+        let mut owner = w.client();
+        let root = common::ensure_director(&mut owner);
+        let mut parent = w.agent_client(&root);
+        let lead = parent.id(
+            "agents.spawn",
+            json!({"role":"worker","cwd":w.path("work"),"name":"Atlas"}),
+        );
+        owner.idle(&lead);
+        assert!(parent.request("transcript.get", json!({"id":lead})).is_ok());
+        let take = owner.ok(
+            "project.takeQuiet",
+            json!({"directorId":root,"leadId":lead,
+            "expectedRevision":0,"operationId":"01M9TH7A28JVDZ30P89K9R0045"}),
+        );
+        assert_eq!(take["disposition"]["status"], "applied");
+        let entries = [
+            message_entry("private-user", None, "user", "Inspect privately"),
+            message_entry(
+                "private-reply",
+                Some("private-user"),
+                "assistant",
+                "Private findings",
+            ),
+        ];
+        let gate = w.pi_gate("pause rejoin hydration");
+        if case == "read-only" {
+            write_session(
+                &w,
+                &lead,
+                &[message_entry("seed", None, "user", "Shared input")],
+            );
+            hydration_case(&w, "seed", vec![], "seed");
+        } else {
+            let mut emit = vec![
+                json!({"reply":{"success":true,"data":{"entries":entries,"leafId":"private-reply"}}}),
+            ];
+            if case == "restart" {
+                emit.insert(0, json!({"wait":gate.path()}));
+            }
+            w.expect_case(
+                "worker",
+                vec![json!({"expect":{"type":"get_entries"},"emit":emit})],
+            );
+        }
+        owner.begin(&lead, false);
+        assert!(wait(|| w.path(&format!("home/attached-{lead}")).exists()));
+        if case != "read-only" {
+            write_session(&w, &lead, &entries);
+        }
+        w.finish(&lead);
+        if case == "restart" {
+            let _blocked = gate.wait_for_peer();
+            assert_eq!(owner.state(&lead)["state"], "resuming");
+            w.kill_daemon();
+            w.start_attach();
+            owner = w.client();
+            assert_eq!(owner.state(&lead)["state"], "failed");
+        } else {
+            owner.completed(&lead);
+            assert_eq!(
+                owner.message_text(&lead).contains("Private findings"),
+                case == "private"
+            );
+            owner.ok("agents.stop", json!({"id":lead,"mode":"park"}));
+            owner.until(&lead, "parked", |r| r["lifecycle"]["state"] == "parked");
+        }
+        assert_eq!(
+            sql(&w, "SELECT COUNT(*) FROM project_private_results"),
+            json!([[0]])
+        );
+        let protected = case != "read-only";
+        assert_eq!(
+            sql(&w, "SELECT active FROM project_live_work"),
+            if protected { json!([[0]]) } else { json!([]) }
+        );
+        let hand = owner.ok(
+            "project.handbackLive",
+            json!({"directorId":root,"leadId":lead,
+            "expectedRevision":1,"operationId":"01M9TH7A28JVDZ30P89K9R0046"}),
+        );
+        assert_eq!(hand["disposition"]["status"], "applied", "{hand}");
+        let check = |w: &World| {
+            let result = w
+                .agent_client(&root)
+                .request("transcript.get", json!({"id":lead}));
+            assert_eq!(result.is_err(), protected, "{case}: {result:?}");
+            if case == "private" {
+                assert!(w.client().message_text(&lead).contains("Private findings"));
+            }
+            assert_eq!(
+                sql(w, "SELECT value FROM meta WHERE key='schema_version'"),
+                json!([[if protected { "9" } else { "3" }]])
+            );
+        };
+        check(&w);
+        w.restart();
+        check(&w);
+        w.stop_daemon();
+    }
+}
+
+#[test]
 fn restart_midstream_after_completed_attach_keeps_hydration_and_partial_reply() {
     let mut w = World::for_attach();
     w.start_attach();

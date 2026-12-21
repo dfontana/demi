@@ -406,6 +406,8 @@ impl App {
                 self.fresh.available = snapshot.director_fresh_available;
                 self.direct.quiet_supported = snapshot.quiet_handback_available;
                 self.direct.quiet_take_supported = snapshot.quiet_take_available;
+                self.direct.live_supported =
+                    snapshot.project_authority_available && snapshot.live_handoff_available;
                 self.direct_snapshot(snapshot.project_authority_available);
                 self.set_director_topics_available(snapshot.director_topics_available);
                 self.set_lightweight_projects_available(snapshot.lightweight_projects_available);
@@ -1766,6 +1768,7 @@ impl App {
                     }
                 }
                 let id = submission.id.clone();
+                let shared_reply = submission.topic.is_none() && self.direct_shared_reply(&id);
                 let conversation_generation = epoch
                     .filter(|bound| self.fresh.available && self.tracked_conversation(bound))
                     .map(|bound| bound.generation);
@@ -1802,6 +1805,7 @@ impl App {
                                 submission.mode,
                                 submission.authority,
                                 conversation_generation,
+                                shared_reply,
                             )
                         }
                     },
@@ -1829,8 +1833,14 @@ impl App {
                         super::TransferCommand::TakeQuiet(params) => {
                             transport.project_take_quiet(params)
                         }
+                        super::TransferCommand::TakeArchive(params) => {
+                            transport.project_take_archive(params)
+                        }
                         super::TransferCommand::HandbackQuiet(params) => {
                             transport.project_handback_quiet(params)
+                        }
+                        super::TransferCommand::HandbackLive(params) => {
+                            transport.project_handback_live(params)
                         }
                     },
                     move |result| Receipt::ProjectTransfer {

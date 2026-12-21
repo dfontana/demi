@@ -4,7 +4,7 @@ use crate::admission::Prompt;
 use crate::registry::Reported;
 use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
-use demi_adapters::driver::{ControlResponse, TopicPromptReceipt};
+use demi_adapters::driver::{ControlResponse, Idle, TopicPromptReceipt};
 use demi_protocol::daemon::Disposition;
 use tokio::sync::oneshot;
 
@@ -245,6 +245,15 @@ impl Actor {
         request_id: String,
         result: std::result::Result<ControlResponse, String>,
     ) {
+        if let Ok(ControlResponse::SessionState { quiescent, .. }) = &result {
+            self.protection.observe_native_idle(
+                *quiescent
+                    && self
+                        .codec
+                        .as_ref()
+                        .is_some_and(|codec| codec.idle() == Idle::Confirmed),
+            );
+        }
         // Every state reply, including idle probes nobody awaits, says what
         // the harness is really running; rows show it.
         if let Ok(ControlResponse::SessionState {

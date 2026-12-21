@@ -207,13 +207,25 @@ fn workspace_free_lead_reaches_parent_and_descendants_using_regular_policy() {
     assert_eq!(sql(&world, "SELECT COUNT(*) FROM workspaces"), json!([[0]]));
     assert_eq!(bridge.row(&leaf)["parentId"], child);
     let wire = format_agent_message(OPENING, &AgentId(lead.to_owned()), DEEP_NOTE);
-    world.expect_prompt(&wire, "Options checked.");
+    // Register the lead's actual wait before allowing settlement. Starting
+    // a poll after Idle races the ordinary push to the immediate parent.
+    let gate = world.pi_gate("deep result");
+    let mut exchange = pi_text_exchange(&wire, "Options checked.");
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(3, json!({"wait":gate.path()}));
+    world.expect_case("worker", vec![exchange]);
     assert_eq!(bridge.ok(AGENTS_SEND, send(&leaf, DEEP_NOTE)), "sent");
+    let release = gate.wait_for_peer();
+    let mut waiting = world.agent_client(lead);
+    let ids = json!({"ids":[leaf],"timeoutMs":12000});
+    let wait = std::thread::spawn(move || waiting.ok(AGENTS_WAIT, ids));
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert!(!wait.is_finished());
+    release.release();
+    assert_eq!(wait.join().unwrap()["deliveries"][0]["workerId"], leaf);
     assert_message(&mut owner, &leaf, &lead_row, DEEP_NOTE);
-    assert_eq!(
-        bridge.ok(AGENTS_WAIT, json!({"ids":[leaf],"timeoutMs":0}))["deliveries"][0]["workerId"],
-        leaf
-    );
     assert!(
         bridge
             .request(

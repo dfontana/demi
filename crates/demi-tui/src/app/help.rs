@@ -371,8 +371,16 @@ impl App {
                 .position(|b| b.action == LeaderAction::ToggleHandler)
             {
                 let binding = bindings.remove(index);
-                if leader.anchor.toggle_scope().is_some() {
+                if let Some(scope) = leader.anchor.toggle_scope() {
                     lines.push(self.leader_binding_line(binding));
+                    if scope.live_handback && self.leader_action_available(binding.action) {
+                        lines.push(Line::styled(
+                            "Private replies and open decisions stay with you.",
+                            surface::CONSEQUENCE,
+                        ));
+                    }
+                    // "h" cannot commit until the entire action and its consequence
+                    // (including wrapped rows) are in the painted menu.
                     quiet_rows = if width >= 24 {
                         surface::rows(lines.clone(), area.width).len()
                     } else {
@@ -517,7 +525,9 @@ impl App {
                 .map_or_else(
                     || binding.label.to_owned(),
                     |(scope, supported)| {
-                        if supported {
+                        if supported && scope.live_handback {
+                            "Hand back · director reuses this context".into()
+                        } else if supported {
                             scope.toggle_label().to_owned()
                         } else {
                             format!("{} · unavailable", scope.toggle_label())

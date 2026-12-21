@@ -6,6 +6,8 @@ mod chat;
 pub(crate) mod conversations;
 pub(crate) mod lead_replies;
 mod lightweight;
+mod live;
+mod live_schema;
 mod opening;
 mod project_updates;
 mod result_sources;
@@ -498,10 +500,11 @@ impl Registry {
                         | conversations::SCHEMA_VERSION
                         | lightweight::REPOSITORY_SCHEMA_VERSION
                         | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+                        | live_schema::SCHEMA_VERSION
                 )
             ) {
                 return Err(format!(
-                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}, {}, {}, {}); \
+                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}, {}, {}, {}, {}); \
                      no automatic migration or reset. See docs/guide.md before switching versions",
                     version.as_deref().unwrap_or("unknown"),
                     path.display(),
@@ -511,6 +514,7 @@ impl Registry {
                     conversations::SCHEMA_VERSION,
                     lightweight::REPOSITORY_SCHEMA_VERSION,
                     lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION,
+                    live_schema::SCHEMA_VERSION,
                 ));
             }
             if matches!(
@@ -522,6 +526,7 @@ impl Registry {
                         | conversations::SCHEMA_VERSION
                         | lightweight::REPOSITORY_SCHEMA_VERSION
                         | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+                        | live_schema::SCHEMA_VERSION
                 )
             ) {
                 conn.prepare(
@@ -541,6 +546,7 @@ impl Registry {
                         | conversations::SCHEMA_VERSION
                         | lightweight::REPOSITORY_SCHEMA_VERSION
                         | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+                        | live_schema::SCHEMA_VERSION
                 )
             ) {
                 conn.prepare("SELECT l.name_revision, cr.lead_id, cr.intent_digest FROM lightweight_leads l CROSS JOIN lightweight_creates cr LIMIT 0")
@@ -553,6 +559,7 @@ impl Registry {
                         | conversations::SCHEMA_VERSION
                         | lightweight::REPOSITORY_SCHEMA_VERSION
                         | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+                        | live_schema::SCHEMA_VERSION
                 )
             ) {
                 conn.prepare(
@@ -567,6 +574,7 @@ impl Registry {
                 Some(
                     lightweight::REPOSITORY_SCHEMA_VERSION
                         | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+                        | live_schema::SCHEMA_VERSION
                 )
             ) {
                 conn.prepare(
@@ -583,12 +591,16 @@ impl Registry {
                 .map_err(ctx(
                     "incompatible registry schema: missing turn identity; see docs/guide.md",
                 ))?;
-            rotation_schema = matches!(
+            let live_rotation = live_schema::check_schema(
+                &conn,
+                version.as_deref() == Some(live_schema::SCHEMA_VERSION),
+            )?;
+            rotation_schema = live_rotation.unwrap_or(matches!(
                 version.as_deref(),
                 Some(
                     conversations::SCHEMA_VERSION | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
                 )
-            );
+            ));
             conversations::check_schema(&conn, rotation_schema)?;
         }
         conn.execute_batch(
@@ -612,6 +624,7 @@ impl Registry {
             .map_err(ctx("project authority schema"))?;
         tx.execute_batch(lightweight::DDL)
             .map_err(ctx("lightweight project schema"))?;
+        live_schema::install(&tx).map_err(ctx("live handoff schema"))?;
         tx.execute_batch(opening::DDL)
             .map_err(ctx("lightweight opening schema"))?;
         tx.execute_batch(boards::DDL).map_err(ctx("board schema"))?;
@@ -762,6 +775,7 @@ impl Registry {
                 Self::insert_workspace_on(tx, workspace)?;
             }
             Self::insert_agent_on(tx, a)?;
+            live::inherit_work(tx, a)?;
             Self::plan_repo_board_grant(tx, a, board_stores.0)?;
             if !board_stores.1.is_empty() && !a.is_root_director() {
                 return Err(
@@ -1424,7 +1438,20 @@ impl Registry {
     }
 
     pub(crate) fn save_lease(&self, id: &AgentId, lease: &crate::attach::Lease) -> Result<()> {
+        // Recovery cannot assume an interrupted interactive return was read-only.
+        self.save_lease_with_proof(id, lease, false)
+    }
+
+    pub(crate) fn save_lease_with_proof(
+        &self,
+        id: &AgentId,
+        lease: &crate::attach::Lease,
+        history_unchanged: bool,
+    ) -> Result<()> {
         self.with_tx(|tx| {
+            if !lease.active() && !history_unchanged {
+                live::protect_attach_history(tx, id, &lease.status.lease_id)?;
+            }
             tx.execute(
                 "INSERT INTO attach_leases(lease_id, agent_id, payload) VALUES (?1, ?2, ?3)
                  ON CONFLICT(lease_id) DO UPDATE SET payload = excluded.payload",
@@ -1851,7 +1878,7 @@ impl Registry {
     pub fn open_request(&self, req: &InteractionRequest, launch: u32) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO requests(id, agent_id, launch_n, native_id, payload, state, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
@@ -1864,6 +1891,10 @@ impl Registry {
                     req.created_at.0 as i64
                 ],
             )?;
+            // A replay must not rewrite the privacy decision of the original open.
+            if inserted == 1 {
+                live::tag_request(&tx, req)?;
+            }
             // Replayed open events keep their original route state; only a
             // request without a route record gets one pending parent delivery.
             tx.execute(

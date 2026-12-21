@@ -217,8 +217,9 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
     tui.wait_for("same lead draft after handback", WAIT, |t| {
         t.inserting(LEAD_DRAFT)
     });
-    tui.key(b"\r");
-    show(&mut tui, "Send unavailable");
+    // Enter would now be a shared steer. Inspect the warning but keep
+    // this private draft unsent across the second change of handler.
+    show(&mut tui, "Shared reply");
     show(&mut tui, LEAD_DRAFT);
     transcript_focus(&mut tui);
     tui.key(b" p");

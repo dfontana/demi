@@ -13,6 +13,7 @@ mod log;
 #[cfg(test)]
 mod opening_tests;
 mod policy;
+mod protection;
 #[cfg(test)]
 mod refusal_tests;
 mod ring;
@@ -155,6 +156,9 @@ pub enum Cmd {
     },
     Send {
         conversation_generation: Option<u32>,
+        /// The socket admitted Human Send with an exact authority fence.
+        /// Recheck that target's decision state in mailbox order.
+        fenced_human: bool,
         text: String,
         mode: SendMode,
         origin: Origin,
@@ -267,6 +271,7 @@ pub struct Handle {
     notification_restored: Arc<AtomicBool>,
     delivery_hold: Arc<AtomicBool>,
     rpc_live: Arc<AtomicBool>,
+    protection: Arc<protection::Boundary>,
     done: watch::Receiver<bool>,
 }
 
@@ -275,6 +280,14 @@ impl Handle {
     /// request pushes wait and reach it later as one new turn.
     pub(crate) fn holds_deliveries(&self) -> bool {
         self.delivery_hold.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn protected_work_may_continue(&self) -> bool {
+        self.protection.may_continue()
+    }
+
+    pub(crate) fn recheck_protected_work(&self) {
+        self.protection.recheck.notify_one();
     }
 
     pub(crate) fn rpc_live(&self) -> bool {
@@ -304,6 +317,7 @@ impl Handle {
                 notification_restored: Arc::default(),
                 delivery_hold: Arc::default(),
                 rpc_live: Arc::new(AtomicBool::new(true)),
+                protection: Arc::default(),
                 done: watch::channel(false).1,
             },
             rx,
@@ -326,6 +340,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         notification_restored: actor.notification_restored.clone(),
         delivery_hold: actor.delivery_hold.clone(),
         rpc_live: actor.rpc_live.clone(),
+        protection: actor.protection.boundary.clone(),
         done,
     };
     tokio::spawn(async move {
@@ -469,6 +484,7 @@ struct Actor {
     /// Prompt ids whose execution might not yet be reflected in run_status.
     pending_prompts: HashSet<String>,
     launch_coordination: Option<crate::authority::Permit>,
+    protection: protection::Work,
     checking_idle: bool,
     /// Starts only after a fresh harness idle confirmation; never restored
     /// across daemon restarts.
@@ -709,6 +725,7 @@ impl Actor {
             awaiting_input: false,
             pending_prompts: HashSet::new(),
             launch_coordination: None,
+            protection: protection::Work::default(),
             checking_idle: false,
             idle_since: None,
             removed: false,
@@ -769,6 +786,8 @@ impl Actor {
         let auto_park_recheck = auto_park_recheck.max(AUTO_PARK_MIN_RECHECK);
         let mut auto_park_tick = tokio::time::interval(auto_park_recheck);
         auto_park_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let protection = self.protection.boundary.clone();
+        let mut recheck = false;
         loop {
             if self.d.closing() {
                 self.shutdown().await;
@@ -788,14 +807,7 @@ impl Actor {
                 .and_then(|c| c.next_deadline())
                 .filter(|d| self.rpc_live.load(Ordering::Relaxed) && self.tick_for != Some(*d));
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
-            // Push must not confuse a prompt awaiting its receipt (or a
-            // queued command) with an idle director/tree.
-            if self.launch_coordination.is_some()
-                && (self.conn.is_none()
-                    || (!self.runtime().input_or_driver_busy() && !self.receipts.outstanding()))
-            {
-                self.launch_coordination = None;
-            }
+            self.release_launch_coordination();
             let runtime = self.runtime();
             self.notification_busy.store(
                 runtime.busy_for_notifications(!rx.is_empty()),
@@ -803,10 +815,18 @@ impl Actor {
             );
             self.delivery_hold
                 .store(runtime.holds_deliveries(!rx.is_empty()), Ordering::Relaxed);
+            // Protection has its own authority fence. Its registry checks and
+            // observation-only idle probes don't extend the delivery hold.
+            if rx.is_empty() {
+                self.finish_protection(recheck).await;
+                recheck = false;
+            }
             tokio::select! {
                 _ = shutdown.changed() => {},
+                _ = protection.recheck.notified() => recheck = true,
                 cmd = rx.recv() => match cmd {
                     Some(c) => {
+                        self.begin_protected_activity();
                         self.notification_busy.store(true, Ordering::Relaxed);
                         self.delivery_hold.store(true, Ordering::Relaxed);
                         if !self.d.closing() { self.command(c).await; }
@@ -814,18 +834,26 @@ impl Actor {
                     None => break,
                 },
                 event = next_pipe(&mut self.conn) => {
+                    self.begin_protected_activity();
                     self.notification_busy.store(true, Ordering::Relaxed);
                     self.delivery_hold.store(true, Ordering::Relaxed);
                     self.pipe_event(event).await;
                     self.release_staged_barrier_if_done();
                 },
                 () = sleep_until(deadline.map(instant_of)) => {
+                    self.begin_protected_activity();
                     self.tick_for = deadline;
                     self.record_frame(Dir::Tick, Vec::new()).await;
                 }
                 () = sleep_until(stop_due), if !self.d.closing() => self.stop_timeout().await,
                 _ = attach_tick.tick(), if !self.d.closing() && self.attach.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
-                _ = auto_park_tick.tick(), if !self.d.closing() && self.conn.is_some() => self.auto_park_check(&rx).await,
+                _ = auto_park_tick.tick(), if !self.d.closing()
+                    && (self.conn.is_some() || self.protection.waiting_for_writer_proof) => {
+                    if self.conn.is_some() {
+                        self.begin_protected_activity();
+                        self.auto_park_check(&rx).await;
+                    }
+                },
             }
             if self.removed {
                 break;

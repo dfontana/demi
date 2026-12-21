@@ -5,7 +5,10 @@
 //! The SQLite epoch is the authority; these permits just drain old effects.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+mod claims;
 use std::time::Duration;
 
 use demi_protocol::agent::Lifecycle;
@@ -23,14 +26,25 @@ pub(crate) struct Coordinator(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     active: HashMap<AgentId, usize>,
+    // Pin only the protected sender/recipient, not sibling actors, while
+    // its private bytes are already on their way to a native writer.
+    finishing: HashMap<AgentId, Finishing>,
     switching: HashSet<AgentId>,
     replacing: HashSet<AgentId>,
 }
 
-/// Empty for an operation entirely within an agent's own branch.
+#[derive(Default)]
+struct Finishing {
+    count: usize,
+    recheck: Option<Arc<tokio::sync::Notify>>,
+}
+
+/// A read or mutation is pinned through its exact effect, not through the
+/// recipient's subsequent work. Even internal replies may contain private data.
 pub(crate) struct Permit {
     gate: Arc<Mutex<State>>,
     leads: Vec<AgentId>,
+    actors: Vec<AgentId>,
 }
 
 impl Permit {
@@ -42,6 +56,19 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.gate.lock().unwrap();
+        for id in &self.actors {
+            let entry = state
+                .finishing
+                .get_mut(id)
+                .expect("registered actor permit");
+            entry.count -= 1;
+            if entry.count == 0
+                && let Some(entry) = state.finishing.remove(id)
+                && let Some(recheck) = entry.recheck
+            {
+                recheck.notify_one();
+            }
+        }
         for lead in &self.leads {
             let count = state
                 .active
@@ -107,6 +134,27 @@ fn check_fence(a: Option<&ProjectAuthority>, fence: Option<&AuthorityFence>) -> 
 }
 
 impl Coordinator {
+    /// Serialize only the edge of actor activity with the transfer snapshot;
+    /// the actor's work itself never runs under this lock.
+    pub(crate) fn actor_activity(&self, dirty: &AtomicBool) {
+        let _gate = self.0.lock().unwrap();
+        dirty.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn at_actor_boundary(
+        &self,
+        id: &AgentId,
+        recheck: &Arc<tokio::sync::Notify>,
+        f: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        let mut gate = self.0.lock().unwrap();
+        if let Some(active) = gate.finishing.get_mut(id) {
+            active.recheck = Some(recheck.clone());
+            return Ok(false);
+        }
+        f()
+    }
+
     /// List-style reads may skip held parts of a tree; they must not abort
     /// normal operations in the remainder. Exact actions use `admit` instead.
     pub(crate) fn can_read(
@@ -138,6 +186,7 @@ impl Coordinator {
         if caller.is_none() && matches!(action, Action::Read) {
             return Ok(Permit {
                 gate: self.0.clone(),
+                actors: Vec::new(),
                 leads: Vec::new(),
             });
         }
@@ -147,14 +196,40 @@ impl Coordinator {
         let to = reg.authority(target)?;
         let from = caller.map(|id| reg.authority(id)).transpose()?.flatten();
         let mut leads = Vec::new();
-        if let Some(a) = &to
-            && !same_branch(a, from.as_ref())
+        let mut actors = Vec::new();
+        let private_sender = if let Some(sender) = caller
+            && from.is_some()
+            && reg.protected_work(sender)?
         {
+            actors.push(sender.clone());
+            true
+        } else {
+            false
+        };
+        if let Some(a) = &to {
+            let internal = same_branch(a, from.as_ref());
             if s.switching.contains(&a.lead_id) || s.replacing.contains(&a.director_id) {
                 return Err("project coordination is changing; refresh before acting".into());
             }
-            if caller.is_some() && a.handler == ProjectHandler::Owner {
+            if caller.is_some() && !internal && a.handler == ProjectHandler::Owner {
                 return Err("the owner is handling this project directly".into());
+            }
+            if a.handler == ProjectHandler::Director && !matches!(action, Action::Read) {
+                let protected = reg.protected_work(target)?;
+                let sender_private = internal && private_sender;
+                if protected && !actors.contains(target) {
+                    actors.push(target.clone());
+                }
+                // An owner can still answer the original request or manage
+                // the writer. Shared steering never joins an older private run.
+                if (protected
+                    && !(sender_private
+                        || caller.is_none()
+                            && matches!(action, Action::Respond { .. } | Action::Mutate)))
+                    || (sender_private && !protected)
+                {
+                    return Err("retry after private run".into());
+                }
             }
             if matches!(action, Action::Remove) && target == &a.lead_id {
                 if a.handler == ProjectHandler::Owner {
@@ -172,6 +247,7 @@ impl Coordinator {
             && !same_branch(a, to.as_ref())
         {
             if a.handler == ProjectHandler::Owner
+                || private_sender
                 || s.switching.contains(&a.lead_id)
                 || s.replacing.contains(&a.director_id)
             {
@@ -187,12 +263,14 @@ impl Coordinator {
                 Action::Send { fence, legacy_cli } => {
                     check_fence(to.as_ref(), fence)?;
                     if let Some(a) = &to
-                        && !(a.handler == ProjectHandler::Owner && fence.is_some()
-                            || legacy_cli && fence.is_none() && a.revision == 0)
+                        && fence.is_none()
+                        && !(legacy_cli && a.revision == 0)
                     {
-                        return Err("work directly with the project and refresh its authority before sending".into());
+                        return Err("refresh project authority before sending".into());
                     }
-                    if reg.owner_decision_pending(target)? {
+                    if reg.owner_decision_pending(target)?
+                        || fence.is_some() && reg.target_decision_pending(target)?
+                    {
                         return Err("resolve the outstanding owner decision before sending".into());
                     }
                 }
@@ -217,11 +295,15 @@ impl Coordinator {
                 _ => {}
             }
         }
+        for id in &actors {
+            s.finishing.entry(id.clone()).or_default().count += 1;
+        }
         for lead in &leads {
             *s.active.entry(lead.clone()).or_default() += 1;
         }
         Ok(Permit {
             gate: self.0.clone(),
+            actors,
             leads,
         })
     }
@@ -234,6 +316,7 @@ impl Coordinator {
         let Some(a) = reg.authority(id)? else {
             return Ok(Some(Permit {
                 gate: self.0.clone(),
+                actors: Vec::new(),
                 leads: Vec::new(),
             }));
         };
@@ -243,6 +326,7 @@ impl Coordinator {
         *s.active.entry(a.lead_id.clone()).or_default() += 1;
         Ok(Some(Permit {
             gate: self.0.clone(),
+            actors: Vec::new(),
             leads: vec![a.lead_id],
         }))
     }
@@ -291,6 +375,7 @@ impl Coordinator {
             }
         };
         let returning = intent.next_handler() == ProjectHandler::Director;
+        let live = matches!(intent, Transfer::HandbackLive(_));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let (receipt, changed) = loop {
             {
@@ -301,18 +386,21 @@ impl Coordinator {
                 let s = self.0.lock().unwrap();
                 let busy = s.active.contains_key(lead);
                 if !busy || tokio::time::Instant::now() >= deadline {
+                    let mut protected = Vec::new();
                     let barrier = if busy {
                         Some(
-                            "a prior project operation is still in flight; check before making a new transfer",
+                            "a prior project operation is still in flight; check before making a new transfer".to_owned(),
                         )
                     } else if d.reg.authority(lead)?.is_some_and(|a| {
                         a.revision == expected && a.lead_id == *lead && a.director_id == *director
                     }) {
-                        d.authority_input_barrier(lead, returning)?
+                        d.authority_input_barrier(lead, returning, live, &mut protected)?
                     } else {
                         None
                     };
-                    break d.reg.transfer_authority(&intent, barrier)?;
+                    break d
+                        .reg
+                        .transfer_with_work(&intent, barrier.as_deref(), &protected)?;
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -325,6 +413,9 @@ impl Coordinator {
         }
         if changed {
             for id in d.reg.branch_members(lead)? {
+                if live && let Some(handle) = d.existing_handle(&id) {
+                    handle.recheck_protected_work();
+                }
                 d.publish_replayed_row(&id);
             }
         }
@@ -333,82 +424,98 @@ impl Coordinator {
 }
 
 impl Daemon {
-    /// Do not transfer with cross-edge input waiting for admission. Take may
-    /// leave ongoing work in place; Handback must let direct work settle first.
+    /// The legacy quiet RPC still requires settled owner work. A live handback
+    /// instead snapshots accepted work under the same gate as actor activity,
+    /// admission and the registry transaction. No prompt is submitted here.
     fn authority_input_barrier(
         &self,
         lead: &AgentId,
         returning: bool,
-    ) -> Result<Option<&'static str>> {
+        live: bool,
+        protected: &mut Vec<AgentId>,
+    ) -> Result<Option<String>> {
         if let Some(project) = self.reg.authority(lead)?
             && self
                 .reg
                 .unresolved_bridge_offer(lead, &project.director_id)?
         {
             return Ok(Some(
-                "a prior bridge delivery is unconfirmed; release that attached director before transferring",
+                "a prior bridge delivery is unconfirmed; release that attached director before transferring".into(),
             ));
         }
         let ids = self.reg.branch_members(lead)?;
         for id in &ids {
             let rec = self.reg.require_agent(id)?;
+            let block = |reason: &str| Ok(Some(format!("{} ({}): {reason}", rec.name, id)));
+            if self.reg.lease(id)?.is_some_and(|l| l.active()) {
+                return block(
+                    "release the branch's attached writer before transferring coordination; quit Pi to return the lease",
+                );
+            }
             let writer_live = self.rpc_live(id)?;
             if !writer_live && self.writer_busy(id)? {
-                return Ok(Some("an earlier branch writer has not been proved stopped"));
-            }
-            // RPC closes at reap, but the actor can still settle buffered
-            // output before it records the terminal lifecycle.
-            if returning && !writer_live && rec.lifecycle == Lifecycle::Running {
-                return Ok(Some(
-                    "a branch writer is still draining; check again when it settles",
-                ));
-            }
-            if returning && rec.lifecycle == Lifecycle::Starting {
-                return Ok(Some(
-                    "a branch writer is still starting; check again when it settles",
-                ));
-            }
-            if id == lead && matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
-                return Ok(Some(
-                    "the lead still has a launch or capacity action pending",
-                ));
-            }
-            if self.reg.lease(id)?.is_some_and(|l| l.active()) {
-                return Ok(Some(
-                    "release the branch's attached writer before transferring coordination",
-                ));
-            }
-            let row = self.reg.row(&rec)?;
-            if row
-                .queued
-                .iter()
-                .any(|m| matches!(m.origin, None | Some(Origin::Director | Origin::Human)))
-            {
-                return Ok(Some(
-                    "branch input is still queued in a writer; let it settle or recall it before transferring",
-                ));
-            }
-            if self
-                .reg
-                .held_prompts(id)?
-                .iter()
-                .any(|m| matches!(m.origin, Origin::Director | Origin::Human))
-            {
-                return Ok(Some(
-                    "a prior actor still has held branch input; resolve it before transferring",
-                ));
+                return block("an earlier branch writer has not been proved stopped");
             }
             if rec.stop_intent.is_some() {
-                return Ok(Some(
-                    "a branch writer is stopping; check again when it settles",
-                ));
+                return block("a branch writer is stopping; check again when it settles");
             }
-            // Check live work after inspecting both queues: owner text can
-            // leave a queue and enter a turn during the inspection. There is
-            // no durable prompt-to-turn proof, including for descendants, so
-            // conservatively wait for live work before changing the handler
-            // that settlement uses to mark private results.
+            // stdout can still include a settlement after RPC closed. Never
+            // mistake process reaping for the actor completing its drain.
+            if returning && !writer_live && rec.lifecycle == Lifecycle::Running {
+                return block("a branch writer is still draining; check again when it settles");
+            }
+            if returning && rec.lifecycle == Lifecycle::Starting {
+                return block("a branch writer is still starting; check again when it settles");
+            }
+            if id == lead && matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
+                return block("the lead still has a launch or capacity action pending");
+            }
+            let row = self.reg.row(&rec)?;
+            if row.queued.iter().any(|m| {
+                m.origin.is_none()
+                    || !live
+                        && (returning || !writer_live)
+                        && matches!(m.origin, Some(Origin::Director | Origin::Human))
+            }) {
+                return block(
+                    "branch input is still queued in a writer; let it settle or recall it before transferring",
+                );
+            }
+            // Dormant held text is not in a writer. A subsequent Send or
+            // Resume would otherwise silently release it to a new audience.
+            let held = self.reg.held_prompts(id)?;
             if returning
+                && !writer_live
+                && rec.lifecycle != Lifecycle::Queued
+                && rec.spec.task.is_some()
+                && self.reg.latest_launch(id)?.is_none()
+            {
+                return block(
+                    "a canceled first task would run on Send; resolve that task or remove this unused worker before handing back",
+                );
+            }
+            if held
+                .iter()
+                .any(|m| returning || matches!(m.origin, Origin::Director | Origin::Human))
+                && !(live && writer_live && row.held == 0)
+            {
+                return block(
+                    "a prior actor still has held branch input; resolve it before transferring",
+                );
+            }
+            if live {
+                if writer_live
+                    && (rec.run_status.is_starting_or_mid_turn()
+                        || !row.queued.is_empty()
+                        || !held.is_empty()
+                        || self
+                            .existing_handle(id)
+                            .is_some_and(|h| h.protected_work_may_continue()))
+                    || rec.lifecycle == Lifecycle::Queued
+                {
+                    protected.push(id.clone());
+                }
+            } else if returning
                 && writer_live
                 && (self
                     .reg
@@ -419,9 +526,7 @@ impl Daemon {
                         .existing_handle(id)
                         .is_some_and(|h| h.holds_deliveries()))
             {
-                return Ok(Some(
-                    "let the branch's live turns and input settle before handing back",
-                ));
+                return block("let the branch's live turns and input settle before handing back");
             }
         }
         for (id, _, intent) in self.reg.queue()? {
@@ -430,11 +535,13 @@ impl Daemon {
                     .prompt
                     .iter()
                     .chain(intent.followups.iter())
-                    .any(|p| matches!(p.origin, Origin::Director | Origin::Human))
+                    .any(|p| {
+                        (returning && !live) || matches!(p.origin, Origin::Director | Origin::Human)
+                    })
             {
-                return Ok(Some(
-                    "branch input is queued for capacity; check again after admission",
-                ));
+                return Ok(Some(format!(
+                    "{id}: branch input is queued for capacity; check again after admission"
+                )));
             }
         }
         Ok(None)

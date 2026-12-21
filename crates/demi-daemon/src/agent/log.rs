@@ -276,6 +276,7 @@ impl Actor {
         answer: Option<&demi_protocol::ids::RequestId>,
     ) {
         self.begin_record();
+        self.protection.observe_native_idle(false);
         if let Some(codec) = self.codec.as_mut() {
             let Decoded::Events(events) = record::decode(codec.as_mut(), record) else {
                 unreachable!("only input is reduced before writing stdin");
@@ -349,6 +350,7 @@ impl Actor {
                         }
                         Observed::Hydrated(entries) => {
                             self.attach.awaiting_hydrate = false;
+                            let empty = entries.is_empty();
                             for e in std::mem::take(entries) {
                                 self.transcript.apply(e.at, &e.update);
                             }
@@ -356,8 +358,19 @@ impl Actor {
                             if let Some(l) = &mut self.attach.lease
                                 && l.status.state == LeaseState::Resuming
                             {
+                                // An empty projection alone cannot prove that Pi
+                                // left the session unchanged (e.g. a branch move).
+                                let unchanged = empty
+                                    && l.since.is_some()
+                                    && self.d.reg.require_agent(&self.id).is_ok_and(|a| {
+                                        self.d.cfg.harness.entry_tail(&a.session_ref) == l.since
+                                    });
                                 l.status.state = LeaseState::Completed;
-                                let _ = self.save_attach();
+                                if let Err(e) =
+                                    self.d.reg.save_lease_with_proof(&self.id, l, unchanged)
+                                {
+                                    self.attach_failed(e);
+                                }
                             }
                             self.d.publish_row(&self.id);
                             continue;
@@ -404,6 +417,7 @@ impl Actor {
                                 self.fail_transport(error);
                                 return;
                             }
+                            self.protection.settled(generation);
                             settled = true;
                             self.d.push.settled(&self.d, &self.id, self.launch);
                         }
@@ -615,6 +629,9 @@ impl Actor {
         live: bool,
         persist_close: bool,
     ) {
+        if live && matches!(&event, AgentEvent::Queue(messages) if !messages.is_empty()) {
+            self.protection.observe_native_idle(false);
+        }
         let reg = &self.d.reg;
         let previous_status = self.status;
         let mut row = false;
@@ -820,6 +837,7 @@ impl Actor {
                 .set_last_status_before_interrupt(&self.id, Some(before));
         }
         self.pending_prompts.clear();
+        self.awaiting_input = false;
         let parked = match self.d.reg.set_lifecycle(&self.id, &lifecycle) {
             Ok(()) if confirmed => {
                 self.persist_stop(None);

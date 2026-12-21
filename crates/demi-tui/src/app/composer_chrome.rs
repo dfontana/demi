@@ -351,6 +351,32 @@ impl App {
             Line::default()
         };
         let mut left = mode.spans;
+        let current = self.telemetry_current();
+        if owner == InputOwner::Pane
+            && current
+            && self.direct.live_supported
+            && self.topic_id().is_none()
+            && !area.is_empty()
+            && let Some(id) = self.selected.clone()
+            && let Some(authority) = self.direct_ready_authority(&id)
+        {
+            let shared = (authority.handler == ProjectHandler::Director)
+                .then_some("Shared reply + prompt excerpt");
+            let used = left.iter().map(Span::width).sum::<usize>();
+            let gap = usize::from(used != 0) * 2;
+            if self.chat_header.authority_painted(&id)
+                && !self.hit_rects.input_rect.is_empty()
+                && shared.is_none_or(|text| used + gap + text.width() <= width)
+            {
+                if let Some(shared) = shared {
+                    left.push(Span::raw(" ".repeat(gap)));
+                    left.push(Span::styled(shared, theme::ATTENTION));
+                }
+                self.direct_paint_composer(&id);
+            } else {
+                self.direct.send_paint_clipped = Some(id);
+            }
+        }
         if owner == InputOwner::Pane
             && self.focus != Focus::Inbox
             && !self.chat_header.inbox_painted()
@@ -371,7 +397,6 @@ impl App {
             .and_then(|row| row.extension_status.get(MCP_STATUS_KEY))
             .map(|raw| safe_inline(&plain_text(raw)))
             .unwrap_or_default();
-        let current = self.telemetry_current();
         let direct = (owner == InputOwner::Pane && current)
             .then(|| self.direct_footer_hints(width))
             .flatten();
@@ -447,6 +472,9 @@ impl App {
                 }
             });
         let mut hints = Vec::new();
+        if !blocked && self.direct.send_paint_clipped.as_ref() == Some(id) {
+            hints.push(("Enlarge to send", theme::ATTENTION));
+        }
         if request_opens {
             hints.push((
                 if width <= 54 {
@@ -463,7 +491,17 @@ impl App {
                 .is_some_and(|a| self.header_handler_target(id).as_ref() == Some(&a.lead_id));
         match ready.map(|a| a.handler) {
             Some(ProjectHandler::Director) => {
-                hints.push(("Send unavailable", theme::ATTENTION));
+                if !self.direct.live_supported {
+                    hints.push(("Send unavailable", theme::ATTENTION));
+                } else if blocked && !request_opens {
+                    hints.push(("Request pending · use Inbox", theme::ATTENTION));
+                } else if !blocked
+                    && self.focus == Focus::Input
+                    && self.editor.is_inserting()
+                    && self.direct_send_admission(id).is_ok()
+                {
+                    hints.push(("Enter send", theme::MUTED));
+                }
                 if exact_scope && self.toggle_supported(ProjectHandler::Director) {
                     hints.push(("Space p h Take over", theme::MUTED));
                 }
@@ -474,6 +512,13 @@ impl App {
             Some(ProjectHandler::Owner) => {
                 if blocked && !request_opens {
                     hints.push(("Request pending · use Inbox", theme::ATTENTION));
+                } else if self.direct.live_supported
+                    && !blocked
+                    && self.focus == Focus::Input
+                    && self.editor.is_inserting()
+                    && self.direct_send_admission(id).is_ok()
+                {
+                    hints.push(("Enter send", theme::MUTED));
                 }
                 if exact_scope && self.toggle_supported(ProjectHandler::Owner) {
                     hints.push(("Space p h Hand back", theme::MUTED));

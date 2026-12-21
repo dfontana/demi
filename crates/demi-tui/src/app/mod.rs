@@ -2242,7 +2242,7 @@ impl App {
             return;
         }
         self.hit_rects.input_rect = area;
-        if self.topic_id().is_none() {
+        if self.topic_id().is_none() && !self.direct.live_supported {
             self.direct_paint_composer(&agent.id);
         }
         let border = self.paint_composer_editor(frame, area, false);

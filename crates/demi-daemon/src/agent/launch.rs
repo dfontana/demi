@@ -327,6 +327,7 @@ impl Actor {
             .reg
             .set_last_status_before_interrupt(&self.id, None)?;
         self.pending_prompts.clear();
+        self.protection.new_launch();
         self.idle_since = None;
         self.awaiting_input = false;
         self.checking_idle = false;

@@ -420,6 +420,85 @@ fn durable_branch_blockers_refuse_report_without_affecting_normal_delivery() {
 }
 
 #[test]
+fn late_private_child_blocks_only_while_the_branch_can_receive_it() {
+    let (dir, reg) = temp_registry();
+    let director = director_record("director".into());
+    reg.insert_agent(&director).unwrap();
+    let lead = project_lead(&reg, &director, "lead");
+    let child = project_lead(&reg, &lead, "child");
+    let take = |reg: &Registry, revision| {
+        let params = TakeParams {
+            director_id: director.id.clone(),
+            lead_id: lead.id.clone(),
+            expected_revision: revision,
+            operation_id: format!("take-{revision}"),
+            expected_open_request_id: None,
+        };
+        assert!(
+            reg.transfer_authority(&Transfer::TakeQuiet(&params), None)
+                .unwrap()
+                .1
+        );
+    };
+    let hand_back = |reg: &Registry, revision, protected: &[AgentId]| {
+        let params = HandbackQuietParams {
+            director_id: director.id.clone(),
+            lead_id: lead.id.clone(),
+            expected_revision: revision,
+            operation_id: format!("return-{revision}"),
+        };
+        assert!(
+            reg.transfer_with_work(&Transfer::HandbackLive(&params), None, protected)
+                .unwrap()
+                .1
+        );
+    };
+    take(&reg, 0);
+    hand_back(&reg, 1, &[lead.id.clone(), child.id.clone()]);
+    settle(&reg, &child, 1, TurnStatus::Done, "Private result");
+    let boundary = Default::default();
+    assert!(reg.finish_protected_work(&child.id, &boundary).unwrap());
+    assert!(
+        !reg.report_branch_clear(&lead.id).unwrap(),
+        "protected lead can still wait"
+    );
+    assert!(reg.finish_protected_work(&lead.id, &boundary).unwrap());
+    assert!(reg.report_branch_clear(&lead.id).unwrap());
+    let pending = reg.pending_deliveries().unwrap();
+    assert_eq!(pending.len(), 1);
+    drop(reg);
+
+    let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+    assert!(reg.report_branch_clear(&lead.id).unwrap());
+    take(&reg, 2);
+    assert!(
+        !reg.report_branch_clear(&lead.id).unwrap(),
+        "owner handling restores private delivery"
+    );
+    hand_back(&reg, 3, &[]);
+    assert!(reg.report_branch_clear(&lead.id).unwrap());
+    assert!(
+        reg.result_visible(&child.id, true, Some(&lead.id))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(reg.pending_deliveries().unwrap(), pending);
+    settle(
+        &reg,
+        &lead,
+        1,
+        TurnStatus::Done,
+        "Outcome: complete\nUnverified",
+    );
+    assert!(reg.project_report(selected(&director, &lead, 1)).is_err());
+    settle_complete_for_test(&reg, &lead, 2, "New shared report");
+    assert!(reg.project_report(selected(&director, &lead, 2)).is_ok());
+    assert_eq!(reg.pending_deliveries().unwrap()[0], pending[0]);
+    settle(&reg, &child, 2, TurnStatus::Done, "New shared result");
+    assert!(!reg.report_branch_clear(&lead.id).unwrap());
+}
+
+#[test]
 fn settlement_rechecks_recorded_writer_state_after_preflight() {
     use crate::attach::Lease;
     use demi_protocol::agent::StopReason;

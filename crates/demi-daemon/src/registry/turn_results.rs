@@ -1,6 +1,7 @@
 //! Settled turn facts and their independently consumed delivery routes.
 
 use demi_protocol::agent::SettledTurnSummary;
+use demi_protocol::authority::ProjectHandler;
 use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP};
 
 use super::{
@@ -147,11 +148,24 @@ impl Registry {
                 ],
             )?;
             if inserted == 1 {
-                let authority = super::authority::authority_on(tx, &a.id).map_err(super::TxError::Refused)?;
+                // The writer can settle after Hand back. Freeze privacy from
+                // the branch's handler OR this member's protected live work,
+                // in the same transaction as the immutable result.
+                let authority = super::authority::authority_on(tx, &a.id)
+                    .map_err(super::TxError::Refused)?;
                 if let Some(witness) = &s.report {
                     project_updates::record_report(tx, &id, &result, &s.text, authority.as_ref(), witness)?;
                 }
-                let private = authority.filter(|a| a.handler == demi_protocol::authority::ProjectHandler::Owner);
+                let private = match authority {
+                    Some(project) if project.handler == ProjectHandler::Owner => Some(project),
+                    Some(project) if tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM project_live_work
+                         WHERE agent_id=?1 AND lead_id=?2 AND active=1)",
+                        params![a.id.0, project.lead_id.0],
+                        |r| r.get::<_, bool>(0),
+                    )? => Some(project),
+                    _ => None,
+                };
                 if let Some(authority) = &private {
                     tx.execute("INSERT INTO project_private_results(result_id,lead_id) VALUES (?1,?2)", params![id,authority.lead_id.0])?;
                 }
@@ -208,11 +222,6 @@ impl Registry {
         full: bool,
         caller: Option<&AgentId>,
     ) -> Result<Option<AgentResult>> {
-        let caller_lead = caller
-            .map(|id| self.authority(id))
-            .transpose()?
-            .flatten()
-            .map(|a| a.lead_id);
         self.with(|c| {
             c.query_row(
                 "SELECT result.payload, result.full_text, private.lead_id FROM turn_results result
@@ -221,10 +230,9 @@ impl Registry {
                  ORDER BY result.turn DESC LIMIT 1",
                 params![id.0, super::conversations::archived_through(c, id)?],
                 |r| {
-                    let private = r.get::<_, Option<String>>(2)?;
-                    if caller.is_some()
-                        && private.is_some()
-                        && private.as_ref() != caller_lead.as_ref().map(|lead| &lead.0)
+                    if let Some(caller) = caller
+                        && let Some(lead) = r.get::<_, Option<String>>(2)?.map(AgentId)
+                        && !super::live::accepts_private_on(c, caller, &lead)?
                     {
                         return Ok(None);
                     }
@@ -309,26 +317,45 @@ impl Registry {
         self.load_pending_deliveries(&ids, None)
     }
 
-    /// Pending recipient work blocks idle parking, including reserved but
-    /// unacknowledged result batches and request routes. Errors fail closed
-    /// at the caller; there is no parallel delivery state.
+    /// Pending recipient pushes block idle parking, including reserved but
+    /// unacknowledged batches. Rows that only the owner or a protected native
+    /// wait can claim must not keep a delegated writer awake.
     pub fn has_pending_delivery(&self, recipient: &AgentId) -> Result<bool> {
-        self.with(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM result_routes WHERE state=?1 AND parent_id=?2)
+        self.with_tx(|c| {
+            let authority = super::authority::authority_on(c, recipient)
+                .map_err(super::TxError::Refused)?;
+            if authority.as_ref().is_some_and(|project| project.handler == ProjectHandler::Director)
+                && c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_live_work WHERE agent_id=?1 AND active=1)",
+                    [&recipient.0],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Ok(false);
+            }
+            let private_push_lead = authority
+                .filter(|project| project.handler == ProjectHandler::Owner)
+                .map(|project| project.lead_id.0);
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM result_routes route
+                               LEFT JOIN project_private_results private ON private.result_id=route.result_id
+                               WHERE route.state=?1 AND route.parent_id=?2
+                                 AND (private.lead_id IS NULL OR private.lead_id=?5))
                      OR EXISTS(SELECT 1 FROM request_routes route
                                JOIN requests req ON req.id = route.request_id
                                JOIN agents worker ON worker.id = req.agent_id
-                               WHERE route.state = ?3 AND req.state = ?4
-                                 AND worker.parent_id = ?2)",
+                               LEFT JOIN project_private_requests private ON private.request_id=route.request_id
+                               WHERE route.state = ?3 AND req.state = ?4 AND worker.parent_id = ?2
+                                 AND (private.lead_id IS NULL OR private.lead_id=?5))",
                 params![
                     DeliveryState::Pending,
                     recipient.0,
                     RouteState::Pending,
-                    RequestState::Open
+                    RequestState::Open,
+                    private_push_lead,
                 ],
                 |r| r.get(0),
-            )
+            )?)
         })
     }
 

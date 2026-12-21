@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use demi_protocol::authority::{
     ConfirmedOutcome, HandbackParams, HandbackQuietParams, ProjectAuthority,
-    ProjectAuthorityResult, ProjectHandler, ReturnNoteStatus, TakeParams, TransferDisposition,
-    TransferReceipt,
+    ProjectAuthorityResult, ProjectHandler, ReturnNoteStatus, TakeArchiveParams, TakeParams,
+    TransferDisposition, TransferReceipt,
 };
 use demi_protocol::ids::{AgentId, RequestId};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -135,7 +135,7 @@ fn receipt_on(
                 Some("queued" | "attempting") => Some(ReturnNoteStatus::Queued),
                 Some("acknowledged") => Some(ReturnNoteStatus::Acknowledged),
                 Some(_) => Some(ReturnNoteStatus::Unconfirmed),
-                None => None,
+                None => receipt.note_status,
             };
             Ok((r.get(0)?, receipt))
         },
@@ -176,18 +176,22 @@ pub(crate) enum Transfer<'a> {
     Take(&'a TakeParams),
     TakeQuiet(&'a TakeParams),
     HandbackQuiet(&'a HandbackQuietParams),
+    HandbackLive(&'a HandbackQuietParams),
+    TakeArchive(&'a TakeArchiveParams),
 }
 
 impl Transfer<'_> {
     pub(crate) fn target(&self) -> (&AgentId, &AgentId, u64, &str) {
-        match self {
-            Self::Take(p) | Self::TakeQuiet(p) => (
+        match *self {
+            Self::Take(p)
+            | Self::TakeQuiet(p)
+            | Self::TakeArchive(TakeArchiveParams { take: p, .. }) => (
                 &p.lead_id,
                 &p.director_id,
                 p.expected_revision,
                 &p.operation_id,
             ),
-            Self::HandbackQuiet(p) => (
+            Self::HandbackQuiet(p) | Self::HandbackLive(p) => (
                 &p.lead_id,
                 &p.director_id,
                 p.expected_revision,
@@ -202,13 +206,13 @@ impl Transfer<'_> {
 
     pub(crate) fn next_handler(&self) -> ProjectHandler {
         match self {
-            Self::Take(_) | Self::TakeQuiet(_) => ProjectHandler::Owner,
-            Self::HandbackQuiet(_) => ProjectHandler::Director,
+            Self::Take(_) | Self::TakeQuiet(_) | Self::TakeArchive(_) => ProjectHandler::Owner,
+            Self::HandbackQuiet(_) | Self::HandbackLive(_) => ProjectHandler::Director,
         }
     }
 
     pub(crate) fn is_quiet(&self) -> bool {
-        matches!(self, Self::TakeQuiet(_) | Self::HandbackQuiet(_))
+        !matches!(self, Self::Take(_))
     }
 }
 
@@ -263,6 +267,32 @@ impl PendingProjectNote {
             "At refusal: {status} {name} ({director}). Wait for that delivery to settle. Do not resend it."
         )
     }
+}
+
+/// A reviewed list, not a count or "all pending" wildcard. Do not offer
+/// archive while any notice has crossed into an external delivery attempt.
+fn archivable_on(c: &Connection, lead: &AgentId) -> rusqlite::Result<Vec<String>> {
+    if matches!(
+        pending_project_note_on(c, lead, true)?,
+        Some(PendingProjectNote::ReturnDelivering | PendingProjectNote::AnswerDelivering)
+    ) {
+        return Ok(Vec::new());
+    }
+    let mut st=c.prepare_cached("SELECT operation_id FROM project_transfers WHERE lead_id=?1 AND note_state='queued'
+        UNION ALL SELECT operation_id FROM project_answer_notes WHERE lead_id=?1 AND note_state='queued' ORDER BY 1")?;
+    st.query_map([&lead.0], |row| row.get(0))?.collect()
+}
+
+fn archive_on(c: &Connection, lead: &AgentId) -> rusqlite::Result<()> {
+    // Keep the canonical answer and idempotency records, never the outgoing
+    // prompt. An attempted note is never eligible for this operation.
+    c.execute("UPDATE project_answer_notes SET note_state='unconfirmed',note=NULL WHERE lead_id=?1 AND note_state='queued'",[&lead.0])?;
+    if c.execute("UPDATE project_transfers SET note_state=NULL,note=NULL,receipt=json_set(receipt,'$.noteStatus','archived')
+        WHERE lead_id=?1 AND note_state='queued'",[&lead.0])? > 0 {
+        // Older readers cannot decode the archived receipt variant.
+        super::live_schema::activate(c)?;
+    }
+    Ok(())
 }
 
 fn pending_project_note_on(
@@ -464,21 +494,43 @@ impl Registry {
         } else {
             (Vec::new(), None)
         };
+        let protected_members = if authority
+            .as_ref()
+            .is_some_and(|a| a.handler == ProjectHandler::Director)
+        {
+            c.prepare_cached("SELECT agent_id FROM project_live_work WHERE lead_id=?1 AND active=1 ORDER BY agent_id")
+                .map_err(sql)?.query_map([&lead.0],|r|r.get(0).map(AgentId))
+                .map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+        } else {
+            Vec::new()
+        };
         Ok(ProjectAuthorityResult {
+            protected_members,
             authority,
             receipt,
             pending_requests,
             confirmed_outcome,
+            queued_notice_ids: archivable_on(&c, lead).map_err(sql)?,
         })
     }
 
     /// Compare the exact branch, epoch, handler and any reviewed request,
     /// then commit the new epoch and receipt in the same transaction.
     /// The caller fences external in-flight work before this transaction.
+    #[cfg(test)]
     pub(crate) fn transfer_authority(
         &self,
         intent: &Transfer<'_>,
         barrier: Option<&str>,
+    ) -> std::result::Result<(TransferReceipt, bool), TxError> {
+        self.transfer_with_work(intent, barrier, &[])
+    }
+
+    pub(crate) fn transfer_with_work(
+        &self,
+        intent: &Transfer<'_>,
+        barrier: Option<&str>,
+        protected: &[AgentId],
     ) -> std::result::Result<(TransferReceipt, bool), TxError> {
         let (lead, director, expected, operation) = intent.target();
         let digest = intent.digest();
@@ -495,18 +547,19 @@ impl Registry {
             if &authority.director_id != director || authority.revision != expected || authority.handler == intent.next_handler() {
                 reason = Some("project handler, director or revision changed".to_owned());
             } else {
-                match intent {
-                    Transfer::Take(p) | Transfer::TakeQuiet(p) => {
+                match *intent {
+                    Transfer::Take(p) | Transfer::TakeQuiet(p) | Transfer::TakeArchive(TakeArchiveParams{take:p,..}) => {
                         if let Some(request) = &p.expected_open_request_id {
                             let req = tx.query_row("SELECT agent_id,state FROM requests WHERE id=?1", [&request.0],
                                 |r| Ok((AgentId(r.get(0)?), r.get::<_,RequestState>(1)?))).optional()?;
                             if !matches!(req, Some((ref id, RequestState::Open)) if authority_on(tx, id).map_err(TxError::Refused)?.is_some_and(|a| a.lead_id == *lead)) {
                                 reason = Some("the reviewed request is no longer open in this project".to_owned());
                             }
-                        } else if matches!(intent, Transfer::TakeQuiet(_)) && !pending_on(tx, lead)?.is_empty() {
+                        } else if !matches!(intent, Transfer::Take(_)) && !pending_on(tx, lead)?.is_empty() {
                             reason = Some("a decision is pending in this project; use Inbox to review the request before taking over".to_owned());
                         }
                     }
+                    Transfer::HandbackLive(_) => {}
                     Transfer::HandbackQuiet(_) => {
                         if !pending_on(tx, lead)?.is_empty() {
                             reason = Some("resolve the pending owner decisions before handback".to_owned());
@@ -514,18 +567,30 @@ impl Registry {
                     }
                 }
             }
-            // Neither Take path may cancel a queued or attempting historical
-            // delivery. Report its exact phase before a generic busy barrier.
+            if reason.is_none() && let Transfer::TakeArchive(p) = intent {
+                let mut pending = pending_on(tx, lead)?;
+                pending.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if pending != p.expected_request_ids {
+                    reason = Some("the reviewed requests changed; check the project again".into());
+                } else if p.expected_notice_ids.is_empty() || archivable_on(tx,lead)? != p.expected_notice_ids {
+                    reason = Some("queued notices changed or delivery started; check the project again".into());
+                }
+            }
+            // Ordinary Take must never cancel a queued or attempting delivery.
             if reason.is_none() && matches!(intent, Transfer::Take(_) | Transfer::TakeQuiet(_))
                 && let Some(note) = pending_project_note_on(tx, lead, true)?
             {
                 let name: String = tx.query_row("SELECT name FROM agents WHERE id=?1", [&director.0], |r| r.get(0))?;
-                reason = Some(note.refusal(&name, director));
+                let mut explanation = note.refusal(&name, director);
+                if matches!(intent,Transfer::TakeQuiet(_)) && !archivable_on(tx,lead)?.is_empty() {
+                    explanation.push_str(" Or use Space p c to review archive and take over.");
+                }
+                reason = Some(explanation);
             }
             if reason.is_none() { reason = barrier.map(str::to_owned); }
             // Keep the existing Handback barrier for a historical delivery
             // which already owns its permit.
-            if reason.is_none() && matches!(intent, Transfer::HandbackQuiet(_))
+            if reason.is_none() && matches!(intent, Transfer::HandbackQuiet(_) | Transfer::HandbackLive(_))
                 && tx.query_row("SELECT EXISTS(SELECT 1 FROM project_transfers
                 WHERE lead_id=?1 AND note_state='attempting')", [&lead.0], |r| r.get::<_,bool>(0))?
             {
@@ -536,6 +601,11 @@ impl Registry {
             } else {
                 authority.revision = authority.revision.checked_add(1).filter(|r| *r <= i64::MAX as u64).ok_or("project revision exhausted")?;
                 authority.handler = intent.next_handler();
+                match intent {
+                    Transfer::HandbackLive(_) => super::live::protect_on(tx,&authority,protected)?,
+                    Transfer::TakeArchive(_) => archive_on(tx,lead)?,
+                    _ => {}
+                }
                 if authority.handler == ProjectHandler::Owner {
                     // An older demid must not reopen and ignore a live or
                     // historical authority boundary.
@@ -665,7 +735,11 @@ pub(super) fn record_outcome_on(
                 "UPDATE project_authority SET outcome=?2 WHERE lead_id=?1 AND held=1",
                 params![a.lead_id.0, to_json(outcome)],
             )?;
-        } else {
+        } else if !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_private_requests WHERE request_id=?1)",
+            [&outcome.request_id.0],
+            |r| r.get::<_, bool>(0),
+        )? {
             let note = format!(
                 "The owner answered once. You still coordinate lead {}. This is a settled decision, not a pending request or new instruction.\n{}",
                 a.lead_id,

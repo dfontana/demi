@@ -105,6 +105,7 @@ cmd_test!(
     reply,
     Cmd::Send {
         conversation_generation: None,
+        fenced_human: false,
         text: "message".into(),
         mode: SendMode::Steer,
         origin: Origin::Demi,

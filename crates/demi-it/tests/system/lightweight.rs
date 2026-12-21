@@ -1142,9 +1142,34 @@ fn verified_workspace_dispatch_keeps_results_inside_the_owner_held_branch() {
     assert_eq!(authority(&mut owner, &lead)["handler"], "owner");
     release.release();
     settled(&mut owner, &lead, 1, "Private planning conclusion.");
-    let returned = owner.ok(PROJECT_HANDBACK_QUIET, quiet_handback(6));
-    assert_eq!(returned["disposition"]["status"], "applied", "{returned}");
-    assert_eq!(returned["operationId"], operation(6));
+    // This is deliberately the legacy quiet operation. The journal's
+    // settlement precedes the actor's final telemetry/receipt drain. A
+    // *confirmed* refusal is not an unknown transfer: only in that case
+    // issue a fresh intent after checking the handler and revision.
+    let mut attempt = 6;
+    let mut returned = Value::Null;
+    assert!(
+        wait(|| {
+            returned = owner.ok(PROJECT_HANDBACK_QUIET, quiet_handback(attempt));
+            assert_eq!(returned["operationId"], operation(attempt));
+            if returned["disposition"]["status"] == "applied" {
+                return true;
+            }
+            assert_eq!(returned["disposition"]["status"], "refused", "{returned}");
+            assert!(
+                returned["disposition"]["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("live turns and input")),
+                "{returned}"
+            );
+            let current = authority(&mut owner, &lead);
+            assert_eq!(current["handler"], "owner");
+            assert_eq!(current["revision"], revision);
+            attempt += 1;
+            false
+        }),
+        "quiet handback remained blocked after settlement: {returned}"
+    );
     assert_eq!(returned["authority"]["leadId"], lead);
     assert_eq!(returned["authority"]["directorId"], director);
     assert_eq!(returned["authority"]["revision"], revision + 1);

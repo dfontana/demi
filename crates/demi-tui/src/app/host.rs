@@ -4,7 +4,7 @@ use demi_protocol::artifact::{
 };
 use demi_protocol::authority::{
     AuthorityFence, HandbackQuietParams, ProjectAuthorityParams, ProjectAuthorityResult,
-    TakeParams, TransferReceipt,
+    TakeArchiveParams, TakeParams, TransferReceipt,
 };
 use demi_protocol::board::{
     BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
@@ -48,6 +48,7 @@ pub struct Snapshot {
     pub project_authority_available: bool,
     pub quiet_handback_available: bool,
     pub quiet_take_available: bool,
+    pub live_handoff_available: bool,
     pub director_topics_available: bool,
     pub lightweight_projects_available: bool,
     pub project_launch_options_available: bool,
@@ -422,7 +423,13 @@ pub trait ReceiptTransport: Send + Sync + 'static {
         mode: SendMode,
         authority: Option<AuthorityFence>,
         conversation_generation: Option<u32>,
+        live_handoff: bool,
     ) -> OperationResult<Disposition> {
+        if live_handoff {
+            return Err(OperationError::NotAttempted(
+                "Shared project replies unavailable on this connection".into(),
+            ));
+        }
         if conversation_generation.is_some() {
             return Err(OperationError::NotAttempted(
                 "Conversation fencing unavailable".into(),
@@ -438,9 +445,19 @@ pub trait ReceiptTransport: Send + Sync + 'static {
             "Take over is unavailable on this daemon".into(),
         ))
     }
+    fn project_take_archive(&self, _: TakeArchiveParams) -> OperationResult<TransferReceipt> {
+        Err(OperationError::NotAttempted(
+            "Archive & Take over unavailable on this connection".into(),
+        ))
+    }
     fn project_handback_quiet(&self, _: HandbackQuietParams) -> OperationResult<TransferReceipt> {
         Err(OperationError::NotAttempted(
             "Hand back is unavailable on this daemon".into(),
+        ))
+    }
+    fn project_handback_live(&self, _: HandbackQuietParams) -> OperationResult<TransferReceipt> {
+        Err(OperationError::NotAttempted(
+            "Live Hand back is unavailable on this connection".into(),
         ))
     }
     fn compact(

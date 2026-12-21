@@ -161,6 +161,10 @@ impl Actor {
     }
 
     pub(super) fn attach_failed(&mut self, message: String) {
+        self.finish_failed_attach(message, false);
+    }
+
+    fn finish_failed_attach(&mut self, message: String, no_spawn: bool) {
         let no_writer_lifecycle = match self.record() {
             Ok(record) if record.role == Role::Worker => Lifecycle::Parked { auto: None },
             Ok(_) | Err(_) => Lifecycle::Stopped(StopReason::User),
@@ -168,10 +172,11 @@ impl Actor {
         if let Some(l) = &mut self.attach.lease {
             l.status.state = LeaseState::Failed;
             l.status.notice = Some(message.clone());
+            if let Err(e) = self.d.reg.save_lease_with_proof(&self.id, l, no_spawn) {
+                eprintln!("demid: lease persistence failed: {e}");
+            }
         }
-        if let Err(e) = self.save_attach() {
-            eprintln!("demid: lease persistence failed: {e}");
-        }
+        self.d.publish_row(&self.id);
         self.set_lifecycle(if self.conn.is_some() {
             Lifecycle::Running
         } else {
@@ -268,7 +273,7 @@ impl Actor {
                             if attach::revoke(&self.d.cfg, &self.id, &l)
                                 == Ok(ReturnProof::NoSpawn) =>
                         {
-                            self.attach_failed(e);
+                            self.finish_failed_attach(e, true);
                             return;
                         }
                         gone_or_unknown => {
@@ -303,9 +308,9 @@ impl Actor {
                 match attach::revoke(&self.d.cfg, &self.id, &l) {
                     Ok(ReturnProof::Busy) => return,
                     Ok(ReturnProof::NoSpawn) => {
-                        self.attach_failed(l.status.notice.unwrap_or_else(|| {
+                        self.finish_failed_attach(l.status.notice.unwrap_or_else(|| {
                             "the interactive harness did not start; attach authority revoked".into()
-                        }));
+                        }), true);
                         return;
                     }
                     Ok(ReturnProof::Unproven) => {
@@ -405,6 +410,7 @@ impl Actor {
         if self.conn.is_some() {
             return Err(locked());
         }
+        let mut no_spawn = false;
         if l.status.state == LeaseState::Attached {
             // Refuse if listed; an inconclusive zmx probe is only advisory
             // here. The lock and generation proof decide whether a stuck
@@ -422,7 +428,8 @@ impl Actor {
                     self.attach_notice(&l, UNPROVEN.into());
                     return Err(AttachReleaseError::ProofUnavailable(UNPROVEN.into()));
                 }
-                ReturnProof::NoSpawn | ReturnProof::Reaped => {}
+                ReturnProof::NoSpawn => no_spawn = true,
+                ReturnProof::Reaped => {}
             }
         } else if self
             .d
@@ -436,7 +443,7 @@ impl Actor {
             Ok(record) if record.role == Role::Worker => "released by the owner; parked",
             Ok(_) | Err(_) => "released by the owner; director stopped",
         };
-        self.attach_failed(notice.into());
+        self.finish_failed_attach(notice.into(), no_spawn);
         self.attach
             .lease
             .as_ref()

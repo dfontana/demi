@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 use crate::common::{Client, PiGate, WAIT, World, ensure_director, pi_text_exchange, wait};
 use crate::pty::{ESC, ScriptedPeer, TuiPty};
 
+#[path = "desk_authority/live_handback.rs"]
+mod live_handback;
+#[path = "desk_authority/waiting_lead.rs"]
+mod waiting_lead;
+
 const LEAD: &str = "Atlas";
 const OTHER: &str = "Beacon";
 const TASK: &str = "Review the Atlas export";
@@ -226,6 +231,14 @@ fn desk_triangle_toggles_only_the_painted_branch_and_preserves_the_chat() {
     assert!(model_inputs(&world, &director, 1).is_empty());
 }
 
+fn normalized_screen(tui: &TuiPty) -> String {
+    tui.screen_rows()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn paint_toggle_target(tui: &mut TuiPty, action: &str, project: &str) {
     tui.key(b" ");
     tui.wait_for("painted explicit leader prefix", WAIT, |t| {
@@ -257,6 +270,26 @@ fn toggle_project(tui: &mut TuiPty, action: &str, project: &str) {
     paint_toggle_target(tui, action, project);
     // Wait for the action and the existing Project heading before sending h.
     tui.key(b"h");
+}
+
+fn live_handback_project(tui: &mut TuiPty, project: &str) {
+    paint_toggle_target(tui, "Hand back", project);
+    tui.wait_for("painted live handback consequence", WAIT, |t| {
+        let rows = normalized_screen(t);
+        rows.contains("Hand back")
+            && rows.contains("director reuses this context")
+            && rows.contains("Private replies and open decisions stay with you.")
+    });
+    // The complete consequence is painted before the one-chord toggle.
+    tui.key(b"h");
+}
+
+fn live_toggle_project(tui: &mut TuiPty, action: &str, project: &str) {
+    if action == "Hand back" {
+        live_handback_project(tui, project);
+    } else {
+        toggle_project(tui, action, project);
+    }
 }
 
 fn mobile(world: &World) -> TuiPty {
@@ -375,11 +408,7 @@ fn take(
     tui.wait_for(
         "current authority and pending request are painted",
         WAIT,
-        |t| {
-            t.shown("To Atlas")
-                && t.shown("Space p h Take over")
-                && (pending.is_empty() || t.shown("Enter request"))
-        },
+        |t| t.shown("To Atlas") && (pending.is_empty() || t.shown("Enter request")),
     );
     toggle_project(tui, "Take over", LEAD);
     if pending.is_empty() {
@@ -484,11 +513,14 @@ fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_discl
 
     look(&mut tui);
     show(&mut tui, "Director handling");
-    attempt_prompt(&mut tui, DRAFT);
-    show(&mut tui, "Send unavailable");
+    show(&mut tui, "Shared reply");
+    tui.key(b"i");
+    tui.paste(DRAFT.as_bytes());
     show(&mut tui, DRAFT);
     tui.key(ESC);
     tui.key(ESC);
+    show(&mut tui, "To Atlas");
+    show(&mut tui, DRAFT);
     assert!(model_inputs(&world, &lead, 1).is_empty());
     assert_eq!(
         state(&mut owner, &lead)["authority"],
@@ -503,7 +535,7 @@ fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_discl
     let request = pending_atlas(&mut owner, &lead);
     let id = request["id"].as_str().unwrap();
     let before = model_inputs(&world, &lead, 1);
-    take(&mut tui, &mut owner, &lead, &director, &[id]);
+    let taken = take(&mut tui, &mut owner, &lead, &director, &[id]);
     assert_eq!(
         model_inputs(&world, &lead, 1),
         before,
@@ -511,54 +543,26 @@ fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_discl
     );
     assert_eq!(state(&mut owner, &other), unrelated);
 
-    // A pending decision fences even the immediate no-note route. The owner
-    // gets the specific next action, but keeps handling the same revision.
-    toggle_project(&mut tui, "Hand back", LEAD);
-    show(&mut tui, "Warning: Atlas: Open Inbox and resolve");
-    let blocked = state(&mut owner, &lead);
-    assert_eq!(
-        blocked["authority"],
-        authority(&lead, &director, 1, "owner")
-    );
-    assert_eq!(blocked["pendingRequests"], json!([id]));
-    assert_eq!(
-        model_inputs(&world, &lead, 1),
-        before,
-        "a refused quiet handback sends no prompt"
-    );
-
+    // The draft from the canceled Send review survives Take. A live handback
+    // is one chord only after both consequences are painted; Esc cancels it.
     show(&mut tui, DRAFT);
-    tui.key(b"i\r");
-    show(&mut tui, "Request pending");
-    tui.key(ESC);
-    tui.key(ESC);
-    assert_eq!(model_inputs(&world, &lead, 1).len(), 1);
-
-    tui.key(b" i");
-    show(&mut tui, QUESTION);
-    tui.key(b"\r");
-    answer(&mut tui, "Handler: you · direct work");
-    owner.idle(&lead);
-    assert_exact_answer(&world, &lead, &prompt);
-    let confirmed = state(&mut owner, &lead);
-    assert_eq!(
-        confirmed["confirmedOutcome"],
-        json!({"requestId":id,"agentId":lead,"text":ANSWER})
-    );
-    assert_eq!(confirmed["pendingRequests"], json!([]));
-    let answer_inputs = model_inputs(&world, &lead, 1);
-    assert_eq!(answer_inputs.len(), before.len() + 1);
-    assert_eq!(
-        answer_inputs.last().unwrap()["type"],
-        "extension_ui_response"
-    );
-    assert_eq!(answer_inputs.last().unwrap()["id"], NATIVE);
-    assert_eq!(answer_inputs.last().unwrap()["value"], ANSWER);
-
+    paint_toggle_target(&mut tui, "Hand back", LEAD);
+    tui.wait_for("painted handback consequence before cancel", WAIT, |t| {
+        let rows = normalized_screen(t);
+        rows.contains("director reuses this context")
+            && rows.contains("Private replies and open decisions stay with you.")
+    });
     tui.key(ESC);
     show(&mut tui, "To Atlas");
     show(&mut tui, DRAFT);
-    toggle_project(&mut tui, "Hand back", LEAD);
+    let canceled = state(&mut owner, &lead);
+    assert_eq!(
+        canceled["authority"],
+        authority(&lead, &director, 1, "owner")
+    );
+    assert_eq!(canceled["pendingRequests"], json!([id]));
+
+    live_handback_project(&mut tui, LEAD);
     show(&mut tui, "Handed back Atlas.");
     show(&mut tui, "To Atlas");
     show(&mut tui, DRAFT);
@@ -573,18 +577,87 @@ fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_discl
     assert_eq!(handed_back["receipt"]["noteStatus"], Value::Null);
     assert_ne!(
         handed_back["receipt"]["operationId"],
-        confirmed["receipt"]["operationId"]
+        taken["receipt"]["operationId"]
     );
-    assert_eq!(handed_back["pendingRequests"], json!([]));
+    assert_eq!(handed_back["pendingRequests"], json!([id]));
+    assert_eq!(
+        owner.ok("requests.list", json!({"agentId":lead}))[0]["id"],
+        id
+    );
+    assert_eq!(
+        model_inputs(&world, &lead, 1),
+        before,
+        "Hand back is coordination, not a prompt or an answer"
+    );
+
+    // The open native decision remains available to the owner in Inbox after
+    // handback; answering it once is not a shared chat message.
+    tui.key(ESC);
+    show(&mut tui, "To Atlas");
+    show(&mut tui, DRAFT);
+    tui.key(b" i");
+    show(&mut tui, QUESTION);
+    tui.key(b"\r");
+    answer(&mut tui, "Handler: director · delegated");
+    owner.idle(&lead);
+    assert_exact_answer(&world, &lead, &prompt);
+    let confirmed = state(&mut owner, &lead);
+    assert!(
+        confirmed["confirmedOutcome"].is_null(),
+        "Answer Once is not a handback note while Director handles the project: {confirmed}"
+    );
+    assert_eq!(confirmed["pendingRequests"], json!([]));
+    assert_eq!(
+        owner.ok("requests.list", json!({"agentId":lead})),
+        json!([])
+    );
+    let answer_inputs = model_inputs(&world, &lead, 1);
+    assert_eq!(answer_inputs.len(), before.len() + 1);
+    assert_eq!(
+        answer_inputs.last().unwrap()["type"],
+        "extension_ui_response"
+    );
+    assert_eq!(answer_inputs.last().unwrap()["id"], NATIVE);
+    assert_eq!(answer_inputs.last().unwrap()["value"], ANSWER);
+    let owner_result = owner.ok("agents.result", json!({"id":lead}));
+    assert_eq!(owner_result["text"], FINISHED);
+    let director_result = world
+        .agent_client(&director)
+        .ok("agents.result", json!({"id":lead}));
+    assert!(
+        director_result.is_null(),
+        "the private settled result is not visible to Director: {director_result}"
+    );
+
+    assert!(
+        confirmed.get("queuedNoticeIds").is_none(),
+        "empty queued notices are omitted after private Answer Once: {confirmed}"
+    );
+
+    tui.key(ESC);
+    show(&mut tui, "To Atlas");
+    show(&mut tui, DRAFT);
+    let settled_handback = state(&mut owner, &lead);
+    assert_eq!(settled_handback["authority"], director_authority);
+    assert_eq!(settled_handback["receipt"]["authority"], director_authority);
+    assert_eq!(
+        settled_handback["receipt"]["disposition"],
+        json!({"status":"applied"})
+    );
+    assert_eq!(settled_handback["receipt"]["noteStatus"], Value::Null);
+    assert_eq!(
+        settled_handback["receipt"]["operationId"],
+        handed_back["receipt"]["operationId"]
+    );
+    assert_eq!(settled_handback["pendingRequests"], json!([]));
     assert_eq!(model_inputs(&world, &lead, 1), answer_inputs);
     let director_before_relay = model_inputs(&world, &director, 1);
     assert_eq!(director_before_relay.len(), 1);
     assert_eq!(director_before_relay[0]["message"], HOLD);
     assert!(model_inputs(&world, &other, 1).is_empty());
 
-    // Answer Once belongs to the owner-held native request. The quiet handback
-    // sends no note to the busy director; finishing its held turn must add no
-    // additional project prompt.
+    // Answer Once belongs to the owner-held native request. The live handback
+    // sent no note to the busy director; finishing its held turn adds no prompt.
     release.release();
     owner.idle(&director);
     let director_inputs = model_inputs(&world, &director, 1);
@@ -592,13 +665,13 @@ fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_discl
     assert_eq!(director_inputs.len(), 1);
     assert_eq!(
         state(&mut owner, &lead),
-        handed_back,
+        settled_handback,
         "finishing the held director turn does not repeat handback"
     );
     assert_eq!(
         model_inputs(&world, &director, 1),
         director_inputs,
-        "the quiet toggle adds no note, answer or result delivery"
+        "the live toggle adds no note, answer or result delivery"
     );
     assert!(model_inputs(&world, &other, 1).is_empty());
     assert_exact_answer(&world, &lead, &prompt);
@@ -739,7 +812,7 @@ fn mobile_project_handler_toggle_round_trips_same_descendant_chat_without_chat_e
     tui.key(ESC);
     show(&mut tui, "To Beacon");
 
-    toggle_project(&mut tui, first_action, LEAD);
+    live_toggle_project(&mut tui, first_action, LEAD);
     tui.wait_for(
         "first dynamic toggle applies in the same descendant chat",
         WAIT,
@@ -766,7 +839,7 @@ fn mobile_project_handler_toggle_round_trips_same_descendant_chat_without_chat_e
         t.shown("To Beacon") && t.shown(middle_handler_label) && t.shown(middle_toggle_hint)
     });
 
-    toggle_project(&mut tui, second_action, LEAD);
+    live_toggle_project(&mut tui, second_action, LEAD);
     tui.wait_for(
         "opposite toggle applies in the same descendant chat",
         WAIT,
@@ -846,7 +919,7 @@ fn overview_checks_and_changes_the_exact_handler_only_through_project_commands()
         show(&mut tui, "To director");
         open_overview(&mut tui);
         show(&mut tui, "Project · You handling");
-        toggle_project(&mut tui, "Hand back", LEAD);
+        live_handback_project(&mut tui, LEAD);
         tui.wait_for("Overview returns to director handling", WAIT, |t| {
             t.shown("Atlas / Overview") && t.shown("Project · director handling")
         });

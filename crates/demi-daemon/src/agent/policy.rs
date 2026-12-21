@@ -439,7 +439,30 @@ impl Actor {
                 ..
             } | Cmd::ArtifactFeedback { .. }
         ) {
-            match self.d.reg.owner_decision_pending(&self.id) {
+            let fenced_human = matches!(
+                c,
+                Cmd::Send {
+                    fenced_human: true,
+                    ..
+                }
+            );
+            let pending = self
+                .d
+                .reg
+                .owner_decision_pending(&self.id)
+                .and_then(|pending| {
+                    // A request can open after socket admission. The existing
+                    // Owner gate covers the whole owner-held branch; reviewed
+                    // delegated Send must at least recheck its exact recipient.
+                    if pending || !fenced_human {
+                        Ok(pending)
+                    } else if self.runtime().native_dialog {
+                        Ok(true)
+                    } else {
+                        self.d.reg.target_decision_pending(&self.id)
+                    }
+                });
+            match pending {
                 Ok(false) => {}
                 Ok(true) => {
                     c.reject(
@@ -657,6 +680,7 @@ async fn external_review_compaction_refusal_is_no_effect_and_owner_queue_still_w
         .command(Cmd::Rpc {
             command: Box::new(Cmd::Send {
                 conversation_generation: None,
+                fenced_human: false,
                 text: text.clone(),
                 mode: SendMode::FollowUp,
                 origin: Origin::Human,
@@ -671,4 +695,70 @@ async fn external_review_compaction_refusal_is_no_effect_and_owner_queue_still_w
     let held = w.actor.d.reg.held_prompts(&w.actor.id).unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].text, text);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fenced_human_send_rechecks_late_target_decision_without_changing_legacy_send() {
+    use crate::agent::connected_actor::ConnectedActor;
+    use crate::daemon::test_support::{director_record, question, record};
+    use demi_protocol::daemon::SendMode;
+    use demi_protocol::meta::Origin;
+
+    let director = director_record("director".into());
+    let mut lead = record("delegated".into());
+    lead.parent_id = Some(director.id.clone());
+    let mut w = ConnectedActor::for_agent(lead);
+    w.actor.d.reg.insert_agent(&director).unwrap();
+    let make_send = |fenced_human| {
+        let (reply, receipt) = oneshot::channel();
+        let (rejected, rejection) = oneshot::channel();
+        let command = Cmd::Rpc {
+            command: Box::new(Cmd::Send {
+                conversation_generation: None,
+                fenced_human,
+                text: "do separate work".into(),
+                mode: SendMode::FollowUp,
+                origin: Origin::Human,
+                reply,
+            }),
+            require_eligible: false,
+            rejected,
+        };
+        (command, receipt, rejection)
+    };
+    let (admitted, receipt, rejection) = make_send(true);
+    // Model a delegated writer opening a decision between the admitted RPC
+    // entering the mailbox and the actor checking its input preconditions.
+    let request = question("opened-after-admission", &w.actor.id, 1);
+    w.actor
+        .d
+        .reg
+        .open_request(&request, w.actor.launch)
+        .unwrap();
+    w.actor.command(admitted).await;
+    assert!(
+        matches!(rejection.await.unwrap(), AdmissionRejection::Refused(reason) if reason.contains("outstanding owner decision"))
+    );
+    assert!(receipt.await.is_err());
+    assert!(w.actor.d.reg.claim_request_answer(&request.id).unwrap());
+    let (admitted, receipt, rejection) = make_send(true);
+    w.actor.command(admitted).await;
+    assert!(
+        matches!(rejection.await.unwrap(), AdmissionRejection::Refused(reason) if reason.contains("outstanding owner decision"))
+    );
+    assert!(receipt.await.is_err());
+    assert!(w.encoded.lock().unwrap().is_empty());
+    assert!(crate::journal::read_log(&w.journal, 0).unwrap().is_empty());
+
+    // Older unfenced inputs retain their legacy steer/follow-up semantics.
+    w.actor
+        .d
+        .reg
+        .finish_request_answer(&request.id, false)
+        .unwrap();
+    let (legacy, _receipt, rejection) = make_send(false);
+    w.actor.command(legacy).await;
+    assert!(rejection.await.is_err());
+    assert_eq!(w.stdin_write().await, "line-0\n");
 }

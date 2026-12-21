@@ -25,15 +25,26 @@ CREATE INDEX IF NOT EXISTS attach_leases_agent ON attach_leases(agent_id);
 ";
 
 fn branch_clear(c: &Connection, lead: &AgentId) -> rusqlite::Result<bool> {
+    // After live handback a late child result can remain pending for the
+    // owner alone. It is not incoming work for a delegated branch. Keep it
+    // blocking while any protected member could still claim it via wait.
     c.prepare_cached(&format!(
-        "{BRANCH}
+        "{BRANCH}, shared_only(lead_id) AS (
+             SELECT p.lead_id FROM project_authority p
+             JOIN agents a ON a.id=p.lead_id AND a.parent_id=p.director_id
+             WHERE p.lead_id=?1 AND p.held=0
+               AND NOT EXISTS(SELECT 1 FROM branch b JOIN project_live_work w ON w.agent_id=b.id
+                              WHERE w.active=1))
         SELECT EXISTS(SELECT 1 FROM branch)
            AND NOT EXISTS(SELECT 1 FROM branch b JOIN requests req ON req.agent_id=b.id
                           WHERE req.state IN (?2,?3))
            AND NOT EXISTS(SELECT 1 FROM branch b JOIN held_prompts h ON h.agent_id=b.id)
            AND NOT EXISTS(SELECT 1 FROM branch b JOIN panel_intent p ON p.agent_id=b.id)
            AND NOT EXISTS(SELECT 1 FROM branch b JOIN result_routes d ON d.parent_id=b.id
-                          WHERE d.state=?4)
+                          WHERE d.state=?4 AND NOT EXISTS(
+                              SELECT 1 FROM project_private_results r
+                              JOIN shared_only s ON s.lead_id=r.lead_id
+                              WHERE r.result_id=d.result_id))
            AND NOT EXISTS(SELECT 1 FROM branch b JOIN agents a ON a.id=b.id
                           WHERE a.stop_intent IS NOT NULL OR a.lifecycle IN (?5,?6,?7)
                              OR (a.id<>?1 AND a.lifecycle=?8 AND a.run_status<>?9)

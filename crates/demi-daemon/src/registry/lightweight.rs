@@ -356,8 +356,8 @@ impl Registry {
                 )?;
                 tx.execute(
                     "UPDATE meta SET value=CASE value WHEN ?1 THEN ?2 ELSE ?3 END
-                     WHERE key='schema_version' AND value NOT IN (?2,?3)",
-                    [super::conversations::SCHEMA_VERSION, REPOSITORY_ROTATION_SCHEMA_VERSION, REPOSITORY_SCHEMA_VERSION],
+                     WHERE key='schema_version' AND value NOT IN (?2,?3,?4)",
+                    [super::conversations::SCHEMA_VERSION, REPOSITORY_ROTATION_SCHEMA_VERSION, REPOSITORY_SCHEMA_VERSION, super::live_schema::SCHEMA_VERSION],
                 )?;
             } else if p.model.is_some() || p.thinking.is_some() {
                 tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value IN (?2,?3,?4)", params![OPTIONS_SCHEMA_VERSION, super::SCHEMA_VERSION, super::authority::SCHEMA_VERSION, SCHEMA_VERSION])?;

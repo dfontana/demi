@@ -1733,6 +1733,12 @@ impl Daemon {
                 }
             }
             self.reg.expire_requests(id)?;
+            // Reconcile retained audiences without starting a harness. A
+            // stopped actor can release only after positive writer proof;
+            // held prompts and interrupted work are never replayed.
+            if self.reg.protected_work(id)? {
+                self.handle(id)?.recheck_protected_work();
+            }
         }
         Ok(())
     }

@@ -167,6 +167,8 @@ fn paint_review(app: &mut App, request: &str) {
             pending_requests: vec!["other-request".into(), request.into()],
             receipt: None,
             confirmed_outcome: None,
+            queued_notice_ids: vec![],
+            protected_members: vec![],
         }),
     );
 }
@@ -375,6 +377,8 @@ fn lost_quiet_handback_is_exact_check_only_and_never_retries_after_reconnect() {
             }),
             pending_requests: vec![],
             confirmed_outcome: None,
+            queued_notice_ids: vec![],
+            protected_members: vec![],
         }),
     );
     let view = paint_app(&mut app, 40, 22);
@@ -478,6 +482,8 @@ fn pending_take_cannot_be_retargeted_by_a_new_request_or_queued_after_it_closes(
             pending_requests: vec!["second".into()],
             receipt: None,
             confirmed_outcome: None,
+            queued_notice_ids: vec![],
+            protected_members: vec![],
         }),
     );
     let view = paint(&mut app, 40, 22);
@@ -575,6 +581,8 @@ fn uncertain_transfer_isolated_to_one_branch_and_reconciles_only_exact_receipt()
         receipt: None,
         pending_requests: Vec::new(),
         confirmed_outcome: None,
+        queued_notice_ids: vec![],
+        protected_members: vec![],
     };
     app.direct_read_completed(query, Ok(status.clone()));
     assert!(app.pending.is_none()); // never replay
@@ -656,6 +664,8 @@ fn historical_delivery_is_read_only_and_separate_from_current_handler() {
             }),
             pending_requests: vec![],
             confirmed_outcome: None,
+            queued_notice_ids: vec![],
+            protected_members: vec![],
         }),
     );
     let view = paint_app(&mut app, 40, 22);
@@ -708,6 +718,8 @@ fn lost_handback_status_has_independent_proof_after_replacement_or_retake() {
                 receipt: Some(receipt.clone()),
                 pending_requests: vec![],
                 confirmed_outcome: None,
+                queued_notice_ids: vec![],
+                protected_members: vec![],
             }),
         );
         assert_eq!(app.direct.observed.get(&id("lead")), Some(&current));
@@ -767,6 +779,8 @@ fn authority_check_uses_actual_keyboard_path_without_granting_authority() {
             receipt: None,
             pending_requests: vec![],
             confirmed_outcome: None,
+            queued_notice_ids: vec![],
+            protected_members: vec![],
         }),
     );
     assert!(paint_app(&mut app, 40, 22).contains("Current handler not verified"));
@@ -957,6 +971,318 @@ fn send_authority_must_match_the_painted_recipient_and_revision() {
     );
     app.agents = rows(ProjectHandler::Owner, 11);
     assert!(!app.direct_valid_send_fence(&submission));
+}
+
+#[test]
+fn delegated_shared_send_requires_current_painted_exact_recipient() {
+    let mut app = app(ProjectHandler::Director);
+    app.direct.live_supported = true;
+    app.selected = Some(id("worker"));
+    app.editor_agent = app.selected.clone();
+    app.inbox.requests = vec![request("lead-decision", "lead")];
+    for (width, height) in [(40, 22), (54, 28), (120, 24)] {
+        let display = paint_app(&mut app, width, height);
+        assert!(display.contains("To worker"), "{display}");
+        assert!(display.contains("Director handling"), "{display}");
+        assert!(
+            display.contains("Shared reply + prompt excerpt"),
+            "{display}"
+        );
+        assert!(!display.contains("Send unavailable"), "{display}");
+        assert_eq!(
+            app.direct_send_admission(&id("worker")),
+            Ok(Some(fence(&authority(ProjectHandler::Director, 7))))
+        );
+    }
+    assert!(app.direct_send_admission(&id("other")).is_err());
+    // A decision on this target still blocks Send, unlike a sibling decision.
+    app.inbox
+        .requests
+        .push(request("worker-decision", "worker"));
+    assert!(app.direct_send_admission(&id("worker")).is_err());
+    app.inbox.requests.pop();
+    app.submit_input(Submission::new(
+        id("worker"),
+        "steer".into(),
+        SendMode::Steer,
+        0,
+    ));
+    let Some(Work::Send(submission)) = app.pending.take() else {
+        panic!("expected exact delegated send");
+    };
+    assert_eq!(
+        submission.authority,
+        Some(fence(&authority(ProjectHandler::Director, 7)))
+    );
+    app.agents = rows(ProjectHandler::Owner, 8);
+    assert!(!app.direct_valid_send_fence(&submission));
+    assert!(app.direct_send_admission(&id("worker")).is_err());
+    app.direct.live_supported = false;
+    app.agents = rows(ProjectHandler::Director, 7);
+    assert!(!app.direct_valid_send_fence(&submission));
+}
+
+#[test]
+fn carried_owner_draft_cannot_be_shared_before_the_new_handler_is_painted() {
+    const DRAFT: &str = "draft written while I was handling";
+    let mut app = app(ProjectHandler::Owner);
+    app.direct.live_supported = true;
+    app.editor_agent = app.selected.clone();
+    press(&mut app, "i");
+    app.editor.set_text(DRAFT);
+    let view = paint_app(&mut app, 40, 22);
+    assert!(view.contains("You handling"), "{view}");
+    assert!(!view.contains("Shared reply"), "{view}");
+    assert!(app.direct_send_admission(&id("lead")).is_ok());
+
+    // The handback row arrives before the next draw. The last visible paint
+    // was owner-private; even Enter in the original draft must not send it.
+    app.agents = rows(ProjectHandler::Director, 8);
+    app.key(enter());
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), DRAFT);
+    assert!(app.notice_text().contains("Review the current handler"));
+
+    let clipped = paint_app(&mut app, 25, 22);
+    assert!(
+        !clipped.contains("Shared reply + prompt excerpt"),
+        "{clipped}"
+    );
+    app.key(enter());
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), DRAFT);
+    assert!(app.notice_text().contains("Enlarge terminal"));
+
+    let view = paint_app(&mut app, 40, 22);
+    assert!(view.contains("To lead"), "{view}");
+    assert!(view.contains("Director handling"), "{view}");
+    assert!(view.contains("Shared reply + prompt excerpt"), "{view}");
+    assert!(app.pending.is_none(), "painting cannot submit a draft");
+    app.key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert!(
+        app.pending.is_none(),
+        "held Enter cannot commit after repaint"
+    );
+    app.key(enter());
+    let Some(Work::Send(submission)) = app.pending.take() else {
+        panic!("explicit Enter after the new audience paint should send");
+    };
+    assert_eq!(submission.text, DRAFT);
+    assert_eq!(
+        submission.authority,
+        Some(fence(&authority(ProjectHandler::Director, 8)))
+    );
+}
+
+#[test]
+fn live_handback_requires_painted_consequence_and_keeps_decisions_and_draft() {
+    let mut app = app(ProjectHandler::Owner);
+    app.direct.live_supported = true;
+    app.editor_agent = app.selected.clone();
+    app.editor.set_text("keep this draft");
+    app.inbox.requests = vec![request("one", "worker")];
+    press(&mut app, " ph");
+    assert!(app.pending.is_none());
+    let clipped = paint_app(&mut app, 40, 4);
+    assert!(!clipped.contains("open decisions stay with you"));
+    press(&mut app, "h");
+    assert!(
+        app.pending.is_none(),
+        "partially painted command must not dispatch"
+    );
+    for (width, height) in [(40, 22), (54, 28), (120, 24)] {
+        let view = paint_app(&mut app, width, height);
+        let display = view.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            display.contains("Hand back · director reuses this context"),
+            "{view}"
+        );
+        assert!(
+            display.contains("Private replies and open decisions stay with you."),
+            "{view}"
+        );
+    }
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "keep this draft");
+    press(&mut app, " p");
+    paint_app(&mut app, 40, 22);
+    press(&mut app, "h");
+    let Some(Work::ProjectTransfer {
+        lead,
+        operation_id,
+        command: TransferCommand::HandbackLive(params),
+    }) = app.pending.take()
+    else {
+        panic!("expected live Hand back despite the open decision");
+    };
+    assert_eq!(params.expected_revision, 7);
+    assert!(app.direct_transfer_dispatchable(&lead, &operation_id));
+    app.direct.live_supported = false;
+    assert!(!app.direct_transfer_dispatchable(&lead, &operation_id));
+    app.direct.live_supported = true;
+    app.direct_transfer_completed(
+        lead,
+        operation_id.clone(),
+        Ok(TransferReceipt {
+            operation_id,
+            authority: authority(ProjectHandler::Director, 8),
+            disposition: TransferDisposition::Applied,
+            note_status: None,
+        }),
+    );
+    assert!(app.notice_text().contains("Handed back lead."));
+    assert_eq!(app.inbox.requests[0].id, RequestId::from("one"));
+    assert_eq!(app.editor.text(), "keep this draft");
+}
+
+#[test]
+fn live_handback_notice_keeps_the_receipt_fitting_at_narrow_width() {
+    for (width, expand) in [(40, true), (54, false)] {
+        let mut app = app(ProjectHandler::Owner);
+        app.direct.live_supported = true;
+        press(&mut app, " p");
+        paint_app(&mut app, width, 22);
+        press(&mut app, "h");
+        let Some(Work::ProjectTransfer {
+            lead,
+            operation_id,
+            command: TransferCommand::HandbackLive(_),
+        }) = app.pending.take()
+        else {
+            panic!("expected live Hand back");
+        };
+        app.direct_transfer_completed(
+            lead,
+            operation_id.clone(),
+            Ok(TransferReceipt {
+                operation_id,
+                authority: authority(ProjectHandler::Director, 8),
+                disposition: TransferDisposition::Applied,
+                note_status: None,
+            }),
+        );
+        let view = paint_app(&mut app, width, 22);
+        assert!(view.contains("Handed back lead."), "{view}");
+        assert_eq!(
+            view.contains("Earlier work stays private."),
+            !expand,
+            "{view}"
+        );
+        if expand {
+            assert_eq!(app.notice_text(), "Handed back lead.");
+            press(&mut app, " cn");
+            let view = paint_app(&mut app, width, 22);
+            assert!(view.contains("Earlier work stays private."), "{view}");
+        }
+    }
+}
+
+#[test]
+fn handler_status_shows_exact_still_protected_members_and_refreshes_without_a_write() {
+    let mut app = app(ProjectHandler::Director);
+    app.direct.live_supported = true;
+    let read = status_read(&mut app, "Handler status", None);
+    let mut status = ProjectAuthorityResult {
+        authority: Some(authority(ProjectHandler::Director, 7)),
+        receipt: None,
+        pending_requests: vec![],
+        confirmed_outcome: None,
+        queued_notice_ids: vec![],
+        protected_members: vec![id("lead"), id("worker")],
+    };
+    app.direct_read_completed(read, Ok(status.clone()));
+    let view = paint_app(&mut app, 54, 28);
+    assert!(view.contains("Still finishing privately: lead"), "{view}");
+    assert!(view.contains("Still finishing privately: worker"), "{view}");
+    assert!(
+        view.contains("Send separately after it settles, or take over."),
+        "{view}"
+    );
+    assert!(!view.contains("Still finishing privately: other"), "{view}");
+    assert!(app.pending.is_none());
+    app.key(enter());
+    let Some(Work::ProjectAuthority(read)) = app.take_direct_read() else {
+        panic!("Enter in status only refreshes");
+    };
+    assert_eq!(read.params.lead_id, id("lead"));
+    status.protected_members.clear();
+    app.direct_read_completed(read, Ok(status));
+    assert!(!paint_app(&mut app, 54, 28).contains("Still finishing privately"));
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn archive_take_requires_explicit_review_and_binds_queued_replies_and_requests() {
+    let mut app = app(ProjectHandler::Director);
+    app.direct.live_supported = true;
+    app.inbox.requests = vec![request("z-worker", "worker"), request("a-lead", "lead")];
+    let read = status_read(&mut app, "Handler status", None);
+    app.direct_read_completed(
+        read,
+        Ok(ProjectAuthorityResult {
+            authority: Some(authority(ProjectHandler::Director, 7)),
+            receipt: None,
+            pending_requests: vec!["z-worker".into(), "a-lead".into()],
+            confirmed_outcome: None,
+            queued_notice_ids: vec!["notice-a".into(), "notice-b".into()],
+            protected_members: vec![],
+        }),
+    );
+    press(&mut app, "a");
+    assert!(matches!(
+        app.direct.dialog.as_ref().unwrap().screen,
+        Screen::ArchiveOffer { .. }
+    ));
+    assert!(paint(&mut app, 54, 28).contains("review archive & take"));
+    app.key(enter());
+    assert!(app.pending.is_none());
+    press(&mut app, "a");
+    app.key(enter());
+    assert!(app.pending.is_none(), "unpainted review must not commit");
+    let view = paint(&mut app, 54, 28);
+    assert!(view.contains("Archive replies and take over?"), "{view}");
+    assert!(view.contains("Queued replies"), "{view}");
+    assert!(
+        view.contains("Reviewed request") && view.contains("a-lead"),
+        "{view}"
+    );
+    assert!(
+        view.contains("Also open") && view.contains("z-worker"),
+        "{view}"
+    );
+    assert!(
+        view.contains("permanently removes the queued reply text"),
+        "{view}"
+    );
+    app.key(enter());
+    let Some(Work::ProjectTransfer {
+        lead,
+        operation_id,
+        command: TransferCommand::TakeArchive(params),
+    }) = app.pending.take()
+    else {
+        panic!("expected reviewed Archive & Take");
+    };
+    assert_eq!(params.take.lead_id, lead);
+    assert_eq!(params.take.director_id, id("director"));
+    assert_eq!(params.take.expected_revision, 7);
+    assert_eq!(
+        params.take.expected_open_request_id,
+        Some(RequestId::from("a-lead"))
+    );
+    assert_eq!(params.expected_notice_ids, ["notice-a", "notice-b"]);
+    assert_eq!(
+        params.expected_request_ids,
+        [RequestId::from("a-lead"), RequestId::from("z-worker")]
+    );
+    assert!(app.direct_transfer_dispatchable(&lead, &operation_id));
+    app.direct.live_supported = false;
+    assert!(!app.direct_transfer_dispatchable(&lead, &operation_id));
 }
 
 #[test]
