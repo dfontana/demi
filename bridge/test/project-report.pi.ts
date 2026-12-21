@@ -70,6 +70,65 @@ test("installed bridge corrects once within a Pi outer run and witnesses only th
   } finally { await h.close(); }
 });
 
+test("installed bridge witnesses a fresh final answer after two queued director steers amid five tool calls", { timeout: 20_000 }, async () => {
+  const directorAuthority: ProjectAuthority = { ...authority, handler: "director" };
+  const timeline: string[] = [];
+  const reports: unknown[] = [];
+  let settledIdentity: object = {};
+  const h = await createPiJourneyHarness("worker", { version, launch: 42, setStatus(key, text) {
+    if (key === reportKey && text) { timeline.push("report"); reports.push(JSON.parse(text)); }
+    if (key === originKey && text) {
+      const { kind, ...identity } = JSON.parse(text);
+      timeline.push(`origin:${kind}`);
+      if (kind === "settled") settledIdentity = identity;
+    }
+  } });
+  try {
+    timeline.length = 0;
+    h.peer.setReportCheck({ authority: directorAuthority, eligible: true });
+    const directorMessage = (text: string) => `<agent-message from="Director" id="${directorAuthority.directorId}">\n${text}\n</agent-message>`;
+    const opening = directorMessage("Inspect the local fixture.");
+    const coordination = (n: number) => directorMessage(`Synthetic coordination ${n}.`);
+    const steers: Promise<unknown>[] = [];
+    const dispositions: string[] = [];
+    let tools = 0;
+    h.session.subscribe((event) => {
+      if (event.type === "agent_start" || event.type === "agent_end" || event.type === "agent_settled") timeline.push(event.type);
+      if (event.type === "entry_appended" && event.entry.type === "custom_message") timeline.push("custom_message");
+      if (event.type === "tool_execution_start" && event.toolName === "agents") {
+        ++tools;
+        if (tools === 1 || tools === 3) {
+          const queued = h.session.prompt(coordination(steers.length + 1), {
+            expandPromptTemplates: false, source: "rpc", streamingBehavior: "steer",
+            preflightResult: (disposition) => dispositions.push(disposition),
+          });
+          steers.push(queued.catch((error: unknown) => error));
+        }
+      }
+    });
+    const fresh = "Outcome: complete\nInspected all records, with the new constraints. ✓";
+    for (let i = 0; i < 5; ++i) h.script.tool("agents", {});
+    h.script.text(fresh);
+    await h.session.prompt(opening, { expandPromptTemplates: false, source: "rpc", streamingBehavior: "followUp" });
+    assert.deepEqual(await Promise.all(steers), [undefined, undefined]);
+    assert.deepEqual(dispositions, ["queued", "queued"]);
+    assert.deepEqual(h.script.calls.at(-1)?.flatMap((message) => message.role === "user"
+      ? typeof message.content === "string" ? [message.content] : message.content.flatMap((block) => block.type === "text" ? [block.text] : [])
+      : []), [opening, coordination(1), coordination(2)]);
+    assert.equal(h.script.calls.length, 6);
+    assert.equal(h.peer.calls.filter(({ method: rpc }) => rpc === method.AGENTS_LIST).length, 5);
+    assert.deepEqual(h.peer.calls.filter(({ method: rpc }) => rpc === method.BRIDGE_REPORT_CHECK).map(({ params }) => params), [
+      { launch: 42 }, { launch: 42 },
+    ]);
+    assert.deepEqual(timeline, ["origin:prepared", "origin:running", "agent_start", "agent_end", "report", "origin:settled", "agent_settled"]);
+    assert.deepEqual(reports, [{ ...settledIdentity, authority: directorAuthority, digest: createHash("sha256").update(fresh).digest("hex") }]);
+    assert.deepEqual(h.script.errors, []);
+    assert.deepEqual(h.extensionErrors, []);
+    assert.deepEqual(h.peer.unexpected, []);
+    h.assertOffline();
+  } finally { await h.close(); }
+});
+
 test("installed bridge does not ask about reports for a director or a worker without a reserved launch", { timeout: 20_000 }, async () => {
   for (const [role, launch] of [["director", 42], ["worker", undefined]] as const) {
     const markers: string[] = [];

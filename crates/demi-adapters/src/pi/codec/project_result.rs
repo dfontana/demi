@@ -227,6 +227,7 @@ pub(super) struct ProjectPrompt {
 }
 
 pub(super) struct ProjectOpening {
+    pub(super) prompt_id: String,
     pub(super) provenance: Option<ProjectResultProvenance>,
     pub(super) topic: Option<demi_protocol::topics::TopicLinkV2>,
     pub(super) notice: Option<CoordinationNotice>,
@@ -371,6 +372,7 @@ impl ProjectPrompt {
                 if msg["timestamp"].as_u64() == Some(at) && intact_user(msg, &pending.text) =>
             {
                 return Some(ProjectOpening {
+                    prompt_id: pending.id,
                     provenance: pending.provenance,
                     topic: pending.topic,
                     notice: pending.notice,

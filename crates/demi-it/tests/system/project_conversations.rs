@@ -11,6 +11,7 @@ use pty::{ESC, TuiPty};
 mod director_topics;
 mod lightweight;
 mod overview;
+mod steered_reports;
 mod topic_origins;
 
 const LEAD: &str = "Atlas";
@@ -600,15 +601,7 @@ impl ReportGate {
     }
 }
 
-fn gate_report(
-    world: &World,
-    owner: &mut Client,
-    lead: &str,
-    attempt: u32,
-    input: &str,
-    draft: Option<&str>,
-    output: &str,
-) -> ReportGate {
+fn report_gate(world: &World, owner: &mut Client, lead: &str) -> ReportGate {
     let authority = owner.ok("project.authority", json!({"leadId":lead}))["authority"].clone();
     assert_eq!(authority["leadId"], lead);
     let mut bridge = Client::connect(&world.runtime().join("demid.sock"));
@@ -619,6 +612,14 @@ fn gate_report(
     );
     let opening = bridge.ok("bridge.reportCheck", json!({"launch":1}));
     assert_eq!(opening["authority"], authority);
+    ReportGate {
+        gate: world.pi_gate("after report agent_end, before its witness"),
+        bridge,
+        authority,
+    }
+}
+
+fn report_marker(world: &World, authority: &Value, attempt: u32, output: &str) -> Value {
     let digest = world
         .cmd("node")
         .args([
@@ -630,7 +631,22 @@ fn gate_report(
         .expect("digest fixture using Node's standard library");
     assert!(digest.status.success());
     let digest = String::from_utf8(digest.stdout).unwrap();
-    let gate = world.pi_gate("after report agent_end, before its witness");
+    let marker =
+        json!({"epoch":"fake-epoch","attempt":attempt,"authority":authority,"digest":digest});
+    json!({"record":{"type":"extension_ui_request","method":"setStatus",
+        "statusKey":"demi.project_report.v1","statusText":marker.to_string()}})
+}
+
+fn gate_report(
+    world: &World,
+    owner: &mut Client,
+    lead: &str,
+    attempt: u32,
+    input: &str,
+    draft: Option<&str>,
+    output: &str,
+) -> ReportGate {
+    let report = report_gate(world, owner, lead);
     let mut exchange = director_exchange(input, draft.unwrap_or(output), Some(u64::from(attempt)));
     let records = exchange["emit"].as_array_mut().unwrap();
     let mut boundary = records
@@ -663,22 +679,15 @@ fn gate_report(
         records.splice(boundary..boundary, continuation);
         boundary += count;
     }
-    let marker =
-        json!({"epoch":"fake-epoch","attempt":attempt,"authority":authority,"digest":digest});
     records.splice(
         boundary..boundary,
         [
-            json!({"wait":gate.path()}),
-            json!({"record":{"type":"extension_ui_request","method":"setStatus",
-            "statusKey":"demi.project_report.v1","statusText":marker.to_string()}}),
+            json!({"wait":report.gate.path()}),
+            report_marker(world, &report.authority, attempt, output),
         ],
     );
     world.expect_case("worker", vec![exchange]);
-    ReportGate {
-        gate,
-        bridge,
-        authority,
-    }
+    report
 }
 
 fn declare_push(world: &World, input: &str, output: &str, attempt: Option<u64>) {

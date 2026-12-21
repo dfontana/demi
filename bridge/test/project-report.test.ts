@@ -12,6 +12,9 @@ const eligible: ReportCheck = { authority, eligible: true };
 const done = "Outcome: complete\nWrapped up.";
 const opening = "Inspect the record.";
 const response = (text: string) => ({ type: "text", text });
+const user = (text: string) => ({ role: "user", content: [response(text)] });
+const firstSteer = "Also inspect its date.";
+const secondSteer = "Use the source date, not the import date.";
 const reportKey = "demi.project_report.v1";
 const originKey = "demi.project_origin.v1";
 
@@ -37,7 +40,14 @@ function fixture({ mode = "rpc", check }: { mode?: string; check?: (call: number
     for (const handler of hooks.get(type) ?? []) proposed = (await handler({ type, ...data }, ctx)) ?? proposed;
     return proposed;
   };
-  return { emit, abort, calls: () => calls, reports: () => status.filter(({ key }) => key === reportKey), status,
+  const turn = async (content: string | object[], { stopReason = "stop", entryId = true, id = "answer-entry", started = true } = {}) => {
+    const message = { role: "assistant", content: Array.isArray(content) ? content : [response(content)], stopReason };
+    leaf = { id, type: "message", message };
+    if (started) await emit("message_start", { message });
+    await emit("turn_end", { message, toolResults: [], outcome: "completed", messageEntryId: entryId ? id : undefined });
+    return message;
+  };
+  return { emit, turn, abort, calls: () => calls, reports: () => status.filter(({ key }) => key === reportKey), status,
     setPending(value: boolean) { pending = value; }, setLeaf(value: object) { leaf = value; },
     async start(input = {}) {
       idle = true;
@@ -46,17 +56,16 @@ function fixture({ mode = "rpc", check }: { mode?: string; check?: (call: number
       const sections = {};
       await emit("before_agent_start", { messageType: "user", prompt: opening, systemPromptOptions: { sections } });
       await emit("agent_start");
-      await emit("message_start", { message: { role: "user", content: [response(opening)] } });
+      await emit("message_start", { message: user(opening) });
       return sections;
     },
-    async end(content: string | object[], { stopReason = "stop", entryId = true, continued = false, finalizedOpening = opening }: {
-      stopReason?: string; entryId?: boolean; continued?: boolean; finalizedOpening?: string;
+    steer: (text = firstSteer, override = {}) => emit("input", { source: "rpc", streamingBehavior: "steer", text, ...override }),
+    consume: (text = firstSteer) => emit("message_start", { message: user(text) }),
+    async end(content: string | object[], { continued = false, finalizedOpening = opening, intermediate = [], ...options }: {
+      stopReason?: string; entryId?: boolean; started?: boolean; continued?: boolean; finalizedOpening?: string; intermediate?: object[];
     } = {}) {
-      const message = { role: "assistant", content: Array.isArray(content) ? content : [response(content)], stopReason };
-      leaf = { id: "answer-entry", type: "message", message };
-      await emit("message_start", { message });
-      await emit("turn_end", { message, toolResults: [], outcome: "completed", messageEntryId: entryId ? "answer-entry" : undefined });
-      await emit("agent_end", { messages: [...continued ? [] : [{ role: "user", content: [response(finalizedOpening)] }], message] });
+      const message = await turn(content, options);
+      await emit("agent_end", { messages: [...continued ? [] : [user(finalizedOpening)], ...intermediate, message] });
     },
     async boundary(override = {}) {
       return await emit("agent_before_settle", { entries: [], continue: false, outcome: "completed", context: { pendingMessages: [] }, ...override }) as Correction | undefined;
@@ -136,6 +145,122 @@ test("no correction for unsupported, ineligible, unverified or failed activity",
   }
 });
 
+test("ordered busy steers can follow earlier tool-free stops but only the fresh answer is witnessed", async () => {
+  const h = fixture();
+  await start(h);
+  const preliminary = "Outcome: complete\nOld evidence.";
+  await h.steer();
+  const prior = await h.turn(preliminary, { id: "earlier-stop" });
+  await h.consume();
+  await h.steer(secondSteer);
+  const between = await h.turn("Outcome: chat\nBefore the second steer.", { id: "between-steers" });
+  await h.consume(secondSteer);
+  await h.end(done, { intermediate: [prior, user(firstSteer), between, user(secondSteer)] });
+  assert.equal(await h.boundary(), undefined);
+  assert.deepEqual(h.reports(), []);
+  await h.settle();
+  assert.equal(h.calls(), 2);
+  assert.equal(h.reports().length, 1);
+  assert.deepEqual(h.reports()[0]?.value, {
+    epoch: h.status.at(-1)?.value.epoch, attempt: 1, authority,
+    digest: createHash("sha256").update(done).digest("hex"),
+  });
+});
+
+test("a proved steered answer can be Missing without starting a formatting correction", async () => {
+  const h = fixture();
+  await start(h);
+  await h.steer();
+  await h.consume();
+  const malformed = "No header.";
+  await h.end(malformed, { intermediate: [user(firstSteer)] });
+  assert.equal(await h.boundary(), undefined);
+  await h.settle();
+  assert.equal(h.reports().length, 1);
+  assert.equal(h.reports()[0]?.value.digest, createHash("sha256").update(malformed).digest("hex"));
+});
+
+test("non-steer and malformed RPC input cannot qualify, even if its user message matches", async () => {
+  for (const [label, override] of Object.entries({
+    followUp: { streamingBehavior: "followUp" }, missingBehavior: { streamingBehavior: undefined },
+    extension: { source: "extension" }, interactive: { source: "interactive" },
+    command: { text: "  /template" }, image: { images: [{ type: "image" }] }, nonText: { text: [] }, blank: { text: "   " },
+  })) {
+    const h = fixture();
+    await start(h);
+    await h.steer();
+    await h.consume();
+    await h.steer(secondSteer, override);
+    const text = "text" in override && typeof override.text === "string" ? override.text : secondSteer;
+    await h.consume(text);
+    await h.end(done, { intermediate: [user(firstSteer), user(text)] });
+    assert.equal(await h.boundary(), undefined, label);
+    await h.settle();
+    assert.deepEqual(h.reports(), [], label);
+  }
+});
+
+test("steering requires exact in-order user events and their intact final manifest", async () => {
+  for (const skip of ["unobserved", "unconsumed", "partial", "reordered", "ambiguous", "changed-event", "unsupported-content",
+    "changed-manifest", "injected-message", "missing-manifest-user", "extra-manifest-user", "reordered-manifest", "retry"]) {
+    const h = fixture();
+    await start(h);
+    const second = skip === "ambiguous" ? firstSteer : secondSteer;
+    if (skip !== "unobserved") await h.steer();
+    await h.steer(second);
+    if (skip === "reordered") await h.consume(second);
+    if (skip === "unsupported-content") {
+      await h.emit("message_start", { message: { role: "user", content: [response(firstSteer), { type: "image" }] } });
+    }
+    if (skip !== "unconsumed") await h.consume(skip === "changed-event" ? "Different" : firstSteer);
+    if (skip !== "unconsumed" && skip !== "partial") await h.consume(second);
+    if (skip === "injected-message") await h.emit("message_start", { message: { role: "custom", content: "Injected" } });
+    if (skip === "retry") await h.emit("agent_start");
+    const intermediate = [user(skip === "changed-manifest" ? "Transformed at message_end" : firstSteer), user(second)];
+    if (skip === "missing-manifest-user") intermediate.pop();
+    if (skip === "extra-manifest-user") intermediate.push(user("Unwitnessed"));
+    if (skip === "reordered-manifest") intermediate.reverse();
+    await h.end(done, { intermediate });
+    assert.equal(await h.boundary(), undefined, skip);
+    await h.settle();
+    assert.equal(h.calls(), 1, skip);
+    assert.deepEqual(h.reports(), [], skip);
+  }
+});
+
+test("a pre-steer terminal answer cannot qualify after a steer, and a new hook after a terminal answer is late", async () => {
+  for (const late of [false, true]) {
+    const h = fixture();
+    await start(h);
+    if (!late) await h.steer();
+    const prior = await h.turn(done, { id: "prior-answer" });
+    if (late) await h.steer();
+    await h.consume();
+    // Stale turn-end text repeats without a new assistant message_start.
+    await h.end(done, { intermediate: [prior, user(firstSteer)], started: late });
+    assert.equal(await h.boundary(), undefined);
+    await h.settle();
+    assert.deepEqual(h.reports(), [], String(late));
+  }
+});
+
+test("steering cannot borrow a correction segment or reset its one-shot budget", async () => {
+  const h = fixture();
+  await start(h);
+  await h.end("No header.");
+  const correction = await h.boundary();
+  assert.equal(correction?.continue, true);
+  h.setLeaf({ id: "reminder", parentId: "answer-entry", ...correction.entries[0] });
+  await h.emit("agent_start");
+  await h.steer();
+  await h.consume();
+  await h.end("Another malformed answer.", { continued: true, intermediate: [user(firstSteer)] });
+  assert.equal(await h.boundary(), undefined);
+  await h.settle();
+  assert.equal(h.calls(), 2);
+  assert.deepEqual(h.reports(), []);
+});
+
 test("late input during the asynchronous eligibility check vetoes correction, not settlement", async () => {
   let release!: (result: ReportCheck) => void;
   const later = new Promise<ReportCheck>((resolve) => { release = resolve; });
@@ -145,6 +270,24 @@ test("late input during the asynchronous eligibility check vetoes correction, no
   const decision = h.boundary();
   assert.equal(h.calls(), 2);
   await h.emit("input", { source: "rpc", text: "Wait, what about the other record?", streamingBehavior: "followUp" });
+  release(eligible);
+  assert.equal(await decision, undefined);
+  await h.settle();
+  assert.deepEqual(h.reports(), []);
+  assert.equal(h.status.at(-1)?.value.kind, "settled");
+});
+
+test("a further ordinary steer during the async eligibility check vetoes a proved fresh answer", async () => {
+  let release!: (result: ReportCheck) => void;
+  const later = new Promise<ReportCheck>((resolve) => { release = resolve; });
+  const h = fixture({ check: async (call) => call === 1 ? eligible : later });
+  await start(h);
+  await h.steer();
+  await h.consume();
+  await h.end(done, { intermediate: [user(firstSteer)] });
+  const decision = h.boundary();
+  assert.equal(h.calls(), 2);
+  await h.steer(secondSteer);
   release(eligible);
   assert.equal(await decision, undefined);
   await h.settle();

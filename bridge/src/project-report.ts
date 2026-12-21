@@ -18,6 +18,9 @@ interface Run {
   authority?: ProjectAuthority;
   started?: boolean;
   opened?: boolean;
+  steers: string[];
+  consumedSteers: number;
+  needsAssistant?: boolean;
   final?: Final;
   ended?: boolean;
   corrected?: boolean;
@@ -38,7 +41,19 @@ function userText(message?: AgentMessage): string | undefined {
   if (message?.role !== "user") return;
   const content = message.content;
   return typeof content === "string" ? content
-    : content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
+    : Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && typeof content[0].text === "string"
+    ? content[0].text : undefined;
+}
+
+function matchesSteeredManifest(run: Run, messages: AgentMessage[]): boolean {
+  if (run.consumedSteers !== run.steers.length) return false;
+  let found = 0;
+  for (const message of messages) {
+    if (message?.role === "user") {
+      if (found === run.steers.length || userText(message) !== run.steers[found++]) return false;
+    } else if (message?.role !== "assistant" && message?.role !== "toolResult") return false;
+  }
+  return found === run.steers.length;
 }
 
 function terminalText(message?: AgentMessage): string | undefined {
@@ -82,12 +97,26 @@ export function registerProjectReport(
 
   pi.on("input", (event, ctx) => {
     if (ctx.mode !== "rpc") return;
-    run = undefined; // Includes input that is ignored or never consumed by the model.
-    // Two overlapping idle input preflights may carry identical text. Do not
-    // pick either one; the next preparation must consume the ambiguity.
-    if (!ctx.isIdle()) rpcInput = undefined;
-    else rpcInput = rpcInput === undefined && event.source === "rpc" && event.streamingBehavior === undefined
-      && !event.images?.length ? event.text : null;
+    if (!ctx.isIdle()) {
+      rpcInput = undefined;
+      // Observe only ordinary RPC steers in the original, already-open segment.
+      // The adapter separately proves exact Demi queue receipt IDs and origins.
+      if (run?.opened && !run.ended && !run.corrected && !run.final
+          && event.source === "rpc" && event.streamingBehavior === "steer"
+          && (event.images === undefined || (Array.isArray(event.images) && event.images.length === 0))
+          && typeof event.text === "string" && event.text.trim() && !event.text.trimStart().startsWith("/")
+          && !run.steers.includes(event.text, run.consumedSteers)) {
+        run.steers.push(event.text);
+        return;
+      }
+      run = undefined;
+    } else {
+      run = undefined;
+      // Two overlapping idle input preflights may carry identical text. Do not
+      // pick either one; the next preparation must consume the ambiguity.
+      rpcInput = rpcInput === undefined && event.source === "rpc" && event.streamingBehavior === undefined
+        && !event.images?.length ? event.text : null;
+    }
   });
   pi.on("agent_start", (_event, ctx) => {
     if (ctx.mode !== "rpc" || !run) return;
@@ -110,18 +139,35 @@ export function registerProjectReport(
     switch (message.role) {
       case "system": if (!run.opened) return; break;
       case "user": {
-        if (!run.opened && userText(message) === run.prompt) {
+        const text = userText(message);
+        if (!run.opened && text === run.prompt) {
           run.opened = true;
+          return;
+        }
+        if (run.opened && !run.ended && !run.corrected && run.consumedSteers < run.steers.length
+            && text === run.steers[run.consumedSteers]) {
+          ++run.consumedSteers;
+          // A steer queued during generation can be consumed after a prior
+          // tool-free stop. Only a new assistant after this user can qualify.
+          run.final = undefined;
+          run.needsAssistant = true;
           return;
         }
         break;
       }
-      case "assistant": case "toolResult": if (run.opened && !run.ended) return; break;
+      case "assistant":
+        if (run.opened && !run.ended) {
+          if (run.consumedSteers > 0) run.final = undefined;
+          run.needsAssistant = false;
+          return;
+        }
+        break;
+      case "toolResult": if (run.opened && !run.ended) return; break;
     }
     run = undefined;
   });
   pi.on("turn_end", (event, ctx) => {
-    if (ctx.mode !== "rpc" || !run?.opened || run.ended) return;
+    if (ctx.mode !== "rpc" || !run?.opened || run.ended || run.needsAssistant) return;
     const text = event.outcome === "completed" && event.toolResults.length === 0 ? terminalText(event.message) : undefined;
     run.final = text !== undefined && event.messageEntryId ? { id: event.messageEntryId, text } : undefined;
   });
@@ -129,8 +175,9 @@ export function registerProjectReport(
     if (ctx.mode !== "rpc" || !run?.opened) return;
     const first = messages[0]?.role === "system" ? 1 : 0;
     // message_end handlers can replace what message_start showed. Verify the
-    // finalized opening in the first run's manifest, never in a continuation.
+    // finalized opening and every consumed steer in the original manifest.
     if ((!run.corrected && userText(messages[first]) !== run.prompt) || run.ended
+        || (run.steers.length > 0 && !matchesSteeredManifest(run, messages.slice(first + 1)))
         || !ownsLeaf(ctx, run.final) || terminalText(messages.at(-1)) !== run.final.text) run = undefined;
     else run.ended = true;
   });
@@ -143,7 +190,7 @@ export function registerProjectReport(
     const current = await check(ctx);
     if (run !== active || !current?.eligible || !matchesAuthority(current.authority, active.authority)
         || !ownsLeaf(ctx, active.final) || ctx.hasPendingMessages() || ctx.signal?.aborted) return;
-    if (!active.corrected && !validOutcome(active.final.text)) {
+    if (!active.corrected && active.steers.length === 0 && !validOutcome(active.final.text)) {
       active.corrected = true;
       active.correctionParent = active.final.id;
       return { entries: [{ type: "custom_message", customType: CORRECTION_TYPE, content: CORRECTION, display: false }], continue: true };
@@ -158,7 +205,7 @@ export function registerProjectReport(
       // persisted leaf support rather than inferring an opening from history.
       if (event.messageType !== "user" || typeof opening !== "string" || opening !== event.prompt || event.images?.length
           || !event.systemPromptOptions?.sections || typeof ctx.sessionManager.getLeafEntry !== "function") return;
-      const active: Run = { prompt: opening };
+      const active: Run = { prompt: opening, steers: [], consumedSteers: 0 };
       run = active;
       const current = await check(ctx);
       if (run !== active || !current) return;

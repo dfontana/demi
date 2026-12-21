@@ -426,6 +426,436 @@ fn report_can_follow_a_completed_result_tool_turn() {
     );
 }
 
+const STEER1: &str = "Check the integration result.";
+const STEER2: &str = "Include the verification in your report.";
+
+fn steer_input(c: &mut PiCodec, text: &str, origin: Origin) -> Value {
+    let encoded = c
+        .encode_with_responses(&HarnessCommand::Send {
+            text: text.into(),
+            mode: SendMode::Steer,
+            origin,
+        })
+        .unwrap();
+    serde_json::from_str(&encoded.lines[0]).unwrap()
+}
+
+fn record_input(c: &mut PiCodec, r: &Value) {
+    c.decode_input(r.to_string().as_bytes(), Timestamp(1));
+}
+
+fn queue(c: &mut PiCodec, rows: &[&str]) {
+    out(
+        c,
+        json!({"type":"queue_update","steering":rows,"followUp":[]}),
+    );
+}
+
+fn queued_receipt(steer: &Value) -> Value {
+    json!({"type":"response","id":steer["id"],"command":"prompt","success":true,"data":{"disposition":"queued"}})
+}
+
+fn user_record(timestamp: u64, text: &str) -> Value {
+    json!({"role":"user","timestamp":timestamp,"content":[{"type":"text","text":text}]})
+}
+
+fn user_end(c: &mut PiCodec, user: &Value) -> Vec<String> {
+    out(c, json!({"type":"message_end","message":user}))
+        .into_iter()
+        .filter_map(|decoded| match decoded {
+            Decoded::Consumed(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn start_tool(c: &mut PiCodec, index: u64, name: &str) -> [Value; 2] {
+    let id = format!("call-{index}");
+    let tool = json!({"role":"assistant","timestamp":3*index,"stopReason":"toolUse","content":[
+        {"type":"toolCall","id":id,"name":name,"arguments":{}}
+    ]});
+    let result = json!({"role":"toolResult","timestamp":3*index+2,"toolCallId":id,"toolName":name,"content":[
+        {"type":"text","text":"Synthetic tool result"}
+    ]});
+    out(c, json!({"type":"message_start","message":tool}));
+    out(c, json!({"type":"message_end","message":tool}));
+    out(
+        c,
+        json!({"type":"tool_execution_start","toolCallId":id,"toolName":name,"args":{}}),
+    );
+    [tool, result]
+}
+
+fn finish_tool(c: &mut PiCodec, [tool, result]: &[Value; 2], scenario: &str) {
+    out(
+        c,
+        json!({"type":"tool_execution_end","toolCallId":result["toolCallId"],"toolName":result["toolName"],"result":{"content":result["content"]},"isError":false}),
+    );
+    out(c, json!({"type":"message_start","message":result}));
+    out(c, json!({"type":"message_end","message":result}));
+    let mut end = json!({"type":"turn_end","message":tool,"toolResults":[result]});
+    match scenario {
+        "changed tool turn_end" => end["message"]["timestamp"] = json!(42),
+        "missing tool turn_end result" => end["toolResults"] = json!([]),
+        _ => {}
+    }
+    out(c, end);
+    if scenario != "missing tool turn_start" {
+        out(c, json!({"type":"turn_start"}));
+    }
+}
+
+#[test]
+fn two_busy_steers_with_native_order_prove_only_the_fresh_project_report() {
+    for origins in [[Origin::Director; 2], [Origin::Human, Origin::Agent]] {
+        let mut c = ready();
+        // An unsteered answer could inherit this exact source; a steered
+        // work report must not carry a reply-to link, even with a marker.
+        let provenance = ProjectResultProvenance {
+            root_id: "lead".into(),
+            lead_id: "child".into(),
+        };
+        let id = submit(
+            &mut c,
+            &HarnessCommand::DeliverProjectResult {
+                text: PROMPT.into(),
+                provenance,
+            },
+        );
+        let opening = begin(&mut c, 1, "started", &id, PROMPT);
+        let mut messages = vec![opening];
+        for (index, name) in ["wait", "read", "result", "read", "read"]
+            .into_iter()
+            .enumerate()
+        {
+            let index = index as u64 + 1;
+            let turn = start_tool(&mut c, index, name);
+            let steer = match index {
+                1 => Some((STEER1, origins[0])),
+                3 => Some((STEER2, origins[1])),
+                _ => None,
+            }
+            .map(|(text, origin)| {
+                let steer = steer_input(&mut c, text, origin);
+                record_input(&mut c, &steer);
+                queue(&mut c, &[text]);
+                out(&mut c, queued_receipt(&steer));
+                (text, steer)
+            });
+            finish_tool(&mut c, &turn, "");
+            messages.extend(turn);
+            if let Some((text, steer)) = steer {
+                // The user's native timestamp is the enqueue time, before
+                // the preceding tool result, despite its later stream order.
+                let user = user_record(3 * index + 1, text);
+                queue(&mut c, &[]);
+                out(&mut c, json!({"type":"message_start","message":user}));
+                assert_eq!(user_end(&mut c, &user), [steer["id"].as_str().unwrap()]);
+                messages.push(user);
+            }
+        }
+        messages.push(stream(&mut c, 101, "stop", &[FINISHED]));
+        manifest(&mut c, &messages, false);
+        report(&mut c, report_body(1, FINISHED));
+        origin(&mut c, "settled", 1);
+        let outputs = out(&mut c, json!({"type":"agent_settled","aborted":false}));
+        assert!(!outputs.iter().any(|r| match r {
+            Decoded::TopicReply(_) => true,
+            Decoded::Event(AgentEvent::Update(SessionUpdate::AgentMessageChunk(chunk))) => {
+                DemiMeta::read(chunk.meta.as_ref())
+                    .project_reply_to
+                    .is_some()
+            }
+            _ => false,
+        }));
+        let [settlement] = <[_; 1]>::try_from(
+            outputs
+                .iter()
+                .filter_map(|r| match r {
+                    Decoded::Settled(s) => Some(s),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(settlement.status, TurnStatus::Done);
+        assert_eq!(settlement.text, FINISHED);
+        assert_eq!(settlement.source_message_id.as_deref(), Some("L4m9"));
+        assert_eq!(
+            settlement.report.as_ref().unwrap().outcome,
+            ReportOutcome::Complete
+        );
+    }
+}
+
+#[test]
+fn queued_during_generation_requires_a_new_turn_and_fresh_terminal() {
+    const STALE: &str = "Outcome: complete\nBefore receiving the steer.";
+    for scenario in [
+        "fresh",
+        "stale digest",
+        "late steer",
+        "no turn_start",
+        "omitted prior",
+    ] {
+        let mut c = ready();
+        let opening = opening(&mut c, 1, "started");
+        let reply = json!({"role":"assistant","timestamp":2,"stopReason":"stop","content":[{"type":"text","text":STALE}]});
+        out(
+            &mut c,
+            json!({"type":"message_start","message":{"role":"assistant","timestamp":2,"content":[]}}),
+        );
+        let steer = steer_input(&mut c, STEER1, Origin::Human);
+        if scenario != "late steer" {
+            record_input(&mut c, &steer);
+            queue(&mut c, &[STEER1]);
+            out(&mut c, queued_receipt(&steer));
+        }
+        out(
+            &mut c,
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":STALE}}),
+        );
+        out(&mut c, json!({"type":"message_end","message":reply}));
+        out(
+            &mut c,
+            json!({"type":"turn_end","message":reply,"toolResults":[]}),
+        );
+        if scenario == "late steer" {
+            record_input(&mut c, &steer);
+            queue(&mut c, &[STEER1]);
+            out(&mut c, queued_receipt(&steer));
+        }
+        if scenario != "no turn_start" {
+            out(&mut c, json!({"type":"turn_start"}));
+        }
+        queue(&mut c, &[]);
+        let user = user_record(3, STEER1);
+        out(&mut c, json!({"type":"message_start","message":user}));
+        assert_eq!(user_end(&mut c, &user), [steer["id"].as_str().unwrap()]);
+        let assistant = stream(&mut c, 4, "stop", &[FINISHED]);
+        let mut messages = vec![opening];
+        if scenario != "omitted prior" {
+            messages.push(reply);
+        }
+        messages.extend([user, assistant]);
+        manifest(&mut c, &messages, false);
+        report(
+            &mut c,
+            report_body(
+                1,
+                if scenario == "stale digest" {
+                    STALE
+                } else {
+                    FINISHED
+                },
+            ),
+        );
+        origin(&mut c, "settled", 1);
+        let settlement = settle(&mut c, Some(false));
+        assert_eq!(settlement.text, FINISHED, "{scenario}");
+        assert_eq!(settlement.source_message_id.as_deref(), Some("L4m4"));
+        assert_eq!(
+            settlement.report.map(|w| w.outcome),
+            (scenario == "fresh").then_some(ReportOutcome::Complete),
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
+fn incomplete_or_competing_steer_evidence_keeps_settlement_raw() {
+    for scenario in [
+        "still queued",
+        "missing append",
+        "missing removal",
+        "duplicate text",
+        "late receipt",
+        "cancelled",
+        "abort command",
+        "receipt id",
+        "mixed receipt",
+        "rejected receipt",
+        "duplicate receipt",
+        "duplicate id",
+        "handled",
+        "started",
+        "no user start",
+        "changed user",
+        "image user",
+        "extra user",
+        "extra queue lane",
+        "extra queue row",
+        "followUp",
+        "Demi mail",
+        "harness",
+        "missing origin",
+        "topic",
+        "project result",
+        "extra metadata",
+        "images",
+        "command",
+        "changed manifest",
+        "manifest reorder",
+        "missing manifest user",
+        "missing manifest tool",
+        "changed tool turn_end",
+        "missing tool turn_end result",
+        "missing tool turn_start",
+        "retry",
+        "correction",
+        "late input",
+        "late clear",
+        "settlement abort",
+    ] {
+        let mut c = ready();
+        let opening = opening(&mut c, 1, "started");
+        let turn = start_tool(&mut c, 1, "read");
+        let mut steer = steer_input(&mut c, STEER1, Origin::Director);
+        match scenario {
+            "followUp" => steer["streamingBehavior"] = json!("followUp"),
+            "Demi mail" => steer["_meta"]["demi"]["origin"] = json!("demi"),
+            "harness" => steer["_meta"]["demi"]["origin"] = json!("harness"),
+            "missing origin" => {
+                assert!(steer.as_object_mut().unwrap().remove("_meta").is_some());
+            }
+            "topic" => steer["_meta"]["demi"]["topicOriginV2"] = Value::Null,
+            "project result" => {
+                steer["_meta"]["demi"]["projectResult"] = json!({"rootId":"lead","leadId":"child"})
+            }
+            "extra metadata" => steer["_meta"]["demi"]["futureField"] = json!(true),
+            "images" => steer["images"] = json!([]),
+            "command" => steer["message"] = json!("/command"),
+            _ => {}
+        }
+        let text = steer["message"].as_str().unwrap();
+        record_input(&mut c, &steer);
+        let other_steer = steer_input(&mut c, text, Origin::Agent);
+        if scenario == "duplicate text" {
+            record_input(&mut c, &other_steer);
+        }
+        match scenario {
+            "missing append" => {}
+            "duplicate text" => queue(&mut c, &[text, text]),
+            "extra queue lane" => {
+                out(
+                    &mut c,
+                    json!({"type":"queue_update","steering":[text],"followUp":["untracked"]}),
+                );
+            }
+            "extra queue row" => queue(&mut c, &[text, "untracked"]),
+            _ => queue(&mut c, &[text]),
+        }
+        let mut receipt = queued_receipt(&steer);
+        match scenario {
+            "receipt id" => receipt["id"] = json!("not-the-steer"),
+            "mixed receipt" => receipt["data"]["accepted"] = json!(true),
+            "rejected receipt" => receipt["success"] = json!(false),
+            "handled" => receipt["data"]["disposition"] = json!("handled"),
+            "started" => receipt["data"]["disposition"] = json!("started"),
+            _ => {}
+        }
+        if scenario != "late receipt" {
+            out(&mut c, receipt.clone());
+        }
+        match scenario {
+            "duplicate receipt" => {
+                out(&mut c, receipt.clone());
+            }
+            "duplicate id" => record_input(&mut c, &steer),
+            "duplicate text" => {
+                out(&mut c, queued_receipt(&other_steer));
+            }
+            "cancelled" | "abort command" => {
+                let command = if scenario == "cancelled" {
+                    "clear_queue"
+                } else {
+                    "abort"
+                };
+                record_input(&mut c, &json!({"id":"stop","type":command}));
+                if scenario == "cancelled" {
+                    queue(&mut c, &[]);
+                }
+                out(
+                    &mut c,
+                    json!({"type":"response","id":"stop","command":command,"success":true}),
+                );
+            }
+            _ => {}
+        }
+        finish_tool(&mut c, &turn, scenario);
+        let mut messages = vec![opening];
+        messages.extend(turn);
+        if !matches!(scenario, "still queued" | "cancelled") {
+            if scenario != "missing removal" {
+                let rows = [text];
+                queue(&mut c, &rows[..usize::from(scenario == "duplicate text")]);
+            }
+            let mut user = user_record(4, text);
+            if scenario == "image user" {
+                user["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"image","data":"AA==","mimeType":"image/png"}));
+            }
+            if scenario != "no user start" {
+                out(&mut c, json!({"type":"message_start","message":user}));
+            }
+            if scenario == "changed user" {
+                user["timestamp"] = json!(999);
+            }
+            let consumed = user_end(&mut c, &user);
+            if matches!(
+                scenario,
+                "duplicate text" | "missing append" | "missing removal" | "late receipt"
+            ) {
+                assert!(consumed.is_empty(), "{scenario}: {consumed:?}");
+            }
+            if scenario == "late receipt" {
+                out(&mut c, receipt);
+            }
+            messages.push(user);
+        }
+        if scenario == "extra user" {
+            let extra = user_record(8, "Extra user input");
+            out(&mut c, json!({"type":"message_start","message":extra}));
+            user_end(&mut c, &extra);
+            messages.push(extra);
+        }
+        match scenario {
+            "changed manifest" => messages[3]["timestamp"] = json!(999),
+            "manifest reorder" => messages.swap(2, 3),
+            "missing manifest user" => {
+                messages.pop();
+            }
+            "missing manifest tool" => {
+                messages.drain(1..3);
+            }
+            _ => {}
+        }
+        if scenario == "correction" {
+            messages.push(stream(&mut c, 101, "stop", &["Unclassified reply"]));
+            manifest(&mut c, &messages, false);
+            correction(&mut c, CORRECTION);
+            start(&mut c);
+            messages.clear();
+        }
+        messages.push(stream(&mut c, 102, "stop", &[FINISHED]));
+        manifest(&mut c, &messages, scenario == "retry");
+        report(&mut c, report_body(1, FINISHED));
+        if scenario == "late input" {
+            record_input(&mut c, &other_steer);
+        }
+        if scenario == "late clear" {
+            record_input(&mut c, &json!({"type":"clear_queue","id":"late"}));
+        }
+        origin(&mut c, "settled", 1);
+        let settlement = settle(&mut c, Some(scenario == "settlement abort"));
+        assert_eq!(settlement.text, FINISHED, "{scenario}");
+        assert!(settlement.source_message_id.is_some(), "{scenario}");
+        assert!(settlement.report.is_none(), "{scenario}");
+    }
+}
+
 fn dialog_turn(c: &mut PiCodec, dialogs: impl FnOnce(&mut PiCodec)) -> [Value; 2] {
     let tool = json!({"role":"assistant","timestamp":101,"stopReason":"toolUse","content":[
         {"type":"toolCall","id":"call","name":"ask_user_question","arguments":{}}

@@ -688,7 +688,11 @@ impl PiCodec {
             return;
         }
         let wait_source = self.wait_sources.observe(r, self.project_witness.running());
-        if r["type"] != "agent_settled" {
+        // A user end is checked after the pending-prompt decoder so the
+        // report can require consumption from this exact stream record.
+        if !(r["type"] == "agent_settled"
+            || r["type"] == "message_end" && r["message"]["role"] == "user")
+        {
             ProjectReport::observe(
                 &mut self.project_report,
                 r,
@@ -980,6 +984,10 @@ impl PiCodec {
             // User messages are emitted once, complete, from message_end.
             Some("user") => {
                 let id = self.next_message_id('u');
+                let text = text_of(&m["content"]);
+                let start = out.len();
+                let origin = self.pending_prompts.user_end(&text, out);
+                ProjectReport::user_end(&mut self.project_report, m, &out[start..]);
                 let (project_result, topic_origin, notice) = project_opening
                     .map(|opening| {
                         let sources = (
@@ -996,8 +1004,6 @@ impl PiCodec {
                     })
                     .unwrap_or_default();
                 let message_id = MessageId::new(id);
-                let text = text_of(&m["content"]);
-                let origin = self.pending_prompts.user_end(&text, out);
                 let origin = if topic_origin.is_some() {
                     Some(Origin::Human)
                 } else {

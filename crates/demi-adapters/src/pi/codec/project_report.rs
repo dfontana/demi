@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::project_reply::{assistant_text, fingerprint, report_tool_turns};
 use super::project_result::{ProjectOpening, read_only};
-use super::{Dialog, Method, text_of, wire};
+use super::{Decoded, Dialog, Method, text_of, wire};
 use crate::driver::ReportWitness;
 
 const STATUS_KEY: &str = "demi.project_report.v1";
@@ -42,6 +42,18 @@ pub(super) struct ProjectReport {
     // Clear/abort can't add context. Keep their exact receipts transparent to
     // a raw fallback, but their presence permanently forbids report promotion.
     stop_commands: Vec<(String, &'static str)>,
+    opening_id: String,
+    steers: HashMap<String, Steer>,
+    // Only used for a steered report: bind the manifest to the wire order,
+    // including the exact placement of additional users among tool turns.
+    intermediate: Vec<[u8; 32]>,
+    steer_edges_intact: bool,
+}
+
+enum Steer {
+    Pending(String),
+    Queued(String),
+    Consumed,
 }
 
 enum DialogState {
@@ -62,7 +74,10 @@ struct OriginalReply {
 enum Phase {
     Open,
     Stream { timestamp: u64, text: Sha256 },
-    ToolTurn,
+    ToolTurn(usize),
+    BetweenToolTurns,
+    AwaitSteer,
+    SteerStream([u8; 32]),
     Final(TerminalReply),
     TurnEnded(TerminalReply),
     Ended(TerminalReply),
@@ -77,6 +92,7 @@ struct TerminalReply {
     timestamp: u64,
     stop: &'static str,
     blocks: [u8; 32],
+    whole: [u8; 32],
     digest: String,
     missing: bool,
 }
@@ -104,6 +120,10 @@ impl ProjectReport {
             phase: Phase::Open,
             dialogs: HashMap::new(),
             stop_commands: Vec::new(),
+            opening_id: opening.prompt_id.clone(),
+            steers: HashMap::new(),
+            intermediate: Vec::new(),
+            steer_edges_intact: true,
         })
     }
 
@@ -155,10 +175,23 @@ impl ProjectReport {
         }
     }
 
-    /// A typed response closes only an observed, still-live dialog from this
-    /// tool turn. It isn't a competing prompt and Pi doesn't send a receipt.
     pub(super) fn input(slot: &mut Option<Self>, r: &Value, dialog: Option<&Dialog>) {
         *slot = slot.take().and_then(|mut report| {
+            if matches!(report.segment, Segment::Opening { .. })
+                && matches!(
+                    report.phase,
+                    Phase::Open
+                        | Phase::BetweenToolTurns
+                        | Phase::Stream { .. }
+                        | Phase::ToolTurn(_)
+                )
+                && let Some((id, text)) = ordinary_steer(r)
+                && id != report.opening_id
+                && let Entry::Vacant(entry) = report.steers.entry(id.to_owned())
+            {
+                entry.insert(Steer::Pending(text.to_owned()));
+                return Some(report);
+            }
             if matches!(report.segment, Segment::Corrected(Some(_)))
                 && let Some(command) = stop_command(r)
                 && let Some(id) = r["id"].as_str().filter(|id| !id.is_empty())
@@ -170,7 +203,9 @@ impl ProjectReport {
                 report.stop_commands.push((id.to_owned(), command));
                 return Some(report);
             }
-            if !matches!(report.phase, Phase::ToolTurn)
+            // A typed response closes only an observed, still-live dialog.
+            // It isn't a competing prompt and Pi doesn't send a receipt.
+            if !matches!(report.phase, Phase::ToolTurn(_))
                 || r["type"] != wire::EXTENSION_UI_RESPONSE
                 || !valid_dialog_response(r, dialog?)
             {
@@ -196,10 +231,77 @@ impl ProjectReport {
             .and_then(|report| report.next(r, message_id, final_text));
     }
 
+    /// Inspect consumption emitted by PendingPrompts for this message_end
+    /// only. Do not try to identify a queue row from its text here.
+    pub(super) fn user_end(slot: &mut Option<Self>, msg: &Value, decoded: &[Decoded]) {
+        *slot = slot.take().and_then(|mut report| {
+            let Phase::SteerStream(start) = report.phase else {
+                return None;
+            };
+            let mut consumed = decoded.iter().filter_map(|d| match d {
+                Decoded::Consumed(id) => Some(id),
+                _ => None,
+            });
+            let steer = report.steers.get_mut(consumed.next()?)?;
+            let Steer::Queued(text) = steer else {
+                return None;
+            };
+            let end = fingerprint(msg);
+            if consumed.next().is_some() || start != end || plain_user(msg) != Some(text) {
+                return None;
+            }
+            *steer = Steer::Consumed;
+            report.intermediate.push(end);
+            report.phase = Phase::Open;
+            Some(report)
+        });
+    }
+
     fn next(mut self, r: &Value, message_id: Option<&str>, final_text: &str) -> Option<Self> {
         let msg = &r["message"];
+        // These checks constrain the extra traffic to the tracked steers;
+        // the queue decoder still provides the unique consumption receipt.
+        let queue_in_scope = r["type"] == "queue_update" && self.queue_in_scope(r);
         self.phase = match (self.phase, r["type"].as_str()?) {
             (phase, "response") if read_only(&r["command"]) => phase,
+            (phase, "response")
+                if matches!(
+                    phase,
+                    Phase::Open
+                        | Phase::BetweenToolTurns
+                        | Phase::Stream { .. }
+                        | Phase::ToolTurn(_)
+                        | Phase::Final(_)
+                        | Phase::TurnEnded(_)
+                        | Phase::AwaitSteer
+                ) && r["command"] == wire::PROMPT
+                    && r["success"] == true
+                    && r["data"]["disposition"] == "queued"
+                    && r["data"].as_object().is_some_and(|data| data.len() == 1)
+                    && r.as_object().is_some_and(|fields| fields.len() == 5) =>
+            {
+                let steer = self.steers.get_mut(r["id"].as_str()?)?;
+                let Steer::Pending(text) = steer else {
+                    return None;
+                };
+                *steer = Steer::Queued(std::mem::take(text));
+                phase
+            }
+            (phase, "queue_update")
+                if queue_in_scope
+                    && matches!(
+                        phase,
+                        Phase::Open
+                            | Phase::BetweenToolTurns
+                            | Phase::Stream { .. }
+                            | Phase::ToolTurn(_)
+                            | Phase::Final(_)
+                            | Phase::TurnEnded(_)
+                            | Phase::AwaitSteer
+                    ) =>
+            {
+                phase
+            }
             (phase, "response")
                 if self
                     .stop_commands
@@ -217,10 +319,26 @@ impl ProjectReport {
             {
                 phase
             }
-            (Phase::Open, "message_start") if msg["role"] == "assistant" => Phase::Stream {
-                timestamp: msg["timestamp"].as_u64()?,
-                text: Sha256::new(),
-            },
+            (Phase::Open | Phase::AwaitSteer, "message_start") if msg["role"] == "user" => {
+                let text = plain_user(msg)?;
+                if !self
+                    .steers
+                    .values()
+                    .any(|s| matches!(s, Steer::Queued(t) if t == text))
+                {
+                    return None;
+                }
+                Phase::SteerStream(fingerprint(msg))
+            }
+            (phase @ (Phase::Open | Phase::BetweenToolTurns), "message_start")
+                if msg["role"] == "assistant" =>
+            {
+                self.steer_edges_intact &= matches!(phase, Phase::Open);
+                Phase::Stream {
+                    timestamp: msg["timestamp"].as_u64()?,
+                    text: Sha256::new(),
+                }
+            }
             (
                 Phase::Stream {
                     timestamp,
@@ -228,6 +346,9 @@ impl ProjectReport {
                 },
                 "message_update",
             ) => {
+                if !self.steers.is_empty() && !msg.is_null() && msg["role"] != "assistant" {
+                    return None;
+                }
                 let event = &r["assistantMessageEvent"];
                 if event["type"] == "text_delta" {
                     text.update(event["delta"].as_str()?.as_bytes());
@@ -238,12 +359,14 @@ impl ProjectReport {
                 if msg["role"] == "assistant" && msg["timestamp"].as_u64() == Some(timestamp) =>
             {
                 if msg["stopReason"] == "toolUse" {
+                    let start = self.intermediate.len();
+                    self.intermediate.push(fingerprint(msg));
                     // With additional work in the corrected segment, don't
                     // substitute an earlier reply for its failed output.
                     if let Segment::Corrected(original) = &mut self.segment {
                         *original = None;
                     }
-                    Phase::ToolTurn
+                    Phase::ToolTurn(start)
                 } else {
                     let terminal = assistant_text(msg)?;
                     let observed: [u8; 32] = text.finalize().into();
@@ -264,49 +387,78 @@ impl ProjectReport {
                         timestamp,
                         stop,
                         blocks: terminal.blocks,
+                        whole: fingerprint(msg),
                         digest: digest(&exact),
                         missing: ReportOutcome::parse(&exact).0 == ReportOutcome::Missing,
                     })
                 }
             }
-            (Phase::Open, "turn_start") => Phase::Open,
-            (Phase::ToolTurn, "message_start" | "message_end") if msg["role"] == "toolResult" => {
-                Phase::ToolTurn
+            (Phase::Open | Phase::BetweenToolTurns, "turn_start") => Phase::Open,
+            (phase @ Phase::ToolTurn(_), "message_start") if msg["role"] == "toolResult" => phase,
+            (phase @ Phase::ToolTurn(_), "message_end") if msg["role"] == "toolResult" => {
+                self.intermediate.push(fingerprint(msg));
+                phase
             }
             (
-                Phase::ToolTurn,
+                phase @ Phase::ToolTurn(_),
                 "tool_execution_start" | "tool_execution_update" | "tool_execution_end",
-            ) => Phase::ToolTurn,
-            (Phase::ToolTurn, "extension_ui_request") => {
+            ) => phase,
+            (phase @ Phase::ToolTurn(_), "extension_ui_request") => {
                 let Entry::Vacant(entry) = self.dialogs.entry(native_dialog_id(r)?.to_owned())
                 else {
                     return None;
                 };
                 entry.insert(DialogState::Open);
-                Phase::ToolTurn
+                phase
             }
-            (Phase::ToolTurn, "turn_end")
+            (Phase::ToolTurn(start), "turn_end")
                 if self
                     .dialogs
                     .values()
                     .all(|d| matches!(d, DialogState::Resolved)) =>
             {
-                Phase::Open
+                // Unsteered reports retain their existing tool-turn checks.
+                // Steering needs the exact edge into its next input turn.
+                let (assistant, results) = self.intermediate[start..].split_first()?;
+                self.steer_edges_intact &= *assistant == fingerprint(msg)
+                    && r["toolResults"].as_array().is_some_and(|list| {
+                        list.iter().map(fingerprint).eq(results.iter().copied())
+                    });
+                Phase::BetweenToolTurns
             }
             (Phase::Final(reply), "turn_end")
                 if reply.matches(msg) && r["toolResults"].as_array().is_some_and(Vec::is_empty) =>
             {
+                self.steer_edges_intact &= reply.whole == fingerprint(msg);
                 Phase::TurnEnded(reply)
+            }
+            (Phase::TurnEnded(reply), "turn_start")
+                if reply.stop == "stop"
+                    && self.steers.values().any(|s| !matches!(s, Steer::Consumed)) =>
+            {
+                // Pi can finish an assistant without tools before polling
+                // the queue. That answer is not final if a new turn consumes
+                // the steer; require that user before streaming any reply.
+                self.intermediate.push(reply.whole);
+                Phase::AwaitSteer
             }
             (Phase::TurnEnded(reply), "agent_end") if r["willRetry"] == false => {
                 let (assistant, previous) = r["messages"].as_array()?.split_last()?;
-                if !reply.matches(assistant) || !self.segment.verify(previous) {
+                let steered = !self.steers.is_empty();
+                if !reply.matches(assistant)
+                    || (steered && !self.steer_edges_intact)
+                    || self.steers.values().any(|s| !matches!(s, Steer::Consumed))
+                    || !self
+                        .segment
+                        .verify(previous, steered.then_some(&self.intermediate))
+                {
                     return None;
                 }
                 Phase::Ended(reply)
             }
             (Phase::Ended(reply), "entry_appended")
-                if matches!(self.segment, Segment::Opening { .. })
+                if self.steers.is_empty()
+                    && matches!(self.segment, Segment::Opening { .. })
                     && reply.stop == "stop"
                     && reply.missing
                     && correction(&r["entry"]) =>
@@ -327,6 +479,23 @@ impl ProjectReport {
             _ => return None,
         };
         Some(self)
+    }
+
+    fn queue_in_scope(&self, r: &Value) -> bool {
+        let active = self.steers.values().filter_map(|s| match s {
+            Steer::Pending(text) | Steer::Queued(text) => Some(text),
+            Steer::Consumed => None,
+        });
+        let count = active.clone().count();
+        count > 0
+            && r["followUp"].as_array().is_some_and(Vec::is_empty)
+            && r["steering"].as_array().is_some_and(|rows| {
+                rows.len() <= count
+                    && rows.iter().all(|row| {
+                        row.as_str()
+                            .is_some_and(|text| active.clone().any(|candidate| candidate == text))
+                    })
+            })
     }
 
     pub(super) fn settle(
@@ -363,7 +532,7 @@ impl ProjectReport {
 }
 
 impl Segment {
-    fn verify(&self, mut previous: &[Value]) -> bool {
+    fn verify(&self, mut previous: &[Value], steered: Option<&[[u8; 32]]>) -> bool {
         if let Self::Opening { user, system } = self {
             if let Some(time) = system {
                 let Some((first, rest)) = previous.split_first() else {
@@ -382,8 +551,72 @@ impl Segment {
             }
             previous = rest;
         }
+        if let Some(streamed) = steered {
+            if !previous
+                .iter()
+                .map(fingerprint)
+                .eq(streamed.iter().copied())
+            {
+                return false;
+            }
+            // Each boundary follows complete tool turns, possibly ending
+            // in the witnessed provisional stop before a steering poll.
+            let mut segments = previous.split(|m| m["role"] == "user").peekable();
+            while let Some(segment) = segments.next() {
+                let tools = match segment.split_last() {
+                    Some((last, prefix))
+                        if segments.peek().is_some()
+                            && last["role"] == "assistant"
+                            && last["stopReason"] == "stop" =>
+                    {
+                        prefix
+                    }
+                    _ => segment,
+                };
+                if !report_tool_turns(tools) {
+                    return false;
+                }
+            }
+            return true;
+        }
         report_tool_turns(previous)
     }
+}
+
+fn ordinary_steer(r: &Value) -> Option<(&str, &str)> {
+    let id = r["id"].as_str().filter(|id| !id.is_empty())?;
+    let text = r["message"].as_str()?;
+    // The shim logs exactly the ordinary Send schema. Don't accept optional
+    // or mixed metadata (even null fields), images, or command/expansion input.
+    (r["type"] == wire::PROMPT
+        && r["streamingBehavior"] == "steer"
+        && !text.trim().is_empty()
+        && !text.trim_start().starts_with('/')
+        && r.as_object().is_some_and(|fields| fields.len() == 5)
+        && r["_meta"]
+            .as_object()
+            .is_some_and(|fields| fields.len() == 1)
+        && r["_meta"]["demi"]
+            .as_object()
+            .is_some_and(|fields| fields.len() == 1)
+        && matches!(
+            r["_meta"]["demi"]["origin"].as_str(),
+            Some("human" | "director" | "agent")
+        ))
+    .then_some((id, text))
+}
+
+fn plain_user(msg: &Value) -> Option<&str> {
+    let [block] = msg["content"].as_array()?.as_slice() else {
+        return None;
+    };
+    msg["timestamp"].as_u64()?;
+    (msg["role"] == "user"
+        && block["type"] == "text"
+        && msg.as_object().is_some_and(|fields| fields.len() == 3)
+        && block.as_object().is_some_and(|fields| fields.len() == 2))
+    .then_some(())?;
+    block["text"].as_str()
 }
 
 fn stop_command(r: &Value) -> Option<&'static str> {
