@@ -1,7 +1,7 @@
 {
   "title": "Direct · question pending",
   "caption": "Take over closed its review and changed the handler. Q17 is still open. Reviewing it is a separate action: open it here from the transcript, or select the exact request in Inbox.",
-  "note": "An open or answering request blocks Hand back. Taking the branch does not answer Q17 or send a prompt.",
+  "note": "Taking the branch does not answer Q17 or send a prompt. If you hand back with Q17 still open, it stays with you in Inbox.",
   "pair": "",
   "actions": [
     [

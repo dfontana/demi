@@ -384,7 +384,7 @@ def echo_png(cells):
     return b"".join(chunks)
 
 
-CURRENT_VERSION = "v0.1.3"
+CURRENT_VERSION = "v0.1.4"
 CURRENT_ILLUSTRATION = f"{CURRENT_VERSION} illustration"
 
 
@@ -1171,7 +1171,7 @@ def design():
     out += rule(
         "04 · Three intentions",
         "<b>Look</b> changes no authority. <b>Answer once</b> closes one canonical request, with Demi still coordinating. <b>Take over</b> moves one named lead branch to you; <b>Hand back</b> returns handling without a note, decision disclosure or director turn. Other projects continue. A topic with Demi is not a separate model context.",
-        "Hand back changes coordination only. Inbox Answer Once remains separate from authority transfer. Switching chats, setting a project aside, closing the terminal or borrowing Pi never substitutes for the explicit Space p h toggle. "
+        "Hand back lets admitted work finish. Private replies and open decisions stay with you, but future shared work reuses the conversation. Inbox Answer Once remains separate from authority transfer. Switching chats, setting a project aside, closing the terminal or borrowing Pi never substitutes for the explicit Space p h toggle. "
         + a("watch", "Inspect →")
         + " · "
         + a("answer", "Answer →")

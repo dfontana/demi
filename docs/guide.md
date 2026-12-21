@@ -193,7 +193,11 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 
 Upgrade the daemon, CLI/TUI and embedded Pi bridge as a matching runtime. A client-only update does not replace a running daemon or a bridge already loaded by Pi. Restart the daemon before using session actions such as `/model`, `/thinking`, `/compact`, Copy or Export. An older daemon can accept the connection without enforcing the new checks that the conversation is still the one you selected. Back up before a state transition, keep durable state separate from disposable caches, and never edit a registry version marker or strip its ledger rows to make an older binary start.
 
-**Upgrading to v0.1.3:** Review existing **New project** leads before relaunching or attaching. They now use ordinary Pi tools and extensions instead of the previous planning-only restrictions. New leads record `[defaults].tools` at creation; changing this setting does not retroactively restrict older leads. A lead without a saved MCP choice uses the configured default. Review the Pi launcher’s explicit restrictions before resuming work.
+**Upgrading to v0.1.4:** Restart the matching CLI/TUI, daemon and Pi writers together. Updates shows only verified complete lead reports; existing cutoffs remain, but earlier replies are not backfilled. Inbox still holds decisions. See [Project reports](#project-reports) for the Pi requirements and what to do if a report is missing.
+
+Private Attach history protection is not retroactive. A session that finished Attach before this upgrade may have no record of its audience. Keep the project owner-held if that history must remain private. Use a separate clean project for shared work rather than handing back that conversation.
+
+**Coming from before v0.1.3?** Review existing **New project** leads before relaunching or attaching. They use ordinary Pi tools and extensions instead of the previous planning-only restrictions. New leads record `[defaults].tools` at creation; changing this setting does not retroactively restrict older leads. A lead without a saved MCP choice uses the configured default. Review the Pi launcher’s explicit restrictions before resuming work.
 
 Workspace placement is not a privacy boundary. Like other leads, these projects can explicitly read current conversations in the same director tree, including General, subject to project handling. An owner hold blocks access from outside that project. **Hand back** sends no transcript. Demi withholds raw protected history from the new handler, but new shared work still uses the same Pi conversation and can refer to it.
 
@@ -247,8 +251,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.3 -r main@origin
-   jj git push --remote origin --tag v0.1.3
+   jj tag set v0.1.4 -r main@origin
+   jj git push --remote origin --tag v0.1.4
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -258,7 +262,7 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-unknown-linux-gnu.tar.gz`
    - `demi-aarch64-apple-darwin.tar.gz`
 
-   Smoke-test that public version, e.g. `mise exec github:dfontana/demi@0.1.3 -- demi --version` → `demi 0.1.3`.
+   Smoke-test that public version, e.g. `mise exec github:dfontana/demi@0.1.4 -- demi --version` → `demi 0.1.4`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 

@@ -189,6 +189,5 @@
       "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open  {pine-bold:updates}Updates{}"
     ]
   },
-  "pair": "nowchooser",
-  "working_tree": true
+  "pair": "nowchooser"
 }
