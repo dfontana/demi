@@ -72,6 +72,7 @@
     "label": "Agent",
     "commands": {
       "a": "Attach to Pi",
+      "x": "Interrupt",
       "r": "Resume",
       "c": "Compact",
       "p": "Park",

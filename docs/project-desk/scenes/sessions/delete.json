@@ -1,7 +1,7 @@
 {
   "title": "Delete a stopped agent",
-  "caption": "Deletion is not a quick shortcut. Name the affected record, workspace, ownership, and what stays on disk. Keeping the workspace is the conservative choice.",
-  "note": "The example is an eligible isolated creator, not a joiner. Recheck ownership and other users. Demi never deletes a directory it did not create.",
+  "caption": "Deletion is not a quick shortcut. Name the affected record, workspace, ownership, and what stays on disk. Keep is available here because Mira has an older assignment as her own cleanup lead.",
+  "note": "A new implementation under a workspace-free lead cannot use Keep or Forget to leave a live checkout behind. Preserve the work before deleting it, or keep the stopped creator registered. Demi never deletes a directory it did not create.",
   "pair": "",
   "actions": [
     [

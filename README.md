@@ -51,6 +51,11 @@ match the shipping settings.
 4. **I inspect before landing.** I can give feedback on a [review artifact](docs/guide.md#review-artifacts) and revisit the same link for revisions. Approving the review does not authorize landing or releasing code. I ask the original lead to fold and reap its disposable workers, keep its own workspace, and report the full base and tip, location, tests and limits. I inspect that pair with jj, or open the project's current unlanded stack with [external review](docs/guide.md#external-review). I land it myself, or explicitly authorize the director or lead to do it. I identify the repo, bookmark and reviewed endpoints; a local landing is not permission to push, and review notes, boards and tool results aren't owner approval.
 5. **I leave work running.** `Space q` quits a clean TUI immediately; it never stops the daemon or agents. If quitting would lose a nonempty unsent local draft or the exact current-TUI operation ID needed to inspect an unsettled handoff or other unconfirmed action, Demi shows `Quit Demi?` and names what is at risk; an empty New project composer alone is not at risk. I press `q` on that warning to quit. Other active agents or an already attached Pi alone do not trigger it. To borrow an exact session in native Pi, `Space a a` attaches/rejoins directly and shows the existing `Attaching to …` handoff progress. **Quit Pi** to return the writer; **detaching** zmx (`Ctrl+\`) leaves Pi in control. [Attach and writer recovery](crates/demi-daemon/ATTACH.md).
 
+To interrupt only the agent in the current chat, leave Insert and press
+`Space a x`. It acts immediately, without Enter. In General this targets
+the director, not its workers. `Ctrl+C` still interrupts in chat. To interrupt
+the whole branch, use `Space t x`, review the scope, then press Enter.
+
 ### A fresh General conversation
 
 In **General**, type `/new` and press Enter. Check the director's name and
@@ -102,7 +107,8 @@ Desk work cues describe current lifecycle, branch or input state separately from
 **Quiet** keeps the routine tool and thinking output out of chat. In General, compact project progress and verified project-origin discussion exchanges rely on verified sources; mixed or unverified conversation remains visible. `Space v` switches to **All** for the source transcript in order. Use `,` / `.` to move the previous or next selectable block heading to the top of the transcript pane, including short final links; alignment follows reflow and older pages. Manual scrolling and `Space c l` (**Jump to latest**) stay separate. Enter collapses or expands a block, or click its arrow: `▾` is expanded and `▸` is collapsed. If the selected reply heading is underlined, Enter checks its fold state first. A second deliberate action changes the fold after confirmation. Browsing and folding never acknowledge Updates. Use `i` to write.
 
 In the transcript, matching colors help you follow a sender across messages
-and results. Colors repeat, so check the sender’s name and ID when it matters.
+and results. Colors repeat. Check the name in the heading and use
+`demi agent ls --json` to look up exact agent IDs.
 
 When an agent reads an image, Quiet shows a compact result with the path and image size. Select it and press Enter, or click its heading, to preview it. All shows a small thumbnail while the read is collapsed; expand it to see the result details. Without terminal graphics, both views use an image label instead.
 

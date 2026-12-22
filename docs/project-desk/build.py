@@ -894,6 +894,7 @@ def keyref():
     out += rule(
         "Routine chords act immediately; keep only real consequence reviews",
         "A complete action chord runs the named command on its exact current target without another menu or acceptance key. A clean <b>Space q</b> and eligible Agent/Tree Resume, Park, Wake and Compact do not open confirmation screens. Attach/rejoin goes straight to the existing host handoff progress. If Quit would lose a local draft or check ID, show the named loss and require <b>q quit TUI</b>. If Resume may release held input, show only the exact selected/eligible target(s) whose input may be released and require <b>r resume</b>; never include skipped members or submit text to them.",
+        "In a busy chat, <b>Space a x</b> requests an immediate interrupt for that agent alone, just like <b>Ctrl+c</b>. In General the target is the director. Children keep working. <b>Space t x</b> reviews the branch first; press Enter to interrupt it.",
         "Commands use the exact focused target or registered Tree branch, not a name match. Demi rechecks branch membership and displayed eligibility before dispatch. Park, Wake, Compact and Attach are not reviews. For a handler toggle, the scoped action must be visible before pressing h; there is no timed delay or repeat-letter acceptance for a clean toggle.",
         "Retain explicit acceptance for Kill, each Delete choice, Tree Interrupt, a Take over that reviews an actual open request, Inbox answers, explicit send/retry, and other extension-owned effects. A clean Space p h handler toggle executes directly. A painted consequence review still requires its displayed fresh accept key, rejects enhanced Repeat events, and is invalidated by target/selection/eligibility drift. Legacy byte-only terminals cannot always distinguish held-key raw bytes from fast taps; document that limit without imposing a timed pause. Enter stays navigation or selection where advertised; do not alias controls.",
     )
@@ -907,7 +908,7 @@ def keyref():
                 ("i", "Write to recipient", "paste"),
                 ("Esc", "Leave current layer", "normal"),
                 ("Tab / ⇧Tab", "Next / previous focus", "keyhelp"),
-                ("Ctrl+c", "Interrupt named agent", "interrupt"),
+                ("Ctrl+c", "Interrupt this agent", "interrupt"),
             ],
         ),
         (

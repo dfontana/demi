@@ -75,7 +75,9 @@ Tool use alone does not disqualify a report. Pi startup, extension status lines 
 Pi 1.10 can automatically compact context before a prompt starts or between
 tool turns. After a successful threshold compaction at either point, Demi can
 still verify a fresh answer from the same run. It never reuses an answer from
-before compaction. Manual or failed compaction does not qualify.
+before compaction. Manual or failed compaction does not qualify. If a Pi
+extension supplies compaction details in a format Demi cannot verify, check
+the lead chat instead of relying on Updates.
 
 A compatible headless Pi bridge can ask for one formatting correction before settlement when the outcome is missing or invalid and the run is attributable. Pi 1.10 documents `agent_before_settle` as a last actionable hook that can add context and request a continuation, not veto settlement. Pi may suppress that continuation on abort, errors remain hard exits, and the correction cannot force a valid answer or prove the work correct. Older or unsupported Pi/bridge combinations and interactive Attach without the required evidence do not guess or run a post-settlement correction. If the Desk shows **Report missing**, inspect the exact lead chat and use ordinary Send for a fresh wrap-up; Demi does not wake, retry or replay the task. See the [architecture contract](architecture.md#project-reports-and-before-settle-limits).
 
@@ -153,9 +155,10 @@ keyboard users Tab to it and press Enter twice. To annotate part of a block,
 select text and choose **Comment on selection**. Check the quotation and
 choose **Save**, or press `Meta+Enter` in the comment editor (⌘ on Mac,
 Super on Linux). This saves the comment locally without submitting the review.
-Esc or clicking outside discards the edit. **Comments** resumes a typed draft;
-turn Comment mode off to follow links. Older editions without a review
-rendition remain readable.
+Esc or clicking outside closes the editor but keeps a typed draft in this
+tab. Choose **Comments** → **Resume draft** to continue, or **Cancel** to
+discard it. Turn Comment mode off to follow links. Older editions without a
+review rendition remain readable.
 
 A gray outline marks a verified saved target. Use **Comments** to read, copy or reveal; unmatched labels stay plain text and Demi does not substitute a similar target. Drafts are local to the browser origin, including port. After republishing, reload and reattach earlier comments to current targets; a recreated key starts a new set. Copy drafts before clearing browser data.
 
@@ -211,11 +214,12 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 Upgrade the daemon, CLI/TUI and embedded Pi bridge as a matching runtime. A client-only update does not replace a running daemon or a bridge already loaded by Pi. Restart the daemon before using session actions such as `/model`, `/thinking`, `/compact`, Copy or Export. An older daemon can accept the connection without enforcing the new checks that the conversation is still the one you selected. Back up before a state transition, keep durable state separate from disposable caches, and never edit a registry version marker or strip its ledger rows to make an older binary start.
 
 **Upgrading to v0.1.6:** Let active work finish, restart the daemon and
-relaunch Pi writers with the matching bridge. The [project report](#project-reports)
-fixes apply to new runs only. Updates keeps existing cutoffs and does not
-backfill earlier replies. The [workspace cleanup](#remove-an-agent-or-workspace)
-change applies only to new isolated placements. Existing assignments stay
-the same. There is no new registry version since v0.1.4.
+relaunch Pi writers with the matching bridge. The
+[project report](#project-reports) fixes apply to new runs only. Updates
+keeps existing cutoffs and does not backfill earlier replies. The
+[workspace cleanup](#remove-an-agent-or-workspace) change applies only to
+new isolated placements. Existing assignments stay the same. There is no
+new registry version since v0.1.4.
 
 **Coming from before v0.1.4?** Private Attach history protection is not retroactive. A session that finished Attach before v0.1.4 may have no record of its audience. Keep the project owner-held if that history must remain private. Use a separate clean project for shared work rather than handing back that conversation.
 
@@ -259,7 +263,10 @@ An older launch or guard killed before publishing its group may have no witness,
 
 A dispatch receipt means the daemon **accepted** a worker, not that JJ or Pi started. An invalid base fails before registration. An accepted worker may be queued or starting when JJ creates its checkout; startup can still fail. Check `demi agent ls` for the state and error. A failed tool call inside a running worker is different: inspect that worker’s transcript. A registered name remains in use until removal, even if startup failed. Check the existing ID before retrying.
 
-Stop the agent and resolve children and workspace users first. In the TUI, `Space a d` opens Delete for a stopped agent: keep the workspace, forget its JJ registration but keep the directory, or delete an eligible owned directory and cache. The CLI is `demi agent remove`.
+Stop the agent and resolve children and workspace users first. In the TUI,
+`Space a d` opens Delete for a stopped agent. Depending on ownership, you can
+keep the workspace, forget its JJ registration but keep the directory, or
+delete an eligible owned directory and cache. The CLI is `demi agent remove`.
 
 `demi agent remove <agent>` deletes Demi's record and launch logs, never the harness session. By default, an eligible creator's workspace and cache are deleted after snapshot. A parked creator's stale workspace gets guarded `jj workspace update-stale`; recovery or snapshot failure blocks deletion. Save or merge work first; ignored build output is not snapshotted. Never delete a directory Demi did not create.
 
@@ -267,7 +274,19 @@ For new isolated workers under a workspace-free project, the registered project 
 
 Existing records keep their original assignment: if the lead is refused, the owner can check `parentId`, `workspaceCreator`, `workspaceProjectLead` and `lifecycle` in `demi agent ls --json`, then run `demi agent stop <id>` if needed and `demi agent remove <id>` on the exact disposable worker. A failed create with no directory needs no manual JJ cleanup. If Demi cannot verify a leftover directory, inspect it rather than forcing deletion.
 
-`--keep-workspace` retains the workspace and, where allowed, cache. Removing a shared-mode agent or joiner removes only that user; any other registered user, even dormant, blocks cleanup. To forget the JJ working copy later, wait for all users, preserve the work and run `jj workspace forget <name>` in the repository. Demi will not delete a directory after ownership is relinquished; the TUI's **Forget** choice still requires a successful snapshot.
+For a managed descendant with a live workspace, you cannot remove its
+creator and keep the checkout. This includes a new isolated implementation
+under a workspace-free lead. To keep the checkout, leave the stopped creator
+registered. Otherwise, preserve the work first, then remove the creator and
+delete its workspace together.
+
+Where available, `--keep-workspace` retains the workspace and eligible cache.
+Removing a shared-mode agent or joiner removes only that user; any other
+registered user, even dormant, blocks cleanup. To forget the JJ working copy
+later, wait for all users, preserve the work and run
+`jj workspace forget <name>` in the repository. Demi will not delete a
+directory after ownership is relinquished; the TUI's **Forget** choice
+still requires a successful snapshot.
 
 Admission-time stale recovery applies only to a verified managed creator in an eligible workspace. JJ may save unsnapshotted edits in a separate commit; inspect `jj log -r 'divergent()'` and `jj log -- <edited-path>` if needed. If Delete refuses, inspect the exact checkout and history. A cache warning may mean source deletion succeeded; combined removal retains the creator record if cache deletion failed. See [build output and cache](#build-output-and-cache).
 

@@ -1,6 +1,6 @@
 {
   "title": "Interrupt one agent",
-  "caption": "Keep Ctrl+C direct in chat for quick interruption. In Inbox it must clearly name the requester. A foreground editor, panel or confirmation owns its keys instead.",
+  "caption": "In a busy chat, Ctrl+C and the Normal-mode Space a x command both request an immediate interrupt for this agent alone. This example targets the director in General. No Enter is needed. A foreground editor, panel or confirmation owns its keys instead.",
   "note": "An interrupt receipt does not prove the turn has ended. Return only confirmed text to the original editor. Tree interrupt always has a separate scope review.",
   "pair": "",
   "actions": [
