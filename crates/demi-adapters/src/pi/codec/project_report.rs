@@ -40,6 +40,7 @@ pub(super) enum ReportPath {
     Strict,
     Eligible,
     ReportOnly,
+    Compacted,
 }
 
 impl ReportPath {
@@ -47,16 +48,48 @@ impl ReportPath {
     // status traffic. Drop a candidate already using the report exception,
     // or disallow that exception without changing the strict paths.
     pub(super) fn reject_exception(&mut self) -> bool {
-        std::mem::replace(self, Self::Strict) == Self::ReportOnly
+        std::mem::replace(self, Self::Strict).report_only()
+    }
+
+    pub(super) fn report_only(self) -> bool {
+        matches!(self, Self::ReportOnly | Self::Compacted)
     }
 
     pub(super) fn accept_metadata(&mut self, r: &Value) -> bool {
         if *self == Self::Strict || !report_metadata(r) {
             return false;
         }
-        *self = Self::ReportOnly;
+        if *self == Self::Eligible {
+            *self = Self::ReportOnly;
+        }
         true
     }
+
+    // Pi 1.10 emits no pair ID. The caller must be at a supported boundary,
+    // then require the matching end before advancing the prompt or turn.
+    pub(super) fn start_threshold(&mut self, r: &Value) -> bool {
+        if *self == Self::Strict || r["reason"] != "threshold" || !exact_fields(r, 2, &[]) {
+            return false;
+        }
+        *self = Self::Compacted;
+        true
+    }
+}
+
+pub(super) fn threshold_succeeded(r: &Value) -> bool {
+    let result = &r["result"];
+    r["reason"] == "threshold"
+        && r["aborted"] == false
+        && r["willRetry"] == false
+        && exact_fields(r, 5, &[])
+        && exact_fields(result, 4, &["usage", "details"])
+        && ["summary", "firstKeptEntryId"]
+            .iter()
+            .all(|k| result[k].as_str().is_some_and(|s| !s.trim().is_empty()))
+        && result["tokensBefore"].is_u64()
+        && result["estimatedTokensAfter"].is_u64()
+        && result.get("usage").is_none_or(Value::is_object)
+        && result.get("details").is_none_or(Value::is_object)
 }
 
 // Pi 1.10 session-format: CustomEntry persists opaque extension state;
@@ -158,10 +191,10 @@ pub(super) struct ProjectReport {
     stop_commands: Vec<(String, &'static str)>,
     opening_id: String,
     steers: HashMap<String, Steer>,
-    // Only used for a steered report: bind the manifest to the wire order,
-    // including the exact placement of additional users among tool turns.
+    // Steers and compaction require the exact wire order, including the
+    // placement of any additional users among tool turns.
     intermediate: Vec<[u8; 32]>,
-    steer_edges_intact: bool,
+    edges_intact: bool,
 }
 
 enum Steer {
@@ -190,6 +223,8 @@ enum Phase {
     Stream { timestamp: u64, text: Sha256 },
     ToolTurn(usize),
     BetweenToolTurns,
+    Compacting,
+    Compacted,
     AwaitSteer,
     SteerStream([u8; 32]),
     Final(TerminalReply),
@@ -239,7 +274,7 @@ impl ProjectReport {
             opening_id: opening.prompt_id.clone(),
             steers: HashMap::new(),
             intermediate: Vec::new(),
-            steer_edges_intact: true,
+            edges_intact: true,
         })
     }
 
@@ -450,7 +485,7 @@ impl ProjectReport {
             (phase @ (Phase::Open | Phase::BetweenToolTurns), "message_start")
                 if msg["role"] == "assistant" =>
             {
-                self.steer_edges_intact &= matches!(phase, Phase::Open);
+                self.edges_intact &= matches!(phase, Phase::Open);
                 Phase::Stream {
                     timestamp: msg["timestamp"].as_u64()?,
                     text: Sha256::new(),
@@ -463,8 +498,11 @@ impl ProjectReport {
                 },
                 "message_update",
             ) => {
-                if !self.steers.is_empty() && !msg.is_null() && msg["role"] != "assistant" {
-                    return None;
+                if !msg.is_null() && msg["role"] != "assistant" {
+                    self.edges_intact = false;
+                    if !self.steers.is_empty() {
+                        return None;
+                    }
                 }
                 let event = &r["assistantMessageEvent"];
                 if event["type"] == "text_delta" {
@@ -510,7 +548,21 @@ impl ProjectReport {
                     })
                 }
             }
-            (Phase::Open | Phase::BetweenToolTurns, "turn_start") => Phase::Open,
+            // prepareNextTurn can compact after a completed tool turn.
+            // Never carry a terminal answer across a compaction: require
+            // another turn_start, then a fresh streamed assistant.
+            (Phase::BetweenToolTurns, "compaction_start")
+                if matches!(self.segment, Segment::Opening { .. })
+                    && self.path.start_threshold(r) =>
+            {
+                Phase::Compacting
+            }
+            (Phase::Compacting, "compaction_end") if threshold_succeeded(r) => Phase::Compacted,
+            (Phase::BetweenToolTurns | Phase::Compacted, "turn_start") => Phase::Open,
+            (Phase::Open, "turn_start") => {
+                self.edges_intact = false;
+                Phase::Open
+            }
             (phase @ Phase::ToolTurn(_), "message_start") if msg["role"] == "toolResult" => phase,
             (phase @ Phase::ToolTurn(_), "message_end") if msg["role"] == "toolResult" => {
                 self.intermediate.push(fingerprint(msg));
@@ -534,10 +586,10 @@ impl ProjectReport {
                     .values()
                     .all(|d| matches!(d, DialogState::Resolved)) =>
             {
-                // Unsteered reports retain their existing tool-turn checks.
-                // Steering needs the exact edge into its next input turn.
+                // Both a steering poll and threshold compaction need this
+                // exact edge, even if neither has been observed yet.
                 let (assistant, results) = self.intermediate[start..].split_first()?;
-                self.steer_edges_intact &= *assistant == fingerprint(msg)
+                self.edges_intact &= *assistant == fingerprint(msg)
                     && r["toolResults"].as_array().is_some_and(|list| {
                         list.iter().map(fingerprint).eq(results.iter().copied())
                     });
@@ -546,7 +598,7 @@ impl ProjectReport {
             (Phase::Final(reply), "turn_end")
                 if reply.matches(msg) && r["toolResults"].as_array().is_some_and(Vec::is_empty) =>
             {
-                self.steer_edges_intact &= reply.whole == fingerprint(msg);
+                self.edges_intact &= reply.whole == fingerprint(msg);
                 Phase::TurnEnded(reply)
             }
             (Phase::TurnEnded(reply), "turn_start")
@@ -561,13 +613,15 @@ impl ProjectReport {
             }
             (Phase::TurnEnded(reply), "agent_end") if r["willRetry"] == false => {
                 let (assistant, previous) = r["messages"].as_array()?.split_last()?;
-                let steered = !self.steers.is_empty();
+                let compacted = self.path == ReportPath::Compacted;
+                let exact = compacted || !self.steers.is_empty();
                 if !reply.matches(assistant)
-                    || (steered && !self.steer_edges_intact)
+                    || (compacted && reply.whole != fingerprint(assistant))
+                    || (exact && !self.edges_intact)
                     || self.steers.values().any(|s| !matches!(s, Steer::Consumed))
                     || !self
                         .segment
-                        .verify(previous, steered.then_some(&self.intermediate))
+                        .verify(previous, exact.then_some(&self.intermediate))
                 {
                     return None;
                 }
@@ -582,6 +636,7 @@ impl ProjectReport {
             {
                 // Drop the previous terminal candidate before accepting a
                 // second low-level start, and never open this edge twice.
+                self.intermediate.clear();
                 self.segment =
                     Segment::Corrected((!final_text.trim().is_empty()).then(|| OriginalReply {
                         id: reply.id,
@@ -627,7 +682,7 @@ impl ProjectReport {
         };
         if message_id.as_ref() != Some(&reply.id)
             || digest(text) != reply.digest
-            || (report.path == ReportPath::ReportOnly && report.unverified_waits != 0)
+            || (report.path.report_only() && report.unverified_waits != 0)
         {
             return None;
         }
@@ -640,7 +695,7 @@ impl ProjectReport {
             }
             (TurnStatus::Aborted, None, "aborted")
             | (TurnStatus::Error | TurnStatus::RateLimited, None, "error") => {
-                if report.path != ReportPath::ReportOnly
+                if !report.path.report_only()
                     && let Segment::Corrected(Some(original)) = report.segment
                 {
                     *message_id = Some(original.id);
@@ -654,7 +709,7 @@ impl ProjectReport {
 }
 
 impl Segment {
-    fn verify(&self, mut previous: &[Value], steered: Option<&[[u8; 32]]>) -> bool {
+    fn verify(&self, mut previous: &[Value], streamed: Option<&[[u8; 32]]>) -> bool {
         if let Self::Opening { user, system } = self {
             if let Some(time) = system {
                 let Some((first, rest)) = previous.split_first() else {
@@ -673,7 +728,7 @@ impl Segment {
             }
             previous = rest;
         }
-        if let Some(streamed) = steered {
+        if let Some(streamed) = streamed {
             if !previous
                 .iter()
                 .map(fingerprint)

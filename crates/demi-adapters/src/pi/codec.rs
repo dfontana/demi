@@ -41,7 +41,7 @@ mod project_result;
 mod project_wait;
 use pending::PendingPrompts;
 use project_reply::{ProjectReply, ReplySource};
-use project_report::{ProjectReport, ReportPath};
+use project_report::ProjectReport;
 use project_result::{ProjectOpening, ProjectPrompt, ProjectWitness};
 use project_wait::WaitSources;
 
@@ -1014,7 +1014,7 @@ impl PiCodec {
                         if self.dialogs.is_empty() {
                             self.project_report = ProjectReport::from_opening(&opening, m);
                         }
-                        if opening.report_path != ReportPath::ReportOnly {
+                        if !opening.report_path.report_only() {
                             self.project_reply =
                                 Some(ProjectReply::from_opening(opening, m, id.clone()));
                         }

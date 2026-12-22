@@ -16,7 +16,7 @@ fn footer(index: u64) -> Value {
     r
 }
 
-fn nested(c: &mut PiCodec, parent: &str, index: u64) -> Value {
+pub(super) fn nested(c: &mut PiCodec, parent: &str, index: u64) -> Value {
     let id = format!("{parent}/{index}");
     let args = json!({"path":"fixture"});
     out(

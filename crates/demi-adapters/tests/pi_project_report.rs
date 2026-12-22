@@ -11,6 +11,8 @@ use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "pi_project_report/compaction.rs"]
+mod compaction;
 #[path = "pi_project_report/metadata.rs"]
 mod metadata;
 
@@ -81,6 +83,16 @@ fn opening(c: &mut PiCodec, attempt: u32, disposition: &str) -> Value {
 }
 
 fn begin(c: &mut PiCodec, attempt: u32, disposition: &str, id: &str, text: &str) -> Value {
+    begin_with_events(c, attempt, disposition, id, text).0
+}
+
+fn begin_with_events(
+    c: &mut PiCodec,
+    attempt: u32,
+    disposition: &str,
+    id: &str,
+    text: &str,
+) -> (Value, Vec<Decoded>) {
     origin(c, "prepared", attempt);
     out(
         c,
@@ -90,8 +102,8 @@ fn begin(c: &mut PiCodec, attempt: u32, disposition: &str, id: &str, text: &str)
     start(c);
     let user = json!({"role":"user","timestamp":attempt,"content":[{"type":"text","text":text}]});
     out(c, json!({"type":"message_start","message":user}));
-    out(c, json!({"type":"message_end","message":user}));
-    user
+    let events = out(c, json!({"type":"message_end","message":user}));
+    (user, events)
 }
 
 fn ready() -> PiCodec {
@@ -499,7 +511,14 @@ fn start_tool(c: &mut PiCodec, index: u64, name: &str) -> [Value; 2] {
     [tool, result]
 }
 
-fn finish_tool(c: &mut PiCodec, [tool, result]: &[Value; 2], scenario: &str) {
+fn finish_tool(c: &mut PiCodec, turn: &[Value; 2], scenario: &str) {
+    end_tool(c, turn, scenario);
+    if scenario != "missing tool turn_start" {
+        out(c, json!({"type":"turn_start"}));
+    }
+}
+
+fn end_tool(c: &mut PiCodec, [tool, result]: &[Value; 2], scenario: &str) {
     if scenario != "missing wait end" {
         out(
             c,
@@ -515,9 +534,6 @@ fn finish_tool(c: &mut PiCodec, [tool, result]: &[Value; 2], scenario: &str) {
         _ => {}
     }
     out(c, end);
-    if scenario != "missing tool turn_start" {
-        out(c, json!({"type":"turn_start"}));
-    }
 }
 
 #[test]

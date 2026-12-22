@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::project_reply::ProjectReply;
-use super::project_report::{ReportPath, report_prompt};
+use super::project_report::{ReportPath, report_prompt, threshold_succeeded};
 use super::wire;
 
 const STATUS_KEY: &str = "demi.project_origin.v1";
@@ -229,6 +229,7 @@ pub(super) struct ProjectOpening {
 enum Phase {
     Ready,
     Prepared(u32),
+    Compacting(u32),
     Receipt(u32),
     Running(u32),
     AgentStart,
@@ -361,6 +362,17 @@ impl ProjectPrompt {
             {
                 phase
             }
+            // _prepareRun may compact once before before_agent_start.
+            // Still require that exact preparation, receipt and opening.
+            (Phase::Prepared(attempt), "compaction_start")
+                if pending.report_path != ReportPath::Compacted
+                    && pending.report_path.start_threshold(r) =>
+            {
+                Phase::Compacting(attempt)
+            }
+            (Phase::Compacting(attempt), "compaction_end") if threshold_succeeded(r) => {
+                Phase::Prepared(attempt)
+            }
             (Phase::Receipt(attempt), "response")
                 if r["command"] == wire::PROMPT
                     && r["id"] == pending.id
@@ -395,7 +407,7 @@ impl ProjectPrompt {
                     // source annotation, let alone a reply link.
                     provenance: pending
                         .provenance
-                        .filter(|_| pending.report_path != ReportPath::ReportOnly),
+                        .filter(|_| !pending.report_path.report_only()),
                     topic: pending.topic,
                     notice: pending.notice,
                     system: pending.system,

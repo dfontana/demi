@@ -1,6 +1,6 @@
 //! The scripted peer mirrors the native Pi 1.10 ordering around tool turns
-//! interrupted by two ordinary director steers. Provider and bridge events
-//! are simulated; the report check, settlement, routing and PTY are real.
+//! interrupted by two director steers and threshold compaction. The provider
+//! and bridge events are simulated; checks, settlement, routing and PTY are real.
 
 use super::*;
 
@@ -39,6 +39,10 @@ fn steer_at_tool(
         record("message_start", &tool),
         record("message_end", &tool),
         json!({"record":{"type":"turn_end","message":assistant,"toolResults":[tool]}}),
+        json!({"record":{"type":"compaction_start","reason":"threshold"}}),
+        json!({"record":{"type":"compaction_end","reason":"threshold","aborted":false,
+            "willRetry":false,"result":{"summary":"Earlier checks","firstKeptEntryId":id,
+            "tokensBefore":118000,"estimatedTokensAfter":24000,"usage":{},"details":{}}}}),
         json!({"record":{"type":"turn_start"}}),
         json!({"record":{"type":"queue_update","steering":[],"followUp":[]}}),
         record("message_start", &user),
@@ -262,6 +266,7 @@ fn fresh_report_after_two_director_steers() {
             && !t.shown("Outcome:")
             && t.shown("l Lead & ack")
     });
+    assert_eq!(checkpoints(&mut owner, &root), updates);
     tui.key(b"l");
     wait_recipient(&mut tui, LEAD);
     tui.key(b" u");
