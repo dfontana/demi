@@ -10,7 +10,8 @@ use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
 
 use super::board::safe_inline;
 use super::direct::TransferExitState;
-use super::host::HostAction;
+use super::help::LeaderAnchor;
+use super::host::{HostAction, TreeOperation};
 use super::message::{RecoveryOrigin, Severity};
 use super::surface;
 use super::tree::lifecycle_name;
@@ -52,8 +53,17 @@ impl ReviewAccept {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgentOperation {
     Attach,
+    Interrupt,
     Resume,
     Kill,
+}
+
+// Keep an interrupt tied to the addressed chat and observed turn,
+// without invalidating it on ordinary thinking/tool progress.
+#[derive(PartialEq, Eq)]
+struct InterruptScope {
+    anchor: LeaderAnchor,
+    last_settled: Option<u32>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -66,6 +76,7 @@ pub(super) struct AgentPlan {
     lifecycle: Lifecycle,
     project: Vec<AgentId>,
     held: u32,
+    interrupt: Option<Box<InterruptScope>>,
     text: Vec<Line<'static>>,
 }
 
@@ -74,12 +85,21 @@ impl AgentPlan {
         match self.operation {
             AgentOperation::Resume => ReviewAccept::Letter('r', "resume"),
             AgentOperation::Kill => ReviewAccept::Enter("kill"),
-            AgentOperation::Attach => unreachable!("Attach does not open a review"),
+            AgentOperation::Attach | AgentOperation::Interrupt => {
+                unreachable!("immediate operations do not open a review")
+            }
         }
     }
 
     fn matches_work(&self, work: &Work) -> bool {
         match (self.operation, work) {
+            (
+                AgentOperation::Interrupt,
+                Work::Interrupt {
+                    id,
+                    conversation_generation,
+                },
+            ) => self.id == *id && self.generation == *conversation_generation,
             (AgentOperation::Attach, Work::Action(HostAction::Attach(id)))
             | (
                 AgentOperation::Kill,
@@ -333,6 +353,7 @@ impl App {
                 self.start_action(HostAction::Attach(id));
                 self.action.is_some()
             }
+            AgentOperation::Interrupt => self.queue_interrupt(id, plan.generation),
             AgentOperation::Resume => self.queue(Work::Resume {
                 ids: vec![id],
                 repair: true,
@@ -445,6 +466,15 @@ impl App {
                         .into(),
                 ]
             }
+            AgentOperation::Interrupt => {
+                if !self.has_addressed_chat() || self.tree_interrupt_pending(&row.id) {
+                    return Err(format!("Interrupt {name} unavailable"));
+                }
+                if let Some(reason) = self.tree_skip_reason(TreeOperation::Interrupt, row) {
+                    return Err(format!("Interrupt {name} unavailable: {reason}"));
+                }
+                Vec::new()
+            }
             AgentOperation::Kill => {
                 if !matches!(
                     row.lifecycle,
@@ -465,7 +495,7 @@ impl App {
                 surface::CONSEQUENCE,
             ));
         }
-        if operation != AgentOperation::Attach
+        if matches!(operation, AgentOperation::Resume | AgentOperation::Kill)
             && self.issue_categories().any(|(origin, check)| {
                 check
                     && match origin {
@@ -502,6 +532,12 @@ impl App {
             generation: self.conversation_generation(&row.id),
             lifecycle: row.lifecycle.clone(),
             project,
+            interrupt: (operation == AgentOperation::Interrupt).then(|| {
+                Box::new(InterruptScope {
+                    anchor: self.leader_anchor(),
+                    last_settled: row.last_settled_turn.as_ref().map(|turn| turn.turn),
+                })
+            }),
             held: if operation == AgentOperation::Resume {
                 row.held
             } else {

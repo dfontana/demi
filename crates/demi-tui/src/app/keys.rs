@@ -581,19 +581,24 @@ impl App {
         }
     }
 
+    pub(super) fn queue_interrupt(&mut self, id: AgentId, conversation_generation: u32) -> bool {
+        if !self.mutation_pending() {
+            self.interrupt_during_attach = self.action.as_ref().is_some_and(|a| a.attach);
+        }
+        self.queue(Work::Interrupt {
+            id,
+            conversation_generation,
+        })
+    }
+
     fn route_interrupt_key(&mut self, key: KeyEvent) -> bool {
         if self.focus != Focus::Board
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && key.code == CrosstermKeyCode::Char('c')
         {
             if let Some(id) = self.interrupt_target().cloned() {
-                if !self.mutation_pending() {
-                    self.interrupt_during_attach = self.action.as_ref().is_some_and(|a| a.attach);
-                }
-                self.queue(Work::Interrupt {
-                    conversation_generation: self.conversation_generation(&id),
-                    id,
-                });
+                let generation = self.conversation_generation(&id);
+                self.queue_interrupt(id, generation);
             } else {
                 self.notice(Severity::Warning, NO_AGENT_SELECTED);
             }

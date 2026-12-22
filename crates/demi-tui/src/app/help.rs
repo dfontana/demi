@@ -70,6 +70,7 @@ pub(super) struct LeaderState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgentAction {
     Attach,
+    Interrupt,
     Resume,
     Compact,
     Park,
@@ -119,6 +120,7 @@ impl LeaderAction {
             Self::Quit
                 | Self::Agent(
                     AgentAction::Attach
+                        | AgentAction::Interrupt
                         | AgentAction::Resume
                         | AgentAction::Park
                         | AgentAction::Wake
@@ -218,6 +220,7 @@ impl LeaderMenu {
         ];
         const AGENT: &[LeaderBinding] = &[
             B::new('a', Action::Agent(One::Attach), "Attach to Pi"),
+            B::new('x', Action::Agent(One::Interrupt), "Interrupt"),
             B::new('r', Action::Agent(One::Resume), "Resume"),
             B::new('c', Action::Agent(One::Compact), "Compact"),
             B::new('p', Action::Agent(One::Park), "Park"),
@@ -553,7 +556,7 @@ impl App {
             theme::MUTED
         } else if matches!(
             binding.action,
-            A::Agent(AgentAction::Kill | AgentAction::Delete)
+            A::Agent(AgentAction::Interrupt | AgentAction::Kill | AgentAction::Delete)
         ) {
             theme::ATTENTION
         } else {
@@ -644,7 +647,7 @@ impl App {
                     (", .", "Step through blocks"),
                     ("Enter", "Collapse / expand"),
                     ("Drag", "Select and copy"),
-                    ("Ctrl+c", "Interrupt named agent"),
+                    ("Ctrl+c", "Interrupt this agent"),
                 ],
             ),
             Focus::Input if self.topic_id().is_some() => (

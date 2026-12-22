@@ -4694,6 +4694,85 @@ fn choose_project_chat(terminal: &mut TuiPty, name: &str) {
 }
 
 #[test]
+fn tui_agent_interrupt_corrects_general_then_its_still_busy_child() {
+    let mut world = World::for_tui();
+    for role in ["director", "worker"] {
+        world.expect_case(role, vec![
+            json!({"expect":{"type":"prompt","message":"wrong turn","streamingBehavior":"steer"},"emit":[
+                {"reply":{"success":true,"data":{"disposition":"started"}}},
+                {"record":{"type":"agent_start"}}
+            ]}),
+            pi_reply(json!({"type":"clear_queue"}), json!({"steering":[],"followUp":[]})),
+            json!({"expect":{"type":"abort"},"emit":[
+                {"record":{"type":"agent_settled","aborted":true}},
+                {"reply":{"success":true}}
+            ]}),
+            common::pi_text_exchange("correct course", "course corrected"),
+        ]);
+    }
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let director = common::ensure_director(&mut owner);
+    let child = world.agent_client(&director).id(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":world.path("work"), "name":"Lead"}),
+    );
+    // The normal result push can batch both settlements or deliver them separately.
+    let aborted = format!(
+        "<agent-result id=\"{child}\" name=\"Lead\" turn=\"1\" status=\"aborted\">\n\n</agent-result>"
+    );
+    let corrected = format!(
+        "<agent-result id=\"{child}\" name=\"Lead\" turn=\"2\" status=\"done\" prompted_by=\"owner\" prompt=\"correct course\">\ncourse corrected\n</agent-result>"
+    );
+    for result in [format!("{aborted}\n{corrected}"), aborted, corrected] {
+        world.expect_case(
+            "director",
+            vec![pi_reply(
+                json!({"type":"prompt","message":result,"streamingBehavior":"followUp"}),
+                json!({"disposition":"handled"}),
+            )],
+        );
+    }
+    for id in [&director, &child] {
+        owner.idle(id);
+        owner.ok("agents.send", json!({"id":id,"text":"wrong turn"}));
+        owner.until(id, "busy", |r| r["status"] == "thinking");
+    }
+    let mut tui = TuiPty::spawn(&world, 24, 120, &[]);
+    for (id, name) in [(&director, "director"), (&child, "Lead")] {
+        if id == &child {
+            assert_eq!(owner.row(&child)["status"], "thinking");
+            choose_project_chat(&mut tui, name);
+        }
+        wait_recipient(&mut tui, name);
+        wait_shown(&mut tui, &format!("{name} thinking"));
+        tui.send(b"icorrect course\x1b[27u a");
+        wait_shown(&mut tui, "x  Interrupt");
+        assert!(!tui.shown("Interrupt…"));
+        tui.send(pty::ESC);
+        wait_recipient(&mut tui, name);
+        assert_eq!(owner.row(id)["status"], "thinking");
+        tui.send(b" a\x1b[120;1:2u"); // Repeat alone cannot trigger the command.
+        wait_shown(&mut tui, "Space a · Agent");
+        tui.send(b"x"); // No Enter or review.
+        tui.send(b"\x1b[120;1:2u\x1b[120;1:3u");
+        owner.idle(id);
+        wait_shown(&mut tui, &format!("Interrupt requested for {name}"));
+        wait_shown(&mut tui, &format!("{name} idle"));
+        assert!(tui.shown("correct course"));
+        tui.send(b"\r");
+        wait_shown(&mut tui, "course corrected");
+        owner.idle(id);
+        wait_shown(&mut tui, &format!("{name} idle"));
+        tui.send(b" ax");
+        wait_shown(&mut tui, "Command unavailable here");
+        tui.send(pty::ESC);
+        wait_recipient(&mut tui, name);
+    }
+    quit_case(&world, &mut tui);
+}
+
+#[test]
 fn tui_parks_and_resumes_directly_but_kill_requires_consent() {
     let mut world = World::for_tui();
     world.start_with_checks();

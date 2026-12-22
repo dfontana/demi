@@ -2360,9 +2360,12 @@ fn agent_leader_uses_the_visible_recipient_and_never_the_hidden_chat() {
         app.focus = focus;
         app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
         app.selected = Some("agent-b".into());
-        type_text(&mut app, " ak");
+        app.agents[1].status = RunStatus::Thinking;
+        type_text(&mut app, " ax");
         assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{focus:?}");
-        assert!(!app.kill_armed() && app.pending.is_none());
+        type_text(&mut app, "ak");
+        assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{focus:?}");
+        assert!(app.quit_confirmation.is_none() && app.pending.is_none());
     }
 }
 
@@ -2393,7 +2396,7 @@ fn pending_leader_ignores_nonpress_and_modified_keys_and_retires_shift_r() {
     }
     app.key(key('a'));
     assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
-    for ch in ['a', 'p', 'k', 'd'] {
+    for ch in ['a', 'x', 'p', 'k', 'd'] {
         for event in [
             repeat(CrosstermKeyCode::Char(ch)),
             KeyEvent {
@@ -2781,6 +2784,70 @@ fn tree_resume_checks_held_input_on_all_and_only_eligible_members() {
     assert!(
         matches!(&app.pending, Some(Work::Tree(job)) if job.targets.len() == 1 && job.targets[0].0.0 == "b")
     );
+}
+
+#[test]
+fn agent_interrupt_is_immediate_once_for_the_addressed_turn() {
+    let (mut app, _feed) = connected_app();
+    app.agents[0] = fresh_queue_test_row(&app);
+    app.agents[0].role = Role::Director;
+    app.agents[0].status = RunStatus::Thinking;
+    type_text(&mut app, "imy correction");
+    app.key(code(CrosstermKeyCode::Esc));
+    type_text(&mut app, " a");
+    app.key(repeat(CrosstermKeyCode::Char('x')));
+    assert!(app.pending.is_none());
+    app.agents[0].status = RunStatus::Tool;
+    app.key(key('x'));
+    assert!(app.leader.is_none() && app.quit_confirmation.is_none());
+    let work = app.pending.take().unwrap();
+    assert!(matches!(
+        &work,
+        Work::Interrupt { id, conversation_generation: 1 } if id.0 == "agent-a"
+    ));
+    app.key(repeat(CrosstermKeyCode::Char('x')));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "my correction");
+    assert_eq!(app.editor.mode(), Mode::Normal);
+    app.agents[0].last_settled_turn = Some(demi_protocol::agent::SettledTurnSummary {
+        turn: 2,
+        status: demi_protocol::delivery::TurnStatus::Done,
+        report_outcome: None,
+    });
+    assert!(!app.allow_reviewed_dispatch(&work));
+}
+
+#[test]
+fn agent_interrupt_rejects_unavailable_or_changed_targets() {
+    for (lifecycle, status) in [
+        (Lifecycle::Running, RunStatus::Idle),
+        (Lifecycle::Running, RunStatus::Compacting),
+        (Lifecycle::Attached, RunStatus::Thinking),
+        (Lifecycle::Interrupted { reason: None }, RunStatus::Tool),
+    ] {
+        let mut app = app();
+        app.agents[0].lifecycle = lifecycle;
+        app.agents[0].status = status;
+        type_text(&mut app, " ax");
+        assert!(screen(&mut app, 54, 28).contains("Command unavailable here"));
+        assert!(app.quit_confirmation.is_none() && app.pending.is_none());
+    }
+
+    let changes: [fn(&mut App); 4] = [
+        |app| app.agents[0].status = RunStatus::Idle,
+        |app| app.agents[0].conversation = fresh_queue_test_row(app).conversation,
+        |app| app.selected = Some("agent-b".into()),
+        |app| app.link.snapshot_inflight = true,
+    ];
+    for change in changes {
+        let mut app = app();
+        app.agents[0].status = RunStatus::Thinking;
+        app.agents[1].status = RunStatus::Thinking;
+        type_text(&mut app, " a");
+        change(&mut app);
+        app.key(key('x'));
+        assert!(app.leader.is_none() && app.quit_confirmation.is_none() && app.pending.is_none());
+    }
 }
 
 #[test]
@@ -3576,7 +3643,7 @@ fn nested_leader_renders_only_the_current_menu() {
     app.key(key('a'));
     let operations = screen(&mut app, 80, 24);
     assert!(operations.contains("Space a · Agent"), "{operations}");
-    for label in ["Attach", "Park", "Wake", "Kill", "Delete"] {
+    for label in ["Attach", "x  Interrupt", "Park", "Wake", "Kill", "Delete"] {
         assert!(operations.contains(label), "missing {label}: {operations}");
     }
     assert!(
@@ -7370,6 +7437,7 @@ fn help_is_contextual_and_the_footer_points_to_it_outside_typing() {
     for want in [
         "? · Transcript",
         "Ctrl+c",
+        "Interrupt this agent",
         "Step through blocks",
         "Previous focus",
     ] {
@@ -7394,7 +7462,7 @@ fn help_is_contextual_and_the_footer_points_to_it_outside_typing() {
         text.contains("? · Boards") && text.contains("Refresh"),
         "{text}"
     );
-    assert!(!text.contains("Interrupt named agent"), "{text}");
+    assert!(!text.contains("Interrupt this agent"), "{text}");
 }
 
 #[test]

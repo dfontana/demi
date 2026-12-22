@@ -223,6 +223,7 @@ impl App {
             // current row is ineligible; it cannot open an acceptance sheet.
             AgentAction::Delete => return true,
             AgentAction::Attach => AgentOperation::Attach,
+            AgentAction::Interrupt => AgentOperation::Interrupt,
             AgentAction::Kill => AgentOperation::Kill,
             AgentAction::Resume => AgentOperation::Resume,
         };
@@ -236,10 +237,11 @@ impl App {
             LeaderAction::Agent(A::Park) => (TreeOperation::Park, TreeScope::Selected),
             LeaderAction::Agent(A::Wake) => (TreeOperation::Unpark, TreeScope::Selected),
             LeaderAction::Agent(A::Compact) => (TreeOperation::Compact, TreeScope::Selected),
-            LeaderAction::Agent(action @ (A::Attach | A::Resume | A::Kill)) => {
+            LeaderAction::Agent(action @ (A::Attach | A::Interrupt | A::Resume | A::Kill)) => {
                 let operation = match action {
                     A::Attach => AgentOperation::Attach,
                     A::Resume => AgentOperation::Resume,
+                    A::Interrupt => AgentOperation::Interrupt,
                     A::Kill => AgentOperation::Kill,
                     _ => unreachable!(),
                 };

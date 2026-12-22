@@ -944,6 +944,18 @@ fn exact_open_request_blocks_handback_and_a_repaint_cannot_move_answer_authority
 }
 
 #[test]
+fn agent_interrupt_rechecks_the_project_handler_before_dispatch() {
+    let mut app = app(ProjectHandler::Director);
+    app.agents[1].status = demi_protocol::agent::RunStatus::Tool;
+    press(&mut app, " ax");
+    let work = app.pending.take().unwrap();
+    assert!(matches!(&work, Work::Interrupt { id, .. } if id.0 == "lead"));
+    app.agents = rows(ProjectHandler::Owner, 8);
+    app.agents[1].status = demi_protocol::agent::RunStatus::Tool;
+    assert!(!app.allow_reviewed_dispatch(&work));
+}
+
+#[test]
 fn send_authority_must_match_the_painted_recipient_and_revision() {
     let mut app = app(ProjectHandler::Owner);
     app.direct_paint_composer(&id("lead"));
