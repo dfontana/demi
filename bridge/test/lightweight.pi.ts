@@ -60,7 +60,10 @@ test("ordinary worker tools send to a parent and dispatch only the requested pla
   const base = "commit_id(abc)";
   const callDispatch = (params: object) => dispatch("2", params, undefined, undefined, { cwd: "/private/scratch" });
   const result = await callDispatch({ task, cwd, workspace: "isolated", base });
-  assert.match(JSON.stringify(result), /implementer: dispatched/);
+  assert.deepEqual(result, {
+    content: [{ type: "text", text: `implementer: accepted (id ${IMPLEMENTER}); current status unavailable: no row yet. Check agents.` }],
+    details: { id: IMPLEMENTER, name: "implementer", accepted: true, rowUnavailable: true },
+  });
   assert.deepEqual(calls.splice(0), [
     { rpc: method.AGENTS_SPAWN, params: {
       role: "worker", cwd, task, workspace: { kind: "isolated", base }, env: { [MCP_SNAPSHOT_ENV]: snapshot },

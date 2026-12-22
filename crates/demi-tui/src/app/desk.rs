@@ -1873,6 +1873,7 @@ impl App {
         lead: &AgentId,
     ) -> impl Iterator<Item = &'a AgentRow> {
         let verified = self.desk_verified_lead(root, lead);
+        let parent = self.desk_row_agent(lead);
         let lead = lead.clone();
         let root = root.clone();
         self.agents.iter().filter(move |worker| {
@@ -1881,8 +1882,7 @@ impl App {
                 && worker.parent_id.as_ref() == Some(&lead)
                 && self.director_root_for(&worker.id).as_ref() == Some(&root)
                 && worker.workspace_id.is_some()
-                && worker.workspace_creator.as_ref() == Some(&worker.id)
-                && worker.workspace_project_lead.as_ref() == Some(&worker.id)
+                && super::review::original_implementation(worker, parent)
         })
     }
 

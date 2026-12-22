@@ -219,12 +219,54 @@ test("Pi 1.6 SDK loads the installed bridge and exercises real tool mappings", a
     assert.equal(spawn.noQueue, true, "Pi's no_queue maps to protocol noQueue");
     assert.deepEqual(spawn.mcp, { kind: "names", names: ["github", "linear"] });
     assert.deepEqual(spawn.env, { PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT: "journey-env-snapshot" });
+    assert.equal(result("dispatch")?.content?.[0]?.text, "worker: started · idle (id worker-1)");
+
+    h.peer.setNextWorkerRow({ lifecycle: { state: "queued" }, status: "starting", workspaceId: "ws-queued" });
+    await call("dispatch", { task: "queue for capacity", name: "queued" });
+    assert.equal(result("dispatch")?.content?.[0]?.text,
+      "queued: accepted · queued (id worker-2) · workspace pending (ws-queued)");
+
+    h.peer.setNextWorkerRow({ lifecycle: { state: "starting" }, status: "starting", workspaceId: "ws-starting" });
+    await call("dispatch", { task: "start workspace", name: "starting" });
+    assert.equal(result("dispatch")?.content?.[0]?.text,
+      "starting: accepted · starting (id worker-3) · workspace pending (ws-starting)");
+
+    h.peer.setNextWorkerRow({ lifecycle: { state: "running" }, status: "starting", workspaceId: "ws-preparing" });
+    await call("dispatch", { task: "prepare workspace", name: "preparing" });
+    assert.equal(result("dispatch")?.content?.[0]?.text,
+      "preparing: accepted · starting (id worker-4) · workspace pending (ws-preparing)");
+
+    h.peer.setNextWorkerRow({ lifecycle: { state: "running" }, status: "idle", parentId: "lead-1", workspaceId: "ws-active",
+      workspaceCreator: "worker-5", workspaceProjectLead: "lead-1", workspaceBase: "main", jjWorkspace: "demi-active", cwd: "/repo/demi-active" });
+    await call("dispatch", { task: "start with active workspace", name: "active" });
+    assert.equal(result("dispatch")?.content?.[0]?.text,
+      "active: started · idle (id worker-5) · workspace active · parent lead-1 · jj demi-active@ in /repo/demi-active · base main");
+
+    h.peer.setNextWorkerRow({ lifecycle: { state: "failed", message: "JJ add refused" }, status: "idle", workspaceId: "ws-failed",
+      parentId: "middle", workspaceCreator: "worker-6", workspaceProjectLead: "lead-1" });
+    await call("dispatch", { task: "fail during startup", name: "review" });
+    const placement = "parent middle · workspace inactive (ws-failed) · cleanup lead lead-1";
+    assert.equal(result("dispatch")?.content?.[0]?.text, `review: accepted · failed: JJ add refused (id worker-6) · ${placement}`);
+    await call("agents", { filter: "review" });
+    assert.equal(result("agents")?.content?.[0]?.text, `review · failed: JJ add refused · ${placement}`);
+
+    h.peer.setNextWorkerRow({ lifecycle: { state: "parked" }, status: "idle", workspaceId: "ws-parked" });
+    await call("dispatch", { task: "already parked row", name: "parked" });
+    assert.equal(result("dispatch")?.content?.[0]?.text,
+      "parked: accepted · parked (id worker-7) · workspace inactive (ws-parked)");
+
+    h.peer.failNextWorkerGet("row lookup failed");
+    await call("dispatch", { task: "best effort row lookup", name: "fallback" });
+    assert.equal(result("dispatch")?.content?.[0]?.text,
+      "fallback: accepted (id worker-8); current status unavailable: row lookup failed. Check agents.");
+    assert.equal(result("dispatch")?.details?.accepted, true, "failed row lookup cannot undo the spawn receipt");
 
     const placements = () => h.peer.calls.filter((item) => item.method === "agents.spawn").map((item) => item.params.workspace);
+    const beforePlacements = placements().length;
     for (const workspace of ["shared", "isolated", "join:managed-ws"]) {
       await call("dispatch", { task: "exercise fixed placement", workspace, cwd: "/tmp" });
     }
-    assert.deepEqual(placements().slice(1), [
+    assert.deepEqual(placements().slice(beforePlacements), [
       { kind: "shared" }, { kind: "isolated" }, { kind: "join", workspace_id: "managed-ws" },
     ]);
     const beforeInvalidPlacement = placements().length;

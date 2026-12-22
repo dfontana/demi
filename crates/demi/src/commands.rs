@@ -280,6 +280,10 @@ fn dispatch(c: &mut Client, d: Dispatch) -> Result<()> {
     };
     let r = c.spawn(spec)?;
     outln!("{}  {}", r.name, r.id);
+    eprintln!(
+        "Dispatch accepted for {} ({}); startup is not confirmed. Check `demi agent ls` for status.",
+        r.name, r.id
+    );
     Ok(())
 }
 

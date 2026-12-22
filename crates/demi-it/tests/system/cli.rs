@@ -158,6 +158,31 @@ fn pi_startup_failure_keeps_the_diagnostic_in_the_cli_lifecycle_reason() {
 }
 
 #[test]
+fn dispatch_keeps_name_and_id_on_stdout_and_acceptance_notice_on_stderr() {
+    let world = World::sandbox();
+    world.expect_prompt("a receipt-only task", "Done.");
+    let output = world.demi(&["agent", "dispatch", "a receipt-only task"]);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let row = world.row("w1");
+    let id = row["id"].as_str().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("w1  {id}\n")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "Dispatch accepted for w1 ({id}); startup is not confirmed. Check `demi agent ls` for status.\n"
+        )
+    );
+}
+
+#[test]
 fn first_command_dispatch_send_show_and_cli_autostart_use_one_daemon() {
     let world = World::sandbox();
     world.scripted(json!({"reusable":common::pi_telemetry(),"steps":[

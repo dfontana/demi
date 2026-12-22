@@ -641,8 +641,21 @@ impl Daemon {
             .lock_launch_workspace(agent)
             .await?
             .ok_or("Select the original managed project lead")?;
-        if ws.project_lead_id.as_ref() != Some(&agent.id)
-            || ws.creator_id.as_ref() != Some(&agent.id)
+        let parent = agent
+            .parent_id
+            .as_ref()
+            .map(|id| self.reg.require_agent(id))
+            .transpose()?;
+        if ws.creator_id.as_ref() != Some(&agent.id)
+            || !demi_protocol::workspace::is_original_implementation(
+                &agent.id,
+                ws.project_lead_id.as_ref(),
+                parent
+                    .as_ref()
+                    .filter(|p| p.workspace_id.is_none())
+                    .map(|p| &p.id),
+                self.reg.authority(&agent.id)?.as_ref(),
+            )
         {
             return Err("Select the original managed project lead".into());
         }
@@ -1155,7 +1168,16 @@ impl Daemon {
                     parent.id
                 )
             })?,
-            None => rec.id.clone(),
+            // A project can start without a checkout. Follow its registered
+            // branch even through workspace-free intermediates. A director's
+            // direct lead and a standalone dispatch still start their own line.
+            None => rec
+                .parent_id
+                .as_ref()
+                .map(|id| self.reg.authority(id))
+                .transpose()?
+                .flatten()
+                .map_or_else(|| rec.id.clone(), |project| project.lead_id),
         };
         let parent_in_store = parent_workspace.filter(|parent| parent.repo_root == cwd_store);
         if parent_in_store.is_none() && rec.spec.origin == Some(Origin::Agent) {
@@ -1380,8 +1402,8 @@ impl Daemon {
         .map_err(ctx("verify director repository choices"))
     }
 
-    /// Writes the agent row, then hands off to its actor, which prepares the
-    /// workspace and launches. Returns at once (lifecycle `starting`).
+    /// Accept a queued or starting agent. Its actor prepares the workspace
+    /// and launches asynchronously; this receipt does not certify either.
     pub async fn spawn(
         self: &Arc<Self>,
         spec: SpawnSpec,

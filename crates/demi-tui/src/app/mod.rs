@@ -150,6 +150,19 @@ const AGENT_HEADER_MIN: u16 = 2;
 fn workspace_header_label(agent: &AgentRow) -> Option<String> {
     match (&agent.workspace_id, &agent.jj_workspace) {
         (_, Some(jj)) => Some(format!("ws:{jj}@")),
+        // An isolated plan has an ID before JJ has created a checkout.
+        (Some(_), None) if agent.workspace_creator.as_ref() == Some(&agent.id) => {
+            use demi_protocol::agent::{Lifecycle, RunStatus};
+            Some(
+                match agent.lifecycle {
+                    Lifecycle::Queued => "ws:planned",
+                    Lifecycle::Starting => "ws:pending",
+                    Lifecycle::Running if agent.status == RunStatus::Starting => "ws:pending",
+                    _ => "ws:inactive",
+                }
+                .to_owned(),
+            )
+        }
         (Some(w), None) => Some(format!("ws:{w}")),
         (None, None) => None,
     }

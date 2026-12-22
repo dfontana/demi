@@ -455,7 +455,8 @@ async fn queued_direct_workspace_rechecks_bound_store_even_at_the_same_path() {
         .unwrap()
         .unwrap();
     assert_eq!(ws.source_root.as_deref(), Some(repo.as_path()));
-    assert_eq!(ws.project_lead_id.as_ref(), Some(&worker.id));
+    assert_eq!(ws.creator_id.as_ref(), Some(&worker.id));
+    assert_eq!(ws.project_lead_id.as_ref(), Some(&lead.id));
     assert!(!ws.path.exists());
 
     std::fs::rename(&repo, root.join("old checkout to keep its inode live")).unwrap();
@@ -558,6 +559,15 @@ async fn nested_placement_keeps_the_implementation_lineage_in_the_bound_store() 
         )
         .unwrap();
     d.reg.set_workspace_created(&child_ws, colocated).unwrap();
+    let implementation = d.reg.require_agent(&child.id).unwrap();
+    assert!(
+        d.review_target(&implementation, Some(child_ws.clone()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let lead = d.reg.require_agent(&bound.lead_id).unwrap();
+    assert!(d.can_join_workspace(Some(&lead), &ws).is_err());
     assert!(
         d.spawn(spec(&other), Some(&child.id))
             .await
@@ -574,5 +584,23 @@ async fn nested_placement_keeps_the_implementation_lineage_in_the_bound_store() 
     let nested_ws = d.reg.workspace(&nested).unwrap().unwrap();
     assert_eq!(nested_ws.repo_root, repo);
     assert_eq!(nested_ws.source_root.as_ref(), Some(&ws.path));
-    assert_eq!(nested_ws.project_lead_id.as_ref(), Some(&child.id));
+    assert_eq!(nested_ws.project_lead_id.as_ref(), Some(&bound.lead_id));
+    assert_eq!(nested_ws.creator_id.as_ref(), Some(&grandchild.id));
+    let colocated = d
+        .cfg
+        .jj
+        .create_from(
+            &crate::workspace::Plan::from(&nested_ws),
+            &ws.path,
+            nested_ws.base_commit.as_deref().unwrap(),
+        )
+        .unwrap();
+    d.reg.set_workspace_created(&nested, colocated).unwrap();
+    let fork = d.reg.require_agent(&grandchild.id).unwrap();
+    assert!(
+        d.review_target(&fork, Some(nested))
+            .await
+            .unwrap_err()
+            .contains("original managed project lead")
+    );
 }

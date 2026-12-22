@@ -1,8 +1,25 @@
 //! Workspace operation parameters.
 
+use crate::authority::ProjectAuthority;
 use crate::ids::{AgentId, WorkspaceId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Callers must first verify the target created the workspace. Cleanup
+/// responsibility and the original checkout for review need not coincide:
+/// a workspace-free project lead can own cleanup of its direct implementation.
+/// A deeper fork or a child of a managed lead isn't a new review root.
+pub fn is_original_implementation(
+    creator: &AgentId,
+    workspace_lead: Option<&AgentId>,
+    workspace_free_parent: Option<&AgentId>,
+    project: Option<&ProjectAuthority>,
+) -> bool {
+    workspace_lead == Some(creator)
+        || project.is_some_and(|p| {
+            workspace_lead == Some(&p.lead_id) && workspace_free_parent == Some(&p.lead_id)
+        })
+}
 
 /// Resolve the unlanded review range in a project's registered lead workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

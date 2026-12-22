@@ -239,9 +239,15 @@ An older launch or guard killed before publishing its group may have no witness,
 
 ## Remove an agent or workspace
 
+A dispatch receipt means the daemon **accepted** a worker, not that JJ or Pi started. An invalid base fails before registration. An accepted worker may be queued or starting when JJ creates its checkout; startup can still fail. Check `demi agent ls` for the state and error. A failed tool call inside a running worker is different: inspect that worker’s transcript. A registered name remains in use until removal, even if startup failed. Check the existing ID before retrying.
+
 Stop the agent and resolve children and workspace users first. In the TUI, `Space a d` opens Delete for a stopped agent: keep the workspace, forget its JJ registration but keep the directory, or delete an eligible owned directory and cache. The CLI is `demi agent remove`.
 
 `demi agent remove <agent>` deletes Demi's record and launch logs, never the harness session. By default, an eligible creator's workspace and cache are deleted after snapshot. A parked creator's stale workspace gets guarded `jj workspace update-stale`; recovery or snapshot failure blocks deletion. Save or merge work first; ignored build output is not snapshotted. Never delete a directory Demi did not create.
+
+For new isolated workers under a workspace-free project, the registered project lead handles cleanup, even through a workspace-free intermediate. The lead removes a creator with `forget_workspace: true` after preserving its work, and a joiner without it. An intermediate parent cannot take over that cleanup. During live handback, a fork from the managed checkout may say `retry after private run` while the recorded lead finishes private work. Wait for that work to settle before retrying.
+
+Existing records keep their original assignment: if the lead is refused, the owner can check `parentId`, `workspaceCreator`, `workspaceProjectLead` and `lifecycle` in `demi agent ls --json`, then run `demi agent stop <id>` if needed and `demi agent remove <id>` on the exact disposable worker. A failed create with no directory needs no manual JJ cleanup. If Demi cannot verify a leftover directory, inspect it rather than forcing deletion.
 
 `--keep-workspace` retains the workspace and, where allowed, cache. Removing a shared-mode agent or joiner removes only that user; any other registered user, even dormant, blocks cleanup. To forget the JJ working copy later, wait for all users, preserve the work and run `jj workspace forget <name>` in the repository. Demi will not delete a directory after ownership is relinquished; the TUI's **Forget** choice still requires a successful snapshot.
 

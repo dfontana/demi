@@ -350,6 +350,104 @@ async fn take_handback_and_authority_are_owner_only_with_idempotent_exact_receip
 }
 
 #[tokio::test]
+async fn duplicate_worker_names_only_identify_visible_agents_without_failure_text() {
+    let (tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    let mut failed = record("failed-worker-id".into());
+    failed.name = "scout".into();
+    failed.parent_id = Some(t.lead.id.clone());
+    failed.lifecycle = Lifecycle::Failed {
+        message: "private launch detail".into(),
+    };
+    d.reg.insert_agent(&failed).unwrap();
+    assert_eq!(d.reg.primary_director().unwrap().unwrap().id, t.root.id);
+    let other = director_record("unrelated".into());
+    d.reg.insert_agent(&other).unwrap();
+    let mut owner = Peer::new(&d, "cli", None).await;
+    let mut director = Peer::new(&d, "bridge", Some(&t.root.id)).await;
+    let mut lead = Peer::new(&d, "bridge", Some(&t.lead.id)).await;
+    let mut outsider = Peer::new(&d, "bridge", Some(&other.id)).await;
+    let spec = json!({"name":failed.name, "role":"worker", "cwd":tmp.path(), "workspace":{"kind":"shared"}});
+    let conflict = async |peer: &mut Peer| {
+        let e = peer
+            .call(rpc_method::AGENTS_SPAWN, spec.clone())
+            .await
+            .error
+            .unwrap();
+        assert_eq!(e.code, RpcError::REFUSED);
+        assert!(!e.message.contains("private launch detail") && !e.message.contains("UNIQUE"));
+        assert!(e.message.contains("choose another name"), "{e:?}");
+        e.message
+    };
+    let visible = conflict(&mut owner).await;
+    assert!(visible.contains("failed-worker-id (failed)"), "{visible}");
+    assert_eq!(conflict(&mut director).await, visible);
+    let hidden = conflict(&mut outsider).await;
+    assert!(!hidden.contains("failed"), "{hidden}");
+
+    let taken: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(t.take(0, None)))
+        .await;
+    assert_eq!(taken.disposition, TransferDisposition::Applied);
+    assert_eq!(conflict(&mut director).await, hidden);
+    assert_eq!(conflict(&mut lead).await, visible);
+    assert_eq!(conflict(&mut owner).await, visible);
+    assert_eq!(d.reg.resolve_agent("scout").unwrap().id, failed.id);
+    assert_eq!(d.reg.agents().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn existing_self_led_failed_child_still_requires_owner_cleanup() {
+    use crate::registry::{WorkspaceRecord, WorkspaceState};
+    let (tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    let mut old = record("pre-upgrade-child".into());
+    old.parent_id = Some(t.lead.id.clone());
+    old.spec.workspace = Some(demi_protocol::agent::WorkspaceReq::Isolated { base: None });
+    old.lifecycle = Lifecycle::Failed {
+        message: "workspace add".into(),
+    };
+    let ws = WorkspaceRecord {
+        id: "pre-upgrade-child".into(),
+        repo_root: tmp.path().into(),
+        path: tmp.path().join("never-created"),
+        jj_name: "demi-old".into(),
+        base: "main".into(),
+        base_commit: Some("a".repeat(40)),
+        colocated: None,
+        source_root: Some(tmp.path().into()),
+        creator_id: Some(old.id.clone()),
+        project_lead_id: Some(old.id.clone()),
+        owned: false,
+        state: WorkspaceState::Failed,
+    };
+    old.workspace_id = Some(ws.id.clone());
+    d.reg.insert_workspace(&ws).unwrap();
+    d.reg.insert_agent(&old).unwrap();
+
+    let mut lead = Peer::new(&d, "bridge", Some(&t.lead.id)).await;
+    let mut owner = Peer::new(&d, "cli", None).await;
+    let remove = json!({"id":old.id,"workspace":"forget"});
+    let refused = lead
+        .call(rpc_method::AGENTS_REMOVE, remove.clone())
+        .await
+        .error
+        .unwrap();
+    assert!(
+        refused
+            .message
+            .contains("only the workspace's project lead")
+    );
+    assert_eq!(d.reg.workspace(&ws.id).unwrap().unwrap(), ws);
+    let _: Value = owner.result(rpc_method::AGENTS_REMOVE, remove).await;
+    assert!(!d.reg.agent_exists(&old.id).unwrap());
+    assert_eq!(
+        d.reg.workspace(&ws.id).unwrap().unwrap().state,
+        WorkspaceState::Forgotten
+    );
+}
+
+#[tokio::test]
 async fn held_descendants_are_inaccessible_to_director_but_remain_connected_inside_the_branch() {
     let (_tmp, d) = scratch_daemon();
     let t = tree(&d);

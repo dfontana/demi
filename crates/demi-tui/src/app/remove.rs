@@ -695,6 +695,30 @@ mod tests {
     }
 
     #[test]
+    fn implementation_cleanup_distinguishes_an_active_workspace_from_a_failed_plan() {
+        let app = stopped_creator();
+        let mut worker = app.agents[0].clone();
+        worker.parent_id = Some(app.agents[1].id.clone());
+        worker.workspace_project_lead = worker.parent_id.clone();
+        let choices = |row: &AgentRow| {
+            app.remove_plan(row)
+                .unwrap()
+                .unavailable
+                .map(|c| c.is_none())
+        };
+        // Keep / forget registration / delete. Only combined deletion may
+        // reap a managed descendant with a live workspace.
+        assert_eq!(choices(&worker), [false, false, true]);
+        worker.lifecycle = Lifecycle::Failed {
+            message: "add failed".into(),
+        };
+        worker.jj_workspace = None;
+        assert_eq!(choices(&worker), [true, false, true]);
+        worker.workspace_creator = worker.parent_id.clone();
+        assert_eq!(choices(&worker), [true, false, false]);
+    }
+
+    #[test]
     fn delete_sheet_styles_scope_controls_and_irreversible_consequence() {
         for (width, height) in [(40, 22), (54, 28), (40, 40), (80, 24), (120, 24)] {
             let mut app = stopped_creator();

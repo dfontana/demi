@@ -105,7 +105,10 @@ enum AgentAction {
     /// Add an independent director or replace the primary session.
     #[command(subcommand)]
     Director(DirectorAction),
-    /// Start an agent on a task.
+    /// Request an agent to work on a task.
+    #[command(
+        long_about = "Request an agent to work on a task. A successful dispatch confirms acceptance only; it does not confirm startup or workspace readiness. Check `demi agent ls` for queued, starting, workspace, or failure status."
+    )]
     Dispatch(Dispatch),
     /// List agents.
     Ls {
@@ -712,6 +715,20 @@ mod tests {
             parse(["--tree"]).err().unwrap().kind(),
             ErrorKind::UnknownArgument
         );
+    }
+
+    #[test]
+    fn dispatch_help_distinguishes_acceptance_from_startup() {
+        let help = parse(["agent", "dispatch", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("confirms acceptance only"), "{help}");
+        assert!(
+            help.contains("does not confirm startup or workspace readiness"),
+            "{help}"
+        );
+        assert!(help.contains("demi agent ls"), "{help}");
     }
 
     #[test]

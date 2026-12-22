@@ -31,6 +31,8 @@ export class JourneyPeer {
   private readonly artifactKeys = new Set<string>();
   private readonly server: Server;
   private readonly refusedAcks = new Set<string>();
+  private nextWorkerRowOverrides: Record<string, unknown> | undefined;
+  private nextAgentGetError: string | undefined;
   private nextWorker = 0;
   private dropWaitHello = false;
   private dropBoardPost = false;
@@ -61,6 +63,8 @@ export class JourneyPeer {
   setPriorSessionsResult(result: PriorSessions): void { this.priorSessionsResult = result; }
   setReportCheck(result: ReportCheck | null): void { this.reportCheck = result; }
   refuseAck(token: string): void { this.refusedAcks.add(token); }
+  setNextWorkerRow(overrides: Record<string, unknown>): void { this.nextWorkerRowOverrides = overrides; }
+  failNextWorkerGet(message: string): void { this.nextAgentGetError = message; }
   dropBridgeConnections(): void { for (const socket of this.bridges) socket.destroy(); }
 
   async pushClaim(claim: Claim): Promise<void> {
@@ -108,12 +112,21 @@ export class JourneyPeer {
           if (this.dropWaitHello) { this.dropWaitHello = false; socket.destroy(); return; }
         }
         this.reply(socket, request, { daemonVersion: "journey-peer", protocolVersion: PROTOCOL_VERSION, capabilities: [] }); return;
-      case "agents.get": this.reply(socket, request, { row: this.row(String(params.id ?? "pi-journey-director")), requests: [] }); return;
-      case "agents.list": this.reply(socket, request, []); return;
+      case "agents.get": {
+        if (this.nextAgentGetError !== undefined && this.workers.has(String(params.id))) {
+          const message = this.nextAgentGetError;
+          this.nextAgentGetError = undefined;
+          this.replyError(socket, request, -32000, message);
+        } else this.reply(socket, request, { row: this.row(String(params.id ?? "pi-journey-director")), requests: [] });
+        return;
+      }
+      case "agents.list": this.reply(socket, request, [...this.workers.values()]); return;
       case "director.create": this.reply(socket, request, { id: "peer-1", name: params.name }); return;
       case "director.priorSessions": this.reply(socket, request, this.priorSessionsResult); return;
       case "agents.spawn": {
-        const id = `worker-${++this.nextWorker}`, row = this.row(id, String(params.name ?? id), params.cwd);
+        const id = `worker-${++this.nextWorker}`;
+        const row = { ...this.row(id, String(params.name ?? id), params.cwd), ...this.nextWorkerRowOverrides };
+        this.nextWorkerRowOverrides = undefined;
         this.workers.set(id, row); this.reply(socket, request, { id, name: row.name }); return;
       }
       case "agents.resolve": {

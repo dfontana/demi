@@ -47,8 +47,8 @@ function registerOrdinaryLaunchTools(pi: ExtensionAPI, client: BridgeClient, dir
     name: "dispatch",
     label: "Dispatch",
     description:
-      "Start a Demi worker with immutable placement. Use an explicit repository cwd. Choose shared to work in your managed workspace, isolated for a new linked workspace, or join:<workspace_id> to join a workspace in your permitted project scope. For isolated dispatch, base is pinned to one JJ commit; supplying base alone implies isolated. Cross-repository work from a managed workspace requires isolated. Never provision a fallback checkout.",
-    promptSnippet: "Start a worker through Demi; it appears in the agent tree.",
+      "Request a Demi worker with immutable placement. A successful dispatch is accepted, not confirmation that the worker or workspace has started; check agents for queued, starting, workspace, or failed status. Use an explicit repository cwd. Choose shared to work in your managed workspace, isolated for a new linked workspace, or join:<workspace_id> to join a workspace in your permitted project scope. For isolated dispatch, base is pinned to one JJ commit; supplying base alone implies isolated. Cross-repository work from a managed workspace requires isolated. Never provision a fallback checkout.",
+    promptSnippet: "Dispatch a worker; acceptance is not startup confirmation. Check agents for its current state.",
     parameters: TypeBox.Object({
       task: TypeBox.String({ description: "The worker's task" }),
       name: TypeBox.Optional(TypeBox.String({ description: "Optional short agent name" })),
@@ -92,15 +92,15 @@ function registerOrdinaryLaunchTools(pi: ExtensionAPI, client: BridgeClient, dir
       try {
         const detail = await client.callWith(method.AGENTS_GET, { id: spawned.id }, { signal });
         return {
-          content: [{ type: "text", text: formatAgentRow(detail.row) }],
+          content: [{ type: "text", text: formatDispatchReceipt(detail.row) }],
           details: { id: spawned.id, name: spawned.name, row: detail.row },
         };
       } catch (error) {
         // The spawn receipt is known success. Do not report it as a failed
         // dispatch just because the best-effort row lookup failed.
         return {
-          content: [{ type: "text", text: `${spawned.name}: dispatched (id ${spawned.id}); row unavailable: ${describe(error)}` }],
-          details: { id: spawned.id, name: spawned.name },
+          content: [{ type: "text", text: `${spawned.name}: accepted (id ${spawned.id}); current status unavailable: ${describe(error)}. Check agents.` }],
+          details: { id: spawned.id, name: spawned.name, accepted: true, rowUnavailable: true },
         };
       }
     },
@@ -352,8 +352,8 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
     name: "remove",
     label: "Remove",
     description:
-      "Remove a settled agent from your subtree and delete its Demi logs. Stop it and remove its children first. Keep shared workspace membership separate from ownership: remove a joiner without forget_workspace; after folding the work of an independent descendant, remove its creator with forget_workspace to also delete the unused Demi workspace.",
-    promptSnippet: "Remove a stopped Demi agent, optionally forgetting its workspace.",
+      "Remove a settled agent from your subtree and delete its Demi logs. Stop it and remove its children first. Check the cleanup lead shown by agents; it may differ from the immediate parent. Use forget_workspace only for a creator after preserving needed work; remove a joiner without forget_workspace.",
+    promptSnippet: "Remove a stopped Demi agent; check recorded project-lead workspace context, not just the immediate parent.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),
       forget_workspace: TypeBox.Optional(
@@ -393,6 +393,19 @@ function registerArtifactTool(pi: ExtensionAPI, client: BridgeClient): void {
       return { content: [{ type: "text", text: summary.join("\n") }], details: result };
     },
   });
+}
+
+function starting(row: AgentRow): boolean {
+  return row.lifecycle.state === "starting" || (row.lifecycle.state === "running" && row.status === "starting");
+}
+
+function formatDispatchReceipt(row: AgentRow): string {
+  let progress = `accepted · ${lifecycle(row.lifecycle)}`;
+  if (starting(row)) progress = "accepted · starting";
+  else if (row.lifecycle.state === "running") progress = `started · ${row.status}`;
+  const fields = [`${row.name}: ${progress} (id ${row.id})`];
+  if (row.jjWorkspace) fields.push("workspace active");
+  return agentDetails(row, fields);
 }
 
 function formatRemoval(name: string, removed: RemoveResult): string {
@@ -471,17 +484,28 @@ function parseWorkspace(value?: string, base?: string): WorkspaceReq | undefined
 }
 
 export function formatAgentRow(row: AgentRow): string {
-  const fields = [
+  const state = lifecycle(row.lifecycle);
+  return agentDetails(row, [
     `${row.role === "director" ? "D " : ""}${row.name}`,
-    `${lifecycle(row.lifecycle)}/${row.status}`,
-  ];
+    row.lifecycle.state === "failed" ? state : `${state}/${row.status}`,
+  ]);
+}
+
+function agentDetails(row: AgentRow, fields: string[]): string {
   if (row.parentId) fields.push(`parent ${row.parentId}`);
   const usage = row.usage;
   const context = usage?.context?.percent;
   if (context != null) fields.push(`ctx ${context.toFixed(0)}%`);
   if (usage?.costUsd != null) fields.push(`$${usage.costUsd.toFixed(2)}`);
   if (row.jjWorkspace) fields.push(`jj ${row.jjWorkspace}@ in ${row.cwd}`);
-  else if (row.workspaceId) fields.push(`ws ${row.workspaceId}`);
+  else if (row.workspaceId) {
+    const pending = row.lifecycle.state === "queued" || starting(row);
+    fields.push(`workspace ${pending ? "pending" : "inactive"} (${row.workspaceId})`);
+  }
+  if (row.workspaceCreator === row.id && row.workspaceProjectLead && row.parentId
+    && (row.workspaceProjectLead !== row.parentId || row.lifecycle.state === "failed")) {
+    fields.push(`cleanup lead ${row.workspaceProjectLead}`);
+  }
   if (row.workspaceBase && row.workspaceCreator === row.id) fields.push(`base ${row.workspaceBase}`);
   if (row.workspaceStale) fields.push("stale");
   if (row.diffstat && row.diffstat.files > 0) {

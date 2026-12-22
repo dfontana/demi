@@ -6,6 +6,40 @@ use demi_protocol::agent::{Diffstat, RunStatus, SettledTurnSummary, StopReason};
 use demi_protocol::delivery::TurnStatus;
 
 #[test]
+fn overview_distinguishes_a_workspace_plan_from_an_active_checkout() {
+    let mut worker = row("worker");
+    worker.workspace_id = Some("planned-id".into());
+    worker.workspace_creator = Some(worker.id.clone());
+    worker.status = RunStatus::Starting;
+    for (state, label) in [
+        (Lifecycle::Queued, "ws:planned"),
+        (Lifecycle::Starting, "ws:pending"),
+        (Lifecycle::Running, "ws:pending"),
+        (
+            Lifecycle::Failed {
+                message: "add failed".into(),
+            },
+            "ws:inactive",
+        ),
+    ] {
+        worker.lifecycle = state;
+        assert_eq!(
+            super::super::workspace_header_label(&worker).as_deref(),
+            Some(label)
+        );
+    }
+    worker.jj_workspace = Some("demi-worker".into());
+    assert_eq!(
+        super::super::workspace_header_label(&worker).as_deref(),
+        Some("ws:demi-worker@")
+    );
+    assert_eq!(
+        super::super::chat_details::session_status(&worker),
+        "failed"
+    );
+}
+
+#[test]
 fn overview_chat_scope_and_identity_do_not_depend_on_placement_kind_or_handler() {
     for lightweight in [false, true] {
         for handler in [ProjectHandler::Director, ProjectHandler::Owner] {

@@ -576,7 +576,7 @@ fn assert_implementation(
     let child = id(row, "id");
     assert_eq!(row["parentId"], lead);
     assert_eq!(row["workspaceCreator"], child);
-    assert_eq!(row["workspaceProjectLead"], child);
+    assert_eq!(row["workspaceProjectLead"], lead);
     assert_eq!(row["projectAuthority"]["leadId"], lead);
     assert!(row["lightweightNameRevision"].is_null());
     assert!(row["workspaceId"].is_string());
@@ -1103,6 +1103,28 @@ fn verified_workspace_dispatch_keeps_results_inside_the_owner_held_branch() {
     let nested_row = owner.idle(&nested);
     assert_eq!(nested_row["parentId"], child);
     assert_eq!(nested_row["workspaceId"], child_row["workspaceId"]);
+    // The direct implementation is still the owner's exact review target,
+    // not the workspace-free lead, an agent client or a shared user.
+    let review = WORKSPACES_UNLANDED_REVIEW_TARGET;
+    world.jj(
+        &repo,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "revset-aliases.\"trunk()\"",
+            "main",
+        ],
+    );
+    fs::write(path.join("export.txt"), "implementation\n").unwrap();
+    world.jj(&path, &["util", "snapshot"]);
+    let target = owner.ok(review, json!({"id":child}));
+    assert_eq!(target["workspaceId"], child_row["workspaceId"]);
+    assert_eq!(target["base"], main);
+    assert_eq!(target["tip"], commit(&world, &path, "@"));
+    reject(&mut planner, review, json!({"id":child}));
+    reject(&mut owner, review, json!({"id":lead}));
+    reject(&mut owner, review, json!({"id":nested}));
     assert_eq!(planner.row(&nested)["id"], nested);
     assert!(planner.ok(AGENTS_RESULT, json!({"id":nested})).is_null());
     assert_eq!(

@@ -1271,7 +1271,8 @@ fn implementation_workspace_requires_explicit_child_navigation() {
     worker.workspace_id = Some("isolated".into());
     worker.jj_workspace = Some("isolated".into());
     worker.workspace_creator = Some(worker.id.clone());
-    worker.workspace_project_lead = Some(worker.id.clone());
+    worker.workspace_project_lead = Some(lead.clone());
+    worker.project_authority = app.desk_row_agent(&lead).unwrap().project_authority.clone();
     app.agents.push(worker);
     app.desk_open_chat(lead.clone());
     assert_eq!(app.key_workspace_target(), Some(lead.clone()));
@@ -1306,8 +1307,23 @@ fn implementation_workspace_requires_explicit_child_navigation() {
     // The same exact isolated child is the workspace target for any lead.
     let lead_row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
     lead_row.lightweight_name_revision = None;
-    assert_eq!(app.key_workspace_target(), Some(worker_id));
-    assert_eq!(app.key_project_target(), Some(lead));
+    assert_eq!(app.key_workspace_target(), Some(worker_id.clone()));
+    assert_eq!(app.key_project_target(), Some(lead.clone()));
+
+    // A managed lead's own isolated child is a disposable fork, not the
+    // project's original review/workspace target.
+    app.agents
+        .iter_mut()
+        .find(|r| r.id == lead)
+        .unwrap()
+        .workspace_id = Some("lead-ws".into());
+    assert_eq!(app.review_workspace(&worker_id), None);
+    assert_eq!(app.desk_implementation_target(), None);
+    // Already-recorded self-led implementations remain selectable.
+    let worker = app.agents.iter_mut().find(|r| r.id == worker_id).unwrap();
+    worker.workspace_project_lead = Some(worker_id.clone());
+    assert_eq!(app.review_workspace(&worker_id), Some("isolated".into()));
+    assert_eq!(app.desk_implementation_target(), Some(worker_id));
 }
 
 #[test]

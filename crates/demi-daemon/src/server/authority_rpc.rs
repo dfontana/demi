@@ -298,6 +298,18 @@ pub(super) fn visible_row(
     rec: &crate::registry::AgentRecord,
 ) -> crate::util::Result<demi_protocol::agent::AgentRow> {
     let mut row = d.reg.row(rec)?;
+    // A workspace can be joined from another tree or branch. Membership
+    // doesn't make the cleanup lead visible through the joiner's row.
+    if let Some(caller) = caller
+        && let Some(lead) = &row.workspace_project_lead
+        && row
+            .project_authority
+            .as_ref()
+            .is_none_or(|a| &a.lead_id != lead)
+        && visible_agent(d, Some(caller), lead).is_err()
+    {
+        row.workspace_project_lead = None;
+    }
     if let Some(caller) = caller
         && let Some(a) = &row.project_authority
         && !d.reg.accepts_private(caller, &a.lead_id)?

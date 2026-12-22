@@ -767,9 +767,19 @@ impl Registry {
                 "primary identity must be assigned to a parentless depth-zero director".into(),
             );
         }
-        self.with_tx(|tx| {
+        let conflict = self.with_tx(|tx| {
             if primary_director && Self::primary_director_on(tx)?.is_some() {
                 return Err("the primary director already exists".into());
+            }
+            // Check the exact unique key in the insertion transaction, before
+            // writing any workspace intent. Never resolve an ID prefix here.
+            if let Some(id) = tx
+                .query_row("SELECT id FROM agents WHERE name=?1", [&a.name], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+            {
+                return Ok(Some(AgentId(id)));
             }
             if let Some(workspace) = workspace {
                 Self::insert_workspace_on(tx, workspace)?;
@@ -792,8 +802,35 @@ impl Registry {
                     [&a.id.0],
                 )?;
             }
-            Ok(())
-        })
+            Ok(None)
+        })?;
+        if let Some(id) = conflict {
+            return Err(self.name_conflict(a, &id));
+        }
+        Ok(())
+    }
+
+    fn name_conflict(&self, requested: &AgentRecord, id: &AgentId) -> String {
+        // Release the transaction before taking the coordination lock. Apply
+        // the same tree and held-branch visibility as agents.get, and report
+        // only the state tag, never a potentially private failure payload.
+        let visible = || -> Result<Option<AgentRecord>> {
+            if let Some(caller) = &requested.parent_id
+                && (self.tree_root(caller)? != self.tree_root(id)?
+                    || !self.coordination.can_read(self, Some(caller), id)?)
+            {
+                return Ok(None);
+            }
+            Ok(self.agent(id)?.filter(|a| a.name == requested.name))
+        };
+        let name = &requested.name;
+        match visible() {
+            Ok(Some(existing)) => format!(
+                "agent name {name:?} is in use by {} ({}); inspect that agent or choose another name",
+                existing.id, existing.lifecycle
+            ),
+            _ => format!("agent name {name:?} is unavailable; choose another name"),
+        }
     }
 
     fn insert_admission_on(

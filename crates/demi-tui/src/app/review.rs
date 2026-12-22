@@ -1,18 +1,34 @@
+use demi_protocol::agent::AgentRow;
 use demi_protocol::ids::{AgentId, WorkspaceId};
 
 use super::message::Severity;
 use super::{App, Focus, HostAction, ReviewNotes, board::safe_inline};
 
+pub(super) fn original_implementation(row: &AgentRow, parent: Option<&AgentRow>) -> bool {
+    row.workspace_creator.as_ref() == Some(&row.id)
+        && demi_protocol::workspace::is_original_implementation(
+            &row.id,
+            row.workspace_project_lead.as_ref(),
+            parent.filter(|p| p.workspace_id.is_none()).map(|p| &p.id),
+            row.project_authority.as_ref(),
+        )
+}
+
 impl App {
     pub(super) fn review_workspace(&self, id: &AgentId) -> Option<WorkspaceId> {
         let forest = super::tree::row_forest(&self.agents);
         let row = &self.agents[forest.lookup(id).unique()?];
-        let is_original_lead = row.workspace_project_lead.as_ref() == Some(id)
-            || (row.role == demi_protocol::agent::Role::Worker
-                && row.parent_id.is_none()
-                && row.depth == 0
-                && row.workspace_project_lead.is_none());
-        (is_original_lead && row.workspace_creator.as_ref() == Some(id))
+        let parent = row
+            .parent_id
+            .as_ref()
+            .and_then(|id| forest.lookup(id).unique())
+            .map(|i| &self.agents[i]);
+        let unrooted = row.role == demi_protocol::agent::Role::Worker
+            && row.parent_id.is_none()
+            && row.depth == 0
+            && row.workspace_project_lead.is_none()
+            && row.workspace_creator.as_ref() == Some(id);
+        (original_implementation(row, parent) || unrooted)
             .then(|| row.workspace_id.clone())
             .flatten()
     }

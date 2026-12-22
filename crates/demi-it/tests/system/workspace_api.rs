@@ -605,6 +605,128 @@ fn invalid_base_is_refused_before_agent_or_workspace_intent_is_persisted() {
 }
 
 #[test]
+fn workspace_free_project_reaps_nested_failed_dispatches_and_reuses_the_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("bound");
+    // Fail only at add (after pinning) or at the subsequent admission
+    // snapshot. All other JJ operations, including deletion, are native.
+    let shim = world.path("jj");
+    fs::write(&shim, r#"#!/bin/sh
+PATH=${PATH#*:}
+case "$*" in
+  *"workspace add "*) if test -f "$HOME/bad-add"; then exec jj "$@" -r nonexistent_base; fi ;;
+  *"snapshot.auto-update-stale=true util snapshot"*) if test -f "$HOME/bad-snapshot"; then echo "fixture snapshot failure" >&2; exit 1; fi ;;
+esac
+exec jj "$@"
+"#).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    world.extra_env.push((
+        "PATH".into(),
+        format!(
+            "{}:{}",
+            world.path("").display(),
+            std::env::var("PATH").unwrap()
+        ),
+    ));
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let director = common::ensure_director(&mut owner);
+    world.expect_prompt("Plan", "Ready");
+    let project = owner.ok(
+        "project.create",
+        json!({
+            "directorId":director, "operationId":"01M9TH7A28JVDZ30P89K9R0021",
+            "text":"Plan", "repository":repo
+        }),
+    );
+    let lead_id = project["leadId"].as_str().unwrap();
+    owner.idle(lead_id);
+    let mut lead = world.agent_client(lead_id);
+    let middle = lead.id(
+        "agents.spawn",
+        json!({"role":"worker","cwd":repo,"workspace":{"kind":"shared"}}),
+    );
+    assert!(owner.idle(&middle)["workspaceId"].is_null());
+    let mut parent = world.agent_client(&middle);
+    let request = json!({"name":"nested","role":"worker","cwd":repo,"workspace":{"kind":"isolated","base":"main"}});
+    for (flag, reason, created) in [
+        ("bad-add", "nonexistent_base", false),
+        ("bad-snapshot", "fixture snapshot failure", true),
+    ] {
+        let flag = world.path(&format!("home/{flag}"));
+        fs::write(&flag, "").unwrap();
+        let id = parent.id("agents.spawn", request.clone());
+        let row = owner.until(&id, "fail during startup", |r| {
+            r["lifecycle"]["state"] == "failed"
+        });
+        fs::remove_file(flag).unwrap();
+        assert!(
+            row["lifecycle"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{row}"
+        );
+        assert_eq!(row["workspaceProjectLead"], lead_id);
+        assert_eq!(row["workspaceCreator"], id);
+        assert_eq!(row["jjWorkspace"].is_string(), created);
+        let path = Path::new(row["cwd"].as_str().unwrap());
+        assert_eq!(path.is_dir(), created);
+        assert!(!world.agent_dir(&id).join("launch.1.json").exists());
+        let remove = json!({"id":id, "workspace":"forget"});
+        let denied = parent.request("agents.remove", remove.clone()).unwrap_err();
+        assert!(
+            denied["message"]
+                .as_str()
+                .unwrap()
+                .contains("workspace's project lead")
+        );
+        let conflict = parent.request("agents.spawn", request.clone()).unwrap_err();
+        assert!(
+            conflict["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{id} (failed)"))
+        );
+        lead.ok("agents.remove", remove);
+        assert!(!path.exists());
+        assert_eq!(
+            sql(
+                &world,
+                &format!(
+                    "SELECT state FROM workspaces WHERE id='{}'",
+                    row["workspaceId"].as_str().unwrap()
+                )
+            ),
+            json!([["forgotten"]])
+        );
+    }
+    let retry = parent.id("agents.spawn", request);
+    let active = owner.idle(&retry);
+    assert_eq!(active["jjWorkspace"], "demi-nested");
+    assert_eq!(parent.row(&retry)["workspaceProjectLead"], lead_id);
+
+    // Explicit owner joins can cross trees. Joining does not grant the
+    // worker visibility of a project lead outside its tree.
+    let joined = owner.id(
+        "agents.spawn",
+        json!({
+            "role":"worker", "cwd":active["cwd"],
+            "workspace":{"kind":"join", "workspace_id":active["workspaceId"]}
+        }),
+    );
+    assert_eq!(owner.idle(&joined)["workspaceProjectLead"], lead_id);
+    let mut outsider = world.agent_client(&joined);
+    assert!(
+        outsider
+            .request("agents.get", json!({"id":lead_id}))
+            .is_err()
+    );
+    assert!(outsider.row(&joined)["workspaceProjectLead"].is_null());
+}
+
+#[test]
 fn restart_fails_unlaunched_creating_intents_and_preserves_unverified_leftovers() {
     let mut world = World::for_workspace_api();
     world.config("[limits]\nmax_running = 1\n");
@@ -2366,6 +2488,12 @@ fn director_can_reap_a_previously_registered_direct_lead_only_through_combined_r
     let mut lead_client = world.agent_client(&lead_id);
     let nested_id = spawn_isolated(&mut lead_client, "nested", &path);
     let unrelated_id = spawn_isolated(&mut owner, "unrelated", &repo);
+    assert_eq!(lead["workspaceProjectLead"], lead_id);
+    assert_eq!(owner.row(&nested_id)["workspaceProjectLead"], lead_id);
+    assert_eq!(
+        owner.row(&unrelated_id)["workspaceProjectLead"],
+        unrelated_id
+    );
     world.expect_case("worker", vec![held_task("joiner task")]);
     let joiner = director.id(
         "agents.spawn",
