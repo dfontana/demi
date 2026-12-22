@@ -295,10 +295,11 @@
       });
     }
 
+    const canAct = (event, button) => event.isTrusted && !busy && !button.disabled;
     const action = (label, fn) => {
       const b = element('button', label);
       b.type = 'button';
-      b.addEventListener('click', event => { if (event.isTrusted && !busy && !b.disabled) fn(); });
+      b.addEventListener('click', event => { if (canAct(event, b)) fn(); });
       return b;
     };
     const primaryAction = (label, fn) => {
@@ -821,7 +822,7 @@
       value.value = draft.request;
       value.setAttribute('aria-label', 'Comment');
       const result = feedback(message || (failure ? withDraftHelp(failure) : ''));
-      const save = primaryAction('Save', async () => {
+      async function saveComment() {
         const request = draft.request;
         if (!bounded(request, MAX_REQUEST) || !request.trim()) {
           result.textContent = `Enter a nonblank comment of at most ${MAX_REQUEST} characters.`;
@@ -840,6 +841,16 @@
           }
         }
         value.disabled = false;
+      }
+      const save = primaryAction('Save', saveComment);
+      save.setAttribute('aria-keyshortcuts', 'Meta+Enter');
+      save.title = 'Meta+Enter (⌘ on Mac, Super on Linux)';
+      value.addEventListener('keydown', event => {
+        if (!canAct(event, save) || document.activeElement !== value || event.defaultPrevented ||
+            event.isComposing || event.repeat || event.key !== 'Enter' || !event.metaKey ||
+            event.ctrlKey || event.altKey || event.shiftKey) return;
+        event.preventDefault();
+        saveComment();
       });
       value.addEventListener('input', () => { draft.request = value.value; warnOnClose(); });
       const cancel = action('Cancel', () => {

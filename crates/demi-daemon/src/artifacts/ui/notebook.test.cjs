@@ -366,6 +366,41 @@ test('Add has only Save and Cancel; Cancel dismisses and clears the editor mark 
   assert.equal(db.writes, 0);
 });
 
+test('only trusted, unconsumed Meta+Enter saves the current add or edit once', async () => {
+  const db = storage();
+  const s = shell(db);
+  s.notes.add(paragraph, s.add);
+  s.type('two\nlines');
+  const field = s.node('notebook-editor');
+  const save = s.findButton('Save');
+  assert.equal(save.attrs['aria-keyshortcuts'], 'Meta+Enter');
+  const chord = {key: 'Enter', metaKey: true};
+  for (const fields of [{metaKey: false}, {metaKey: false, ctrlKey: true}, {key: 'a'},
+    {ctrlKey: true}, {shiftKey: true}, {altKey: true}, {repeat: true}, {isComposing: true},
+    {isTrusted: false}, {defaultPrevented: true}]) {
+    const event = field.emit('keydown', {...chord, ...fields});
+    assert.equal(event.defaultPrevented, Boolean(fields.defaultPrevented));
+  }
+  save.disabled = true;
+  assert.ok(!field.emit('keydown', chord).defaultPrevented);
+  save.disabled = false;
+  assert.ok(field.emit('keydown', chord).defaultPrevented);
+  assert.ok(!field.emit('keydown', chord).defaultPrevented, 'busy');
+  await tick();
+  assert.equal(s.dialog(), undefined);
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].request, 'two\nlines');
+
+  s.open();
+  s.click('Edit #1');
+  s.type('edited');
+  assert.ok(!field.emit('keydown', chord).defaultPrevented, 'old editor');
+  assert.ok(s.node('notebook-editor').emit('keydown', chord).defaultPrevented);
+  await tick();
+  assert.equal(db.writes, 2);
+  assert.deepEqual(db.rows.get(NOTEBOOK).notes.map(n => n.request), ['edited']);
+  assert.match(s.text(), /Comment saved/);
+});
+
 test('edits and clear update committed records only and keep numbering across reload', async () => {
   const db = storage();
   const s = shell(db);
