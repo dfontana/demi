@@ -1,6 +1,16 @@
 # Project Desk design reference
 
-An offline, interactive reference for Demi v0.1.5. **v0.1.5 illustration** means a source-backed workflow with hand-edited terminal cells, sample data and abbreviated chrome, not a release capture or a promise about every layout. **Current working-tree illustration** identifies hand-edited examples of approved but unreleased behavior from this checkout; it is not a release capture or a claim about the shipped UI. **Historical** identifies preserved PTY comparisons and v0.1.1 controls that are no longer current, including Set aside and Set aside list; these records are read-only and never navigation or instructions for the current UI. **Design only** identifies proposals; their links compare ideas, not working keys. Use the [owner guide](../guide.md) for the installed app.
+An offline, interactive reference for Demi v0.1.6. **v0.1.6 illustration**
+means a source-backed workflow with hand-edited terminal cells, sample data
+and abbreviated chrome, not a release capture or a promise about every layout.
+**Current working-tree illustration** identifies hand-edited examples of
+approved but unreleased behavior from this checkout; it is not a release
+capture or a claim about the shipped UI. **Historical** identifies preserved
+PTY comparisons and v0.1.1 controls that are no longer current, including Set
+aside and Set aside list; these records are read-only and never navigation or
+instructions for the current UI. **Design only** identifies proposals; their
+links compare ideas, not working keys. Use the [owner guide](../guide.md)
+for the installed app.
 
 ## View it locally
 

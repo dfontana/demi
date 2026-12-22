@@ -71,6 +71,11 @@ At successful settlement, a direct project lead can contribute its latest report
 
 Tool use alone does not disqualify a report. Pi startup, extension status lines and saved extension data need not interrupt verification. A steer can count as part of the same run only if Demi verifies its consumption and a fresh answer follows. Queued work still pending, ambiguous input or a change of handler can prevent a report even when the chat looks complete.
 
+Pi 1.10 can automatically compact context before a prompt starts or between
+tool turns. After a successful threshold compaction at either point, Demi can
+still verify a fresh answer from the same run. It never reuses an answer from
+before compaction. Manual or failed compaction does not qualify.
+
 A compatible headless Pi bridge can ask for one formatting correction before settlement when the outcome is missing or invalid and the run is attributable. Pi 1.10 documents `agent_before_settle` as a last actionable hook that can add context and request a continuation, not veto settlement. Pi may suppress that continuation on abort, errors remain hard exits, and the correction cannot force a valid answer or prove the work correct. Older or unsupported Pi/bridge combinations and interactive Attach without the required evidence do not guess or run a post-settlement correction. If the Desk shows **Report missing**, inspect the exact lead chat and use ordinary Send for a fresh wrap-up; Demi does not wake, retry or replay the task. See the [architecture contract](architecture.md#project-reports-and-before-settle-limits).
 
 ## Starting fresh in General
@@ -142,7 +147,14 @@ A laptop tunnel does not serve a phone; the phone needs its own forwarding suppo
 
 ### Annotate an entry
 
-Enable **Comment mode**, select a target once to outline it and again to edit; keyboard users Tab to it and press Enter twice. To annotate part of a block, select text and choose **Comment on selection**. Check the quotation and **Save**; Esc or clicking outside discards the edit. **Comments** resumes a typed draft; turn Comment mode off to follow links. Older editions without a review rendition remain readable.
+Enable **Comment mode**, select a target once to outline it and again to edit;
+keyboard users Tab to it and press Enter twice. To annotate part of a block,
+select text and choose **Comment on selection**. Check the quotation and
+choose **Save**, or press `Meta+Enter` in the comment editor (⌘ on Mac,
+Super on Linux). This saves the comment locally without submitting the review.
+Esc or clicking outside discards the edit. **Comments** resumes a typed draft;
+turn Comment mode off to follow links. Older editions without a review
+rendition remain readable.
 
 A gray outline marks a verified saved target. Use **Comments** to read, copy or reveal; unmatched labels stay plain text and Demi does not substitute a similar target. Drafts are local to the browser origin, including port. After republishing, reload and reattach earlier comments to current targets; a recreated key starts a new set. Copy drafts before clearing browser data.
 
@@ -197,7 +209,12 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 
 Upgrade the daemon, CLI/TUI and embedded Pi bridge as a matching runtime. A client-only update does not replace a running daemon or a bridge already loaded by Pi. Restart the daemon before using session actions such as `/model`, `/thinking`, `/compact`, Copy or Export. An older daemon can accept the connection without enforcing the new checks that the conversation is still the one you selected. Back up before a state transition, keep durable state separate from disposable caches, and never edit a registry version marker or strip its ledger rows to make an older binary start.
 
-**Upgrading to v0.1.5:** Let active work finish, restart the daemon and relaunch Pi writers with the matching bridge. The [project report](#project-reports) fixes apply to new runs only. Updates keeps existing cutoffs and does not backfill earlier replies. There is no new registry version since v0.1.4.
+**Upgrading to v0.1.6:** Let active work finish, restart the daemon and
+relaunch Pi writers with the matching bridge. The [project report](#project-reports)
+fixes apply to new runs only. Updates keeps existing cutoffs and does not
+backfill earlier replies. The [workspace cleanup](#remove-an-agent-or-workspace)
+change applies only to new isolated placements. Existing assignments stay
+the same. There is no new registry version since v0.1.4.
 
 **Coming from before v0.1.4?** Private Attach history protection is not retroactive. A session that finished Attach before v0.1.4 may have no record of its audience. Keep the project owner-held if that history must remain private. Use a separate clean project for shared work rather than handing back that conversation.
 
@@ -261,8 +278,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.5 -r main@origin
-   jj git push --remote origin --tag v0.1.5
+   jj tag set v0.1.6 -r main@origin
+   jj git push --remote origin --tag v0.1.6
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -272,7 +289,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-unknown-linux-gnu.tar.gz`
    - `demi-aarch64-apple-darwin.tar.gz`
 
-   Smoke-test that public version, e.g. `mise exec github:dfontana/demi@0.1.5 -- demi --version` → `demi 0.1.5`.
+   Smoke-test that public version, e.g.
+   `mise exec github:dfontana/demi@0.1.6 -- demi --version` → `demi 0.1.6`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 

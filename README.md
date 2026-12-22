@@ -4,7 +4,10 @@
 
 ## Install and start
 
-**Upgrading to v0.1.5?** Read [Upgrade and rollback](docs/guide.md#upgrade-and-rollback) before switching. Back up before using live handoffs or owner-held Attach: older daemons cannot open Registry 9.
+**Upgrading to v0.1.6?** Read
+[Upgrade and rollback](docs/guide.md#upgrade-and-rollback) before switching.
+Back up before using live handoffs or owner-held Attach: older daemons cannot
+open Registry 9.
 
 Put Pi on `PATH`, along with [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach.
 
@@ -97,6 +100,9 @@ Desk work cues describe current lifecycle, branch or input state separately from
 - **Issues** (`Space l`) holds local diagnostics, notices cut short in the banner, and **Check** reminders for unconfirmed operations. Dismissing one doesn't check, undo or retry anything. Connection status is separate.
 
 **Quiet** keeps the routine tool and thinking output out of chat. In General, compact project progress and verified project-origin discussion exchanges rely on verified sources; mixed or unverified conversation remains visible. `Space v` switches to **All** for the source transcript in order. Use `,` / `.` to move the previous or next selectable block heading to the top of the transcript pane, including short final links; alignment follows reflow and older pages. Manual scrolling and `Space c l` (**Jump to latest**) stay separate. Enter collapses or expands a block, or click its arrow: `▾` is expanded and `▸` is collapsed. If the selected reply heading is underlined, Enter checks its fold state first. A second deliberate action changes the fold after confirmation. Browsing and folding never acknowledge Updates. Use `i` to write.
+
+In the transcript, matching colors help you follow a sender across messages
+and results. Colors repeat, so check the sender’s name and ID when it matters.
 
 When an agent reads an image, Quiet shows a compact result with the path and image size. Select it and press Enter, or click its heading, to preview it. All shows a small thumbnail while the read is collapsed; expand it to see the result details. Without terminal graphics, both views use an image label instead.
 
