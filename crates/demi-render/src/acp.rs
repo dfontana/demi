@@ -143,9 +143,14 @@ fn body(u: &SessionUpdate) -> ItemBody {
                     // Dispatch shares this role annotation but is plain text.
                     // Only one complete daemon-shaped envelope gets a sender
                     // display label. Neither origin nor syntax proves who sent it.
-                    if let Some((name, markdown)) = demi_protocol::envelope::parse_agent_message(&t)
+                    if let Some((sender, name, markdown)) =
+                        demi_protocol::envelope::parse_agent_message_with_id(&t)
                     {
-                        return ItemBody::AgentMail { name, markdown };
+                        return ItemBody::AgentMail {
+                            sender,
+                            name,
+                            markdown,
+                        };
                     }
                 }
                 None | Some(Origin::Demi | Origin::Harness)

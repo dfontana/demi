@@ -1158,7 +1158,21 @@ impl App {
         };
         let buffer = std::mem::take(buffer);
         self.transcript.previous_max = 0;
-        self.transcript.view = TranscriptView::default();
+        // Restore this conversation's colors before the first layout. A
+        // repeat refresh before paint can have a live view but no saved
+        // viewport; switching agents or generations already clears the view.
+        let colors = self
+            .transcript
+            .agent
+            .as_ref()
+            .and_then(|id| {
+                self.transcript_context
+                    .get(&(id.clone(), self.chat.all_activity))
+            })
+            .map_or(self.transcript.view.sender_colors(), |context| {
+                &context.sender_colors
+            });
+        self.transcript.view = TranscriptView::with_sender_colors(colors);
         self.transcript.view.graphics = self.transcript.kitty;
         self.transcript.restore_follow_bottom = None;
         self.transcript.model = Transcript::from_entries(page.transcript.entries);

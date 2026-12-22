@@ -157,6 +157,12 @@ pub fn format_agent_message(name: &str, id: &AgentId, text: &str) -> String {
 /// a fragment. This recognizes the format, not the author: a dispatch task
 /// (or other input) can contain the very same bytes.
 pub fn parse_agent_message(text: &str) -> Option<(String, String)> {
+    parse_agent_message_with_id(text).map(|(_, name, markdown)| (name, markdown))
+}
+
+/// Decode one complete [`format_agent_message`] envelope, retaining its
+/// display-only sender ID. Neither the ID nor envelope syntax proves identity.
+pub fn parse_agent_message_with_id(text: &str) -> Option<(AgentId, String, String)> {
     let rest = text.strip_prefix(&format!("<{MESSAGE} from=\""))?;
     let (encoded_name, rest) = rest.split_once("\" id=\"")?;
     let (encoded_id, rest) = rest.split_once("\">\n")?;
@@ -171,6 +177,7 @@ pub fn parse_agent_message(text: &str) -> Option<(String, String)> {
         return None;
     }
     Some((
+        AgentId(id),
         name,
         body.replace(&format!("<\\/{MESSAGE}"), &format!("</{MESSAGE}")),
     ))
@@ -367,6 +374,10 @@ mod tests {
             parse_agent_message(&valid),
             Some(("A & \"B\"".into(), "body".into()))
         );
+        assert_eq!(
+            parse_agent_message_with_id(&valid),
+            Some((AgentId("ID".into()), "A & \"B\"".into(), "body".into()))
+        );
         for invalid in [
             valid.replace(" id=\"ID\"", ""),
             valid.replace(" id=\"ID\"", " id=\"ID\" id=\"other\""),
@@ -379,6 +390,7 @@ mod tests {
             valid.replace("body", "bad </agent-message> body"),
         ] {
             assert_eq!(parse_agent_message(&invalid), None, "{invalid}");
+            assert_eq!(parse_agent_message_with_id(&invalid), None, "{invalid}");
         }
     }
 

@@ -1,5 +1,6 @@
 use super::*;
 use crossterm::event::MouseButton::Left;
+use demi_protocol::ids::AgentId;
 use demi_render::model::{Item, ItemBody, Tool, ToolKind, ToolOut, ToolStatus};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -266,6 +267,7 @@ fn correspondence_drag_copies_wrapped_markdown_without_heading_or_rail() {
     let display =
         "A first line for reading and copying from the terminal.\n\nSecond paragraph (#sample)";
     let (mut app, clipboard) = fixture(ItemBody::AgentMail {
+        sender: AgentId("agent-display-id".into()),
         name: "A wide sender name that wraps across the transcript".into(),
         markdown: prose.into(),
     });

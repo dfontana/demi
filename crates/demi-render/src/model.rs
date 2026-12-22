@@ -1,5 +1,6 @@
 //! What the renderer draws: a trimmed view of the transcript. `acp.rs`
 //! builds these from normalized ACP entries.
+use demi_protocol::ids::AgentId;
 use std::path::PathBuf;
 
 /// An image block from the transcript.
@@ -63,8 +64,9 @@ pub enum ItemBody {
     /// row each; expands like a tool. A display label isn't receipt evidence.
     Mail(String),
     /// One intact message-shaped input with agent or director origin. The
-    /// envelope's display name does not attest the individual sender.
+    /// envelope's name and ID are display-only and do not attest the sender.
     AgentMail {
+        sender: AgentId,
         name: String,
         markdown: String,
     },

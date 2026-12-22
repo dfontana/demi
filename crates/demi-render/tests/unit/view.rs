@@ -1011,13 +1011,12 @@ fn general_projects_typed_attribution_with_distinct_child_and_direct_rails_and_c
     assert!(!text.contains("**") && !text.contains('\u{1b}'));
     let foam = Some(Color::Rgb(86, 148, 159));
     let love = Some(Color::Rgb(180, 99, 122));
-    let gray = Some(Color::Indexed(248));
     assert_eq!(rail(&v, 0), foam);
-    assert_eq!(rail(&v, 1), gray);
-    assert_eq!(rail(&v, 2), love);
-    assert_eq!(rail(&v, 3), gray);
+    assert_eq!(rail(&v, 1), love);
+    assert_eq!(rail(&v, 2), foam);
+    assert_eq!(rail(&v, 3), love);
     assert_eq!(rail(&v, 4), foam);
-    assert_eq!(rail(&v, 5), gray);
+    assert_eq!(rail(&v, 5), love);
     let src = extent(&v, 0);
     let label = &rows[src.start];
     assert_eq!(label.spans[1].style.fg, foam);
@@ -1216,7 +1215,7 @@ fn general_keeps_mail_not_generic_machinery_and_preserves_raw_inspection() {
             && !quiet.contains("generic output")
     );
     assert_eq!(rail(&v, 3), Some(Color::Rgb(86, 148, 159)));
-    assert_eq!(rail(&v, 4), Some(Color::Indexed(248)));
+    assert_eq!(rail(&v, 4), Some(Color::Rgb(180, 99, 122)));
     assert_eq!(v.hit(extent(&v, 3).start), Some(Hit::Item(3)));
     assert!(!v.click(extent(&v, 7).start)); // Unknown-origin agent-message stays literal.
     for id in [6, 8, 9] {
@@ -1273,11 +1272,12 @@ fn reply_matches_exact_earlier_live_source_or_stays_neutral_without_history() {
     let mut v = TranscriptView::from_entries(&entries);
     general(&mut v, "Demi", "Atlas", false);
     let rows = v.snapshot_lines(60);
-    assert_eq!(rail(&v, 0), Some(Color::Indexed(248)));
+    let parent = rail(&v, 0);
+    let child = rail(&v, 1);
+    assert!(parent.is_some() && child.is_some() && parent != child);
     assert!(!rows[extent(&v, 0).start].to_string().contains(" · re "));
-    assert_eq!(rail(&v, 1), Some(Color::Rgb(86, 148, 159)));
-    assert_eq!(rail(&v, 2), Some(Color::Indexed(248)));
-    assert_eq!(rail(&v, 3), Some(Color::Indexed(248)));
+    assert_eq!(rail(&v, 2), parent);
+    assert_eq!(rail(&v, 3), parent);
     assert!(
         rows[extent(&v, 3).start]
             .to_string()
@@ -1300,8 +1300,8 @@ fn reply_matches_exact_earlier_live_source_or_stays_neutral_without_history() {
     replaced[1] = msg(true, "u1", "Legacy now", DemiMeta::default());
     v.sync_entries(&replaced, &HashSet::from([1]));
     v.prepare(60);
-    assert_ne!(rail(&v, 1), Some(Color::Rgb(86, 148, 159)));
-    assert_eq!(rail(&v, 2), Some(Color::Indexed(248)));
+    assert_ne!(rail(&v, 1), child);
+    assert_eq!(rail(&v, 2), parent);
 
     replaced[1] = msg(
         true,
@@ -1318,7 +1318,7 @@ fn reply_matches_exact_earlier_live_source_or_stays_neutral_without_history() {
     );
     v.sync_entries(&replaced, &HashSet::from([1]));
     let rows = v.snapshot_lines(60);
-    assert_eq!(rail(&v, 2), Some(Color::Indexed(248)));
+    assert_eq!(rail(&v, 2), parent);
     assert!(!rows[extent(&v, 2).start].to_string().contains(" · re "));
     v.general_scope(None);
     assert!(!plain(&v.snapshot_lines(60)).join("\n").contains(" · re "));
@@ -1344,7 +1344,7 @@ fn duplicate_sources_leave_one_native_reply_and_no_false_group() {
     assert_eq!(text.matches("First matching body").count(), 1);
     assert_eq!(text.matches("Other matching body").count(), 1);
     assert!(!text.contains("Demi · re"));
-    assert_eq!(rail(&v, 1), Some(Color::Indexed(248)));
+    assert_eq!(rail(&v, 1), Some(Color::Rgb(180, 99, 122)));
 }
 
 #[test]
@@ -1362,7 +1362,7 @@ fn empty_or_control_only_general_names_have_safe_fallbacks_after_rename() {
     assert!(text.contains("│ Demi · re Project lead\n│ Reply"));
     assert!(!text.contains("Old Atlas") && !text.contains(['\u{1b}', '\u{202e}', '\u{2028}']));
     assert_eq!(rail(&v, 0), Some(Color::Rgb(86, 148, 159)));
-    assert_eq!(rail(&v, 1), Some(Color::Indexed(248)));
+    assert_eq!(rail(&v, 1), Some(Color::Rgb(180, 99, 122)));
     general(&mut v, "Plan\u{061c}ning", "At\u{200f}las", false);
     assert!(
         plain(&v.snapshot_lines(60))
@@ -1569,9 +1569,9 @@ fn only_real_replies_get_rails_with_exact_marker_columns_in_either_view() {
                 "{text}"
             );
             for (id, fg) in [
-                (0, Color::Indexed(248)),
-                (1, Color::Rgb(86, 148, 159)),
-                (2, Color::Indexed(248)),
+                (0, Color::Rgb(86, 148, 159)),
+                (1, Color::Rgb(180, 99, 122)),
+                (2, Color::Rgb(86, 148, 159)),
             ] {
                 let rows = extent(&v, id);
                 assert_eq!(rows.len() == 1, seen);
@@ -1686,6 +1686,87 @@ fn typed_and_older_prompts_ignore_stale_fold_data_in_either_view() {
             [(0, extent(&v, 0).start, 2..3)]
         );
     }
+}
+
+#[test]
+fn correspondence_colors_follow_sender_ids_through_folds_renames_and_older_pages() {
+    let mail = |id, sender: &str, label, origin| {
+        let text =
+            demi_protocol::envelope::format_agent_message(label, &sender.into(), "A **note**.");
+        msg(
+            true,
+            id,
+            &text,
+            DemiMeta {
+                origin: Some(origin),
+                ..Default::default()
+            },
+        )
+    };
+    let entries = [
+        mail("u1", "lead", "Old Name", Origin::Agent),
+        mail("u2", "upstream", "Director", Origin::Director),
+        mail("u3", "other", "Old Name", Origin::Agent),
+        mail("u4", "fourth", "Fourth", Origin::Agent),
+        // Only typed provenance supplies the sender here, not a name or ID in the body.
+        tool(
+            "wait",
+            &result_text("A result.").replace("id=\"lead\"", "id=\"other\""),
+            true,
+        ),
+        source("push", "A later result."),
+        reply("a", "push", "Own response."),
+        mail("u5", "lead", "New Name", Origin::Agent),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    let colors = |v: &TranscriptView, offset| {
+        std::array::from_fn::<_, 8, _>(|i| {
+            let id = i as ItemId + offset;
+            let range = extent(v, id);
+            let start = v.chat_heading_row(id).unwrap_or(range.start);
+            let rows = v.lines(start, range.end - start);
+            let color = rows[0].spans[0].style.fg.unwrap();
+            assert!(matches!(color, Color::Rgb(..)));
+            assert!(rows[0].spans.iter().skip(1).any(|s| {
+                s.style.fg == Some(color) && s.style.add_modifier.contains(Modifier::BOLD)
+            }));
+            assert!(rows.iter().all(|row| row.spans[0].style.fg == Some(color)));
+            color
+        })
+    };
+    general(&mut v, "Parent", "New Name", false);
+    v.set_chat_blocks([(4, false), (5, false), (6, false)].into());
+    let rows = v.snapshot_lines(80);
+    let expected = colors(&v, 0);
+    assert_eq!(expected.into_iter().collect::<HashSet<_>>().len(), 5);
+    for i in [4, 5, 7] {
+        assert_eq!(expected[i], expected[0]);
+    }
+    let body = &rows[extent(&v, 0).start + 1];
+    assert!(body.spans.iter().skip(1).all(|s| s.style.fg.is_none()));
+    v.toggle(0);
+    for all in [true, false] {
+        general(&mut v, "Renamed parent", "Renamed child", all);
+        let rows = v.snapshot_lines(24);
+        assert_eq!(colors(&v, 0), expected);
+        assert_eq!(v.local_message_fold(0), Some(true));
+        assert_eq!(v.local_message_fold(7), Some(false));
+        if all {
+            assert!(rows[extent(&v, 4).start].to_string().contains("wait"));
+            assert_eq!(v.chat_heading_row(4), Some(extent(&v, 4).start + 1));
+        }
+    }
+    let mut older = vec![mail("older", "older", "Another", Origin::Agent)];
+    older.extend(entries);
+    v.reset_entries(&older);
+    v.general_scope(Some((&lane().root_id, "Parent", HashMap::new(), false)));
+    v.set_chat_blocks([(5, true), (6, true), (7, true)].into());
+    assert!(
+        plain(&v.snapshot_lines(80))
+            .join("\n")
+            .contains("Child lead")
+    );
+    assert_eq!(colors(&v, 1), expected);
 }
 
 #[test]
@@ -1871,6 +1952,9 @@ fn indexed_reply_fallbacks_append_in_quiet_keep_ids_and_never_prove_body_visibil
     let drawn = plain(&v.snapshot_lines(80)).join("\n");
     assert!(drawn.contains("▾ Atlas"), "{drawn}");
     assert!(drawn.contains("▾ Atlas · turn 7"), "{drawn}");
+    // The selected agent's indexed fallback doesn't borrow color from a matching name.
+    assert_eq!(rail(&v, fallback_id), Some(Color::Rgb(180, 99, 122)));
+    assert_ne!(rail(&v, fallback_id), rail(&v, 0));
     assert!(
         drawn.contains("Rich reply unavailable · indexed excerpt"),
         "{drawn}"

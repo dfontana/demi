@@ -16,11 +16,36 @@ use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-// Rosé Pine Dawn Foam and Love have useful contrast on light and dark panes.
-const FOAM: Style = Style::new().fg(Color::Rgb(86, 148, 159));
-const LOVE: Style = Style::new().fg(Color::Rgb(180, 99, 122));
-/// A neutral gray on either light or dark themes, not a theme's ANSI gray slot.
-pub(crate) const DIRECT_RAIL: Style = Style::new().fg(Color::Indexed(248));
+// Start with Rosé Pine Dawn Foam and Love. Keep the additional hues mid-tone
+// for light and dark panes. Names remain essential once the palette repeats.
+const SENDERS: [Color; 7] = [
+    Color::Rgb(86, 148, 159),
+    Color::Rgb(180, 99, 122),
+    Color::Rgb(135, 108, 191),
+    Color::Rgb(184, 122, 42),
+    Color::Rgb(87, 145, 87),
+    Color::Rgb(85, 125, 192),
+    Color::Rgb(192, 105, 72),
+];
+
+/// Display only. Allocate in transcript order, not by row, name or hash.
+/// Keep existing assignments when an older page is prepended.
+#[derive(Clone, Default)]
+pub struct SenderColors(HashMap<AgentId, Style>);
+
+impl SenderColors {
+    pub(crate) fn style(&mut self, sender: &AgentId) -> Style {
+        if let Some(&style) = self.0.get(sender) {
+            return style;
+        }
+        if !ChatBlockKey::valid_transcript_id(&sender.0) {
+            return Style::new().fg(Color::Indexed(248));
+        }
+        let style = Style::new().fg(SENDERS[self.0.len() % SENDERS.len()]);
+        self.0.insert(sender.clone(), style);
+        style
+    }
+}
 
 #[derive(PartialEq)]
 pub(crate) struct Scope {
@@ -107,6 +132,7 @@ pub(crate) enum Projection {
     /// A message authored by the selected agent, with or without an attributed child source.
     Agent {
         label: String,
+        rail: Style,
     },
     Link {
         label: String,
@@ -242,40 +268,15 @@ impl SourceIndex {
 }
 
 pub(crate) struct Groups<'a> {
-    rails: HashMap<ItemId, Style>,
-    index: &'a SourceIndex,
-    activities: &'a HashMap<ItemId, Activity>,
-    coordination_labels: &'a HashMap<AgentId, String>,
+    pub index: &'a SourceIndex,
+    pub activities: &'a HashMap<ItemId, Activity>,
+    pub coordination_labels: &'a HashMap<AgentId, String>,
 }
 
-impl<'a> Groups<'a> {
-    pub fn new(
-        scope: Option<&Scope>,
-        items: impl Iterator<Item = ItemId>,
-        index: &'a SourceIndex,
-        activities: &'a HashMap<ItemId, Activity>,
-        coordination_labels: &'a HashMap<AgentId, String>,
-    ) -> Self {
-        let mut groups = Self {
-            rails: HashMap::new(),
-            index,
-            activities,
-            coordination_labels,
-        };
-        if let Some(scope) = scope {
-            let mut next = FOAM;
-            for id in items {
-                if index.source(&scope.root, id, activities.get(&id)).is_some() {
-                    groups.rails.insert(id, next);
-                    next = if next == FOAM { LOVE } else { FOAM };
-                }
-            }
-        }
-        groups
-    }
-
+impl Groups<'_> {
     pub fn project(
         &self,
+        colors: &mut SenderColors,
         scope: Option<&Scope>,
         id: ItemId,
         activity: Option<&Activity>,
@@ -329,26 +330,27 @@ impl<'a> Groups<'a> {
             };
         }
         match activity {
-            Activity::Source { project, .. } => match (self.rails.get(&id), project) {
-                (Some(_), Some(project))
-                    if conversation && !scope.raw && scope.leads.contains_key(&project.lead_id) =>
-                {
-                    Projection::Link {
+            Activity::Source { .. } => {
+                let Some((_, project)) = self.index.source(&scope.root, id, Some(activity)) else {
+                    return Projection::Native;
+                };
+                let rail = colors.style(&project.lead_id);
+                if conversation && !scope.raw && scope.leads.contains_key(&project.lead_id) {
+                    return Projection::Link {
                         // Verified correspondence is not evidence of a finished report.
                         label: format!("Enter Lead · {}", scope.child_label(&project.lead_id)),
                         target: GeneralLink::Lead {
                             director: scope.root.clone(),
                             lead: project.lead_id.clone(),
                         },
-                    }
+                    };
                 }
-                (Some(&rail), Some(project)) => Projection::Source {
+                Projection::Source {
                     label: scope.child_label(&project.lead_id),
                     rail,
                     raw: scope.raw,
-                },
-                _ => Projection::Native,
-            },
+                }
+            }
             Activity::Agent { reply, .. } => {
                 // A project-origin witness does not say whether the director's
                 // answer contains a decision, risk, or response to a real owner.
@@ -359,7 +361,10 @@ impl<'a> Groups<'a> {
                 {
                     label = format!("{label} · re {}", scope.child_label(&ctx.project.lead_id));
                 }
-                Projection::Agent { label }
+                Projection::Agent {
+                    label,
+                    rail: colors.style(&scope.root),
+                }
             }
         }
     }
@@ -480,7 +485,6 @@ fn fold_heading(label: &str, collapsed: bool, style: Style) -> Line<'static> {
 /// sources, and incoming correspondence. Folded bodies aren't rendered at all.
 fn message_rows(
     label: &str,
-    label_style: Style,
     rail: Style,
     width: usize,
     collapsed: Option<bool>,
@@ -490,11 +494,8 @@ fn message_rows(
     let indent = rail_indent(width);
     let inner = width - indent;
     let heading = match collapsed.filter(|_| show_marker) {
-        Some(collapsed) => fold_heading(label, collapsed, label_style),
-        None => Line::from(Span::styled(
-            label.to_owned(),
-            theme::STRONG.patch(label_style),
-        )),
+        Some(collapsed) => fold_heading(label, collapsed, rail),
+        None => Line::from(Span::styled(label.to_owned(), theme::STRONG.patch(rail))),
     };
     let mut rows = wrap_rows(heading, inner);
     for row in &mut rows {
@@ -512,6 +513,7 @@ fn message_rows(
 pub(crate) fn agent_mail_rows(
     name: &str,
     markdown: &str,
+    rail: Style,
     width: usize,
     collapsed: bool,
     show_marker: bool,
@@ -520,8 +522,7 @@ pub(crate) fn agent_mail_rows(
     let label = format!("{} · message", display_name(name, "Agent"));
     message_rows(
         &label,
-        theme::MUTED,
-        DIRECT_RAIL,
+        rail,
         width,
         Some(collapsed),
         show_marker,
@@ -540,9 +541,10 @@ pub(crate) fn rows(
     mut gfx: Option<&mut Gfx<'_>>,
 ) -> RenderedRows {
     let collapsed = chat_state.map(|state| state.unwrap_or(false));
-    let (label, style) = match projection {
-        Projection::Source { label, rail, .. } => (label, *rail),
-        Projection::Agent { label } => (label, DIRECT_RAIL),
+    let (label, sender_style) = match projection {
+        Projection::Source { label, rail, .. } | Projection::Agent { label, rail } => {
+            (label, *rail)
+        }
         Projection::Link { label, .. } => {
             let mut row = Row::from(crate::wrap::truncate(
                 Line::from(Span::styled(label.clone(), theme::ACCENT)),
@@ -561,11 +563,6 @@ pub(crate) fn rows(
         }
         Projection::Native | Projection::LinkedReply => unreachable!("not a correspondence row"),
     };
-    let label_style = if matches!(projection, Projection::Agent { .. }) {
-        theme::MUTED
-    } else {
-        style
-    };
     let all_wait = match (projection, body) {
         (Projection::Source { raw: true, .. }, ItemBody::Tool(tool)) => Some(tool),
         _ => None,
@@ -577,8 +574,7 @@ pub(crate) fn rows(
     };
     let mut rendered = message_rows(
         &label,
-        label_style,
-        style,
+        sender_style,
         width,
         collapsed,
         true,

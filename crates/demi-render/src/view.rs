@@ -3,7 +3,7 @@
 use crate::graphics::{Gfx, Kitty, Placement};
 use crate::model::{Item, ItemBody, ItemId, Level};
 use crate::project::{self, Activity, Groups, Projection, Scope, SourceIndex};
-pub use crate::project::{GeneralLink, fold_marker};
+pub use crate::project::{GeneralLink, SenderColors, fold_marker};
 use crate::selection::{CopyRow, Row, selected_text_from};
 use crate::theme;
 use crate::wrap::{truncate, wrap_rows, wrap_rows_indent};
@@ -99,7 +99,7 @@ struct Key {
     report: Option<ReportOutcome>,
     graphics: Option<Kitty>,
     projection: Projection,
-    direct_excerpt: bool,
+    excerpt_rail: Option<Style>,
     quiet: bool,
 }
 
@@ -151,6 +151,8 @@ pub struct TranscriptView {
     // Typed projection evidence stays beside stable transcript item IDs.
     project_activity: HashMap<ItemId, Activity>,
     project_sources: SourceIndex,
+    // Unlike positional item IDs, sender colors survive reset_entries on a history prepend.
+    sender_colors: SenderColors,
     topic_links: HashMap<ChatBlockKey, ChatTopicLinkV2>,
     general: Option<Scope>,
     director_conversation: bool,
@@ -268,22 +270,24 @@ fn indicator_columns(
 fn render_item(
     item: &Item,
     width: usize,
-    expanded: bool,
-    chat_state: Option<Option<bool>>,
-    quiet: bool,
+    key: &Key,
     gfx: Option<&mut Gfx<'_>>,
 ) -> project::RenderedRows {
+    let expanded = key.expanded;
+    let chat_state = key.chat_seen;
     let seen = chat_state.map(|state| state.unwrap_or(false));
     let heading = if let ItemBody::IndexedExcerpt { label, .. } = &item.body {
         let label = seen.map_or_else(
             || format!("{label} "),
             |folded| format!("{} {label} ", fold_marker(folded)),
         );
-        let style = theme::MUTED;
-        let mut heading = Line::styled(label, style);
+        let style = key
+            .excerpt_rail
+            .map_or(theme::MUTED, |rail| theme::STRONG.patch(rail));
+        let mut heading = Line::from(Span::styled(label, style));
         heading.spans.push(Span::styled(
             "━".repeat(width.saturating_sub(heading.width())),
-            style,
+            theme::MUTED,
         ));
         Some(Row::image(truncate(heading, width)))
     } else {
@@ -347,7 +351,7 @@ fn render_item(
         }
         ItemBody::Tool(tool) => {
             let rows = if crate::tool::image_read(tool).is_some() {
-                crate::tool::image_read_rows(tool, inner, expanded, quiet, gfx)
+                crate::tool::image_read_rows(tool, inner, expanded, key.quiet, gfx)
             } else {
                 crate::tool::tool_rows(tool, inner, expanded, gfx)
             };
@@ -395,6 +399,19 @@ impl TranscriptView {
         Self {
             items,
             ..Default::default()
+        }
+    }
+
+    /// Save the presentation-only assignments with this conversation's viewport.
+    pub fn sender_colors(&self) -> &SenderColors {
+        &self.sender_colors
+    }
+
+    /// Start a fresh layout of the same conversation, possibly on a different page.
+    pub fn with_sender_colors(colors: &SenderColors) -> Self {
+        Self {
+            sender_colors: colors.clone(),
+            ..Self::default()
         }
     }
 
@@ -661,13 +678,11 @@ impl TranscriptView {
         if width == 0 {
             return;
         }
-        let groups = Groups::new(
-            scope,
-            self.items.iter().map(|item| item.id),
-            &self.project_sources,
-            &self.project_activity,
-            &self.coordination_labels,
-        );
+        let groups = Groups {
+            index: &self.project_sources,
+            activities: &self.project_activity,
+            coordination_labels: &self.coordination_labels,
+        };
         let mut previous = None;
         let mut after_prompt = false;
         let mut end = 0;
@@ -675,6 +690,7 @@ impl TranscriptView {
         for item in items {
             let activity = self.project_activity.get(&item.id);
             let projection = groups.project(
+                &mut self.sender_colors,
                 scope,
                 item.id,
                 activity,
@@ -734,7 +750,9 @@ impl TranscriptView {
                     .filter(|_| quiet),
                 graphics: self.graphics,
                 projection,
-                direct_excerpt: scope.is_some() && excerpt,
+                excerpt_rail: scope
+                    .filter(|_| excerpt)
+                    .map(|s| self.sender_colors.style(&s.root)),
                 quiet: quiet && image_read,
             };
             // Vacant entries render once, even if the result has no lines.
@@ -766,42 +784,33 @@ impl TranscriptView {
                         item
                     };
                     let rendered = match (&key.projection, &item.body) {
-                        (Projection::Native, ItemBody::AgentMail { name, markdown }) => {
-                            project::agent_mail_rows(
+                        (
+                            Projection::Native,
+                            ItemBody::AgentMail {
+                                sender,
                                 name,
                                 markdown,
-                                width,
-                                key.local_collapsed
-                                    .expect("native agent mail has local state"),
-                                key.show_local_marker,
-                                gfx.as_mut(),
-                            )
-                        }
+                            },
+                        ) => project::agent_mail_rows(
+                            name,
+                            markdown,
+                            self.sender_colors.style(sender),
+                            width,
+                            key.local_collapsed
+                                .expect("native agent mail has local state"),
+                            key.show_local_marker,
+                            gfx.as_mut(),
+                        ),
                         (Projection::Native, _) => {
                             // Indexed excerpts are the selected agent's own
                             // settlement, but never proof of live body paint.
-                            let indent = if key.direct_excerpt {
-                                project::rail_indent(width)
+                            if let Some(rail) = key.excerpt_rail {
+                                let indent = project::rail_indent(width);
+                                let rendered =
+                                    render_item(item, width - indent, &key, gfx.as_mut());
+                                project::with_rail(rendered.rows, rendered.body, indent, rail)
                             } else {
-                                0
-                            };
-                            let rendered = render_item(
-                                item,
-                                width - indent,
-                                key.expanded,
-                                key.chat_seen,
-                                key.quiet,
-                                gfx.as_mut(),
-                            );
-                            if indent > 0 {
-                                project::with_rail(
-                                    rendered.rows,
-                                    rendered.body,
-                                    indent,
-                                    project::DIRECT_RAIL,
-                                )
-                            } else {
-                                rendered
+                                render_item(item, width, &key, gfx.as_mut())
                             }
                         }
                         (projection, body) => project::rows(

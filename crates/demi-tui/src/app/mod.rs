@@ -384,6 +384,7 @@ struct ViewportFold {
 
 #[derive(Clone, Default)]
 struct TranscriptContext {
+    sender_colors: demi_render::view::SenderColors,
     expanded: Vec<ViewportFold>,
     focused: Option<ViewportKey>,
     scroll: usize,
@@ -426,6 +427,7 @@ impl TranscriptContext {
                 })
         };
         Self {
+            sender_colors: view.sender_colors().clone(),
             expanded: view
                 .expanded
                 .iter()

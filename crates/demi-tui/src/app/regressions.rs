@@ -6070,6 +6070,14 @@ fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
     assert!(app.transcript.previous_max > 1);
     app.transcript.view.scroll = app.transcript.previous_max / 2;
     let _ = screen(&mut app, 80, 12);
+    let rail = |view: &mut TranscriptView, id| {
+        let start = view.item_start(id).unwrap();
+        view.snapshot_lines(view.layout_width().unwrap())[start].spans[0]
+            .style
+            .fg
+            .unwrap()
+    };
+    let agent_color = rail(&mut app.transcript.view, 0);
     let saved_scroll = app.transcript.view.scroll;
     let (saved_item, saved_offset) = app.transcript.view.scroll_anchor().unwrap().parts();
     assert!(saved_scroll < app.transcript.previous_max);
@@ -6099,18 +6107,42 @@ fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
         Some(saved_scroll),
         "an empty, still-hydrating thread must not replace its saved context"
     );
-    let mut shifted = vec![say("agent-a", 0, "older-message", "older-entry")];
+    // The new page starts with another sender. That must not reassign the
+    // returning agent's color, even though the renderer was replaced.
+    let older =
+        demi_protocol::envelope::format_agent_message("Scout", &"scout".into(), "older-entry");
+    let mut shifted = vec![
+        serde_json::from_value(json!({
+            "agentId":"agent-a", "cursor":cursor(0), "at":0,
+            "event":{"type":"update", "data":{"sessionUpdate":"user_message_chunk",
+                "messageId":"older-message", "content":{"type":"text", "text":older},
+                "_meta":{"demi":{"origin":"agent"}}}}
+        }))
+        .unwrap(),
+    ];
     shifted.extend(entries);
-    app.hydrated(None, page(shifted, Some(cursor(60)), None));
+    let refreshed = page(shifted, Some(cursor(60)), None);
+    app.hydrated(None, refreshed.clone());
 
     assert_eq!(app.transcript.view.focused, Some(1));
     assert_eq!(app.transcript.view.scroll, saved_scroll);
     let _ = screen(&mut app, 80, 12);
+    assert_eq!(rail(&mut app.transcript.view, 1), agent_color);
+    assert_ne!(rail(&mut app.transcript.view, 0), agent_color);
     assert_eq!(
         app.transcript.view.scroll_anchor().unwrap().parts(),
         (saved_item + 1, saved_offset),
         "prepending must preserve the item and offset, not the numeric scroll row"
     );
+
+    // A second refresh before the next paint skips saving the pending viewport.
+    for _ in 0..2 {
+        app.rehydrate();
+        app.transcript.hydrate_due = false;
+        app.hydrated(None, refreshed.clone());
+    }
+    let _ = screen(&mut app, 80, 12);
+    assert_eq!(rail(&mut app.transcript.view, 1), agent_color);
 }
 
 #[test]

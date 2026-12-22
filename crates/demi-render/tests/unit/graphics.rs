@@ -539,7 +539,7 @@ fn general_graphics_keep_kitty_ids_beneath_narrow_project_rails() {
                 let rail = if i < child {
                     Color::Rgb(86, 148, 159)
                 } else {
-                    Color::Indexed(248)
+                    Color::Rgb(180, 99, 122)
                 };
                 assert_eq!(row.spans[0].style.fg, Some(rail));
             }
