@@ -297,6 +297,15 @@ impl App {
         if matches!(self.focus, Focus::Board | Focus::Artifacts) {
             return self.help_context().0.into();
         }
+        if matches!(menu, LeaderMenu::Root | LeaderMenu::Chat)
+            && let Some(root) = self.project_prompt_root()
+        {
+            let prefix = "Under ";
+            return format!(
+                "{prefix}{}",
+                self.key_agent_label(root, width.saturating_sub(prefix.len()))
+            );
+        }
         if menu == LeaderMenu::Project
             && let Some(root) = self.desk_general_command_target()
         {

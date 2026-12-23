@@ -238,6 +238,33 @@ fn a_general_command_menu_cancels_when_its_director_target_changes() {
 }
 
 #[test]
+fn new_project_help_and_leader_show_director_not_selected_worker() {
+    for (cols, rows) in [(120, 24), (54, 28), (40, 22)] {
+        let mut app = app();
+        app.desk_open_chat("worker".into());
+        keys(&mut app, " wn");
+        esc(&mut app);
+        for (chord, title) in [
+            ("?", "? · New project"),
+            (" ", "Space · Leader"),
+            (" c", "Space c · Chat"),
+        ] {
+            keys(&mut app, chord);
+            let screen = paint(&mut app, cols, rows);
+            assert!(
+                screen
+                    .lines()
+                    .any(|line| line.contains(title) && line.contains("Under director")),
+                "{cols}×{rows} {title}:\n{screen}"
+            );
+            esc(&mut app);
+        }
+        assert_eq!(app.selected, Some("worker".into()));
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
 fn new_project_is_local_scoped_and_stashable_at_phone_sizes() {
     for (cols, rows) in [(40, 22), (54, 28)] {
         let mut app = app();

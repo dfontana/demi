@@ -13,6 +13,7 @@ use crate::common::{WAIT, World, ensure_director, pi_text_exchange, wait};
 use crate::pty::{ESC, TuiPty};
 
 mod director;
+mod fragmented;
 mod project;
 
 const LEAD: &str = "Atlas";
@@ -414,8 +415,12 @@ fn uri_offer(tui: &mut TuiPty, id: u32, source: &Path, bytes_offered: bool) {
     );
 }
 
+fn file_data(id: u32) -> String {
+    osc(&format!("t=r:i={id}:x=3:y=1;{}", base64(WIRE_BYTES)))
+}
+
 fn file_chunk(tui: &mut TuiPty, id: u32) {
-    tui.send(osc(&format!("t=r:i={id}:x=3:y=1;{}", base64(WIRE_BYTES))).as_bytes());
+    tui.send(file_data(id).as_bytes());
 }
 
 fn cached_payloads(root: &Path) -> Vec<PathBuf> {
@@ -747,12 +752,21 @@ fn clipboard_read(tui: &TuiPty, since: usize) -> Option<String> {
     })
 }
 
+const MIME_PNG: &str = "aW1hZ2UvcG5n";
+
 fn offer_png(tui: &mut TuiPty) {
+    offer_mime(tui, MIME_PNG);
+}
+
+fn offer_mime(tui: &mut TuiPty, mime: &str) {
     tui.send(
-        concat!(
-            "\x1b]5522;type=read:status=OK:pw=dGVzdA==\x1b\\",
-            "\x1b]5522;type=read:status=DATA:mime=Lg==:pw=dGVzdA==;aW1hZ2UvcG5n\x1b\\",
-            "\x1b]5522;type=read:status=DONE:pw=dGVzdA==\x1b\\",
+        format!(
+            concat!(
+                "\x1b]5522;type=read:status=OK:pw=dGVzdA==\x1b\\",
+                "\x1b]5522;type=read:status=DATA:mime=Lg==:pw=dGVzdA==;{mime}\x1b\\",
+                "\x1b]5522;type=read:status=DONE:pw=dGVzdA==\x1b\\",
+            ),
+            mime = mime
         )
         .as_bytes(),
     );
@@ -760,8 +774,11 @@ fn offer_png(tui: &mut TuiPty) {
 
 // Leave the read outstanding until the caller sends this exact reply.
 fn begin_png(tui: &mut TuiPty, since: usize) -> String {
+    clipboard_reply(tui, since, MIME_PNG, PNG).concat()
+}
+
+fn clipboard_reply(tui: &mut TuiPty, since: usize, mime: &str, payload: &str) -> [String; 3] {
     const READ_GRANT: &str = "type=read:pw=dGVzdA==:name=UGFzdGUgZXZlbnQ=:id=";
-    const MIME_PNG: &str = "aW1hZ2UvcG5n";
     tui.wait_for("clipboard events enabled in Insert", WAIT, |t| {
         t.output_contains(b"\x1b[?5522h")
     });
@@ -769,27 +786,22 @@ fn begin_png(tui: &mut TuiPty, since: usize) -> String {
         clipboard_read(tui, since).is_none(),
         "read without a paste event"
     );
-    offer_png(tui);
-    tui.wait_for("PNG paste grant redeemed once", WAIT, |t| {
+    offer_mime(tui, mime);
+    tui.wait_for("paste grant redeemed once", WAIT, |t| {
         clipboard_read(t, since).is_some()
     });
     let request = clipboard_read(tui, since).unwrap();
-    let (metadata, mime) = request.split_once(';').expect("single MIME request");
-    assert_eq!(mime, MIME_PNG);
+    let (metadata, requested) = request.split_once(';').expect("single MIME request");
+    assert_eq!(requested, mime);
     let id = metadata
         .strip_prefix(READ_GRANT)
         .expect("scoped read with one-use grant");
     assert!(!id.is_empty());
-    format!(
-        concat!(
-            "\x1b]5522;type=read:status=OK:id={id}\x1b\\",
-            "\x1b]5522;type=read:status=DATA:mime={mime}:id={id};{payload}\x1b\\",
-            "\x1b]5522;type=read:status=DONE:id={id}\x1b\\",
-        ),
-        id = id,
-        mime = MIME_PNG,
-        payload = PNG
-    )
+    [
+        format!("\x1b]5522;type=read:status=OK:id={id}\x1b\\"),
+        format!("\x1b]5522;type=read:status=DATA:mime={mime}:id={id};{payload}\x1b\\"),
+        format!("\x1b]5522;type=read:status=DONE:id={id}\x1b\\"),
+    ]
 }
 
 fn paste_png(tui: &mut TuiPty, draft: &str) {

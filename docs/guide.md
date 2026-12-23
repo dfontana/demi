@@ -35,7 +35,7 @@ Type chords in sequence, not together. In Normal mode, **Space** opens commands 
 | Take over or check a project | `Space p h` toggles **Take over** / **Hand back**; `Space p c` reads current handler and any retained receipt without retry. Take over reviews only an actual open request. |
 | See the full worker tree | `Space w` opens Project Desk. Expand or collapse a lead with Right/Left or its triangle. This replaces the separate chat activity view; `Space c a` is no longer a command. |
 | Open Updates, Inbox or Issues | `Space u`, `Space i` or `Space l`. Updates lists verified complete project reports; Inbox is decisions; Issues holds local diagnostics and Check reminders. |
-| Stash or restore the exact draft | In Normal mode, `Space c s` toggles the current chat/topic draft immediately. Restore works only into an empty composer and never overwrites either draft. |
+| Stash or restore the exact draft | In Normal mode, `Space c s` toggles the current chat/topic draft immediately. Restore works only into an empty composer and never overwrites either draft. Remove attachments before stashing or restoring in chat. A New project stash keeps the files. |
 | Act on an agent or branch | `Space a r/p/w/c` resumes, parks, wakes or compacts eligible selected agents. `Space t r/p/w/c` targets the addressed agent and its registered descendants; Resume shows a target-bound review if it may release held input. |
 | Interrupt a mistaken turn | `Space a x` immediately requests interruption of just the addressed agent (the director in General), like `Ctrl+C` in chat. Children keep working. Wait for idle and check the draft for returned queue text before sending a correction. For the whole branch, use `Space t x` then Enter. |
 | Read a board from a shell | `demi data board <AGENT> [THREAD_ID]` or `demi data board --repo [REPO_ID [THREAD_ID]]`; `--repo` alone lists eligible boards. Page with `--limit` and the returned `--after` cursor. Boards are pull-only. |
@@ -144,6 +144,8 @@ paste. **Paste refused** blocks input, including Enter. Press Esc to dismiss,
 check the recipient, mode and draft, then paste smaller sections or use
 `Ctrl+g` for the external editor. A terminal sending ordinary keystrokes
 instead of bracketed paste cannot distinguish a pasted return from Enter.
+
+An Esc that arrived alone can also cancel a clipboard paste or drop before the rest of the terminal reply arrives. Demi discards a recognized late reply instead of treating it as keystrokes or a new transfer. Check the draft and Insert mode before retrying.
 
 **Waiting for terminal data** means a control string hasn't ended. On a
 legacy keyboard path, a quick Esc then uppercase P can start such a string.

@@ -19,7 +19,11 @@ const MAX_READ: usize = 8192;
 const MAX_SEQUENCE: usize = 256;
 const MAX_STRING: usize = 256 * 1024;
 const MAX_PASTE: usize = 1024 * 1024;
-const PASTE_AFTER_ESC: &[u8] = b"[200~";
+// Only complete, adjacent identifiers we use. Do not guess what a late
+// cursor, Alt, or other key might have been after a bare Esc was delivered.
+const LATE_MARKERS: &[&[u8]] = &[
+    b"[200~", b"]5522;", b"]72;", b"]99;", b"]7501;", b"[?5522;", b"_Gi=",
+];
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,9 +59,11 @@ enum State {
     #[default]
     Ground,
     Escape(Instant),
-    /// A bare Esc has already gone to the UI. Only a complete, adjacent
-    /// paste opener can still claim its payload; never infer an Alt/CSI key.
-    AfterEscape(usize),
+    /// `body` holds a possible marker. Its first `retired` bytes belong
+    /// to an earlier terminal lease and must never become keystrokes.
+    AfterEscape {
+        retired: usize,
+    },
     Utf8 {
         bytes: [u8; 4],
         used: usize,
@@ -119,7 +125,7 @@ impl Decoder {
                     self.read_at.is_some_and(|t| t >= deadline)
                 }
             {
-                self.state = State::AfterEscape(0);
+                self.state = State::AfterEscape { retired: 0 };
                 return Some(key(KeyCode::Esc, KeyModifiers::NONE));
             }
             let byte = self.pending.pop_front()?;
@@ -153,10 +159,11 @@ impl Decoder {
                 self.body.clear();
             }
             State::Paste { .. } => self.body.clear(),
-            State::Sequence(_) | State::X10 { .. } | State::AfterEscape(1..) => {}
-            State::Escape(_) | State::AfterEscape(0) => {
-                self.state = State::AfterEscape(0);
-                self.retiring_frame = false;
+            State::Sequence(_) | State::X10 { .. } => {}
+            State::Escape(_) | State::AfterEscape { .. } => {
+                self.state = State::AfterEscape {
+                    retired: self.body.len(),
+                };
             }
             State::Ground | State::Utf8 { .. } => {
                 self.state = State::Ground;
@@ -190,27 +197,8 @@ impl Decoder {
     fn accept(&mut self, byte: u8, after_gap: bool) -> Option<Input> {
         match std::mem::take(&mut self.state) {
             State::Ground => self.legacy(byte, KeyModifiers::NONE),
-            State::AfterEscape(matched) => {
-                if byte == PASTE_AFTER_ESC[matched] {
-                    self.state = if matched + 1 == PASTE_AFTER_ESC.len() {
-                        State::Paste {
-                            matched: 0,
-                            refusal: Some(PasteRefusal::LateOpener),
-                        }
-                    } else {
-                        State::AfterEscape(matched + 1)
-                    };
-                } else {
-                    // Not a paste. Put back at most four literal ASCII bytes
-                    // and the disambiguating byte, in order. Never replay Esc
-                    // or a prefix retired at a foreground handoff.
-                    self.pending.push_front(byte);
-                    if !self.retiring_frame {
-                        for &ch in PASTE_AFTER_ESC[..matched].iter().rev() {
-                            self.pending.push_front(ch);
-                        }
-                    }
-                }
+            State::AfterEscape { retired } => {
+                self.after_escape(byte, retired);
                 None
             }
             State::Escape(_) => {
@@ -278,6 +266,48 @@ impl Decoder {
             } => self.string_byte(kind, esc, discarded, byte, after_gap),
             State::Paste { matched, refusal } => self.paste_byte(matched, refusal, byte),
         }
+    }
+
+    fn after_escape(&mut self, byte: u8, retired: usize) {
+        self.body.push(byte);
+        let Some(marker) = LATE_MARKERS.iter().find(|m| m.starts_with(&self.body)) else {
+            // At most six ASCII prefix bytes plus the disambiguating byte.
+            // Decode the current lease's keys in order, without the old Esc.
+            for &ch in self.body[retired..].iter().rev() {
+                self.pending.push_front(ch);
+            }
+            self.body.clear();
+            return;
+        };
+        if self.body.len() < marker.len() {
+            self.state = State::AfterEscape { retired };
+            return;
+        }
+
+        // The Esc may already have changed the destination. Consume framing
+        // only: never grant a paste, install a capability, or accept data.
+        // For a transfer, surface InvalidOsc at the end to abort any partial
+        // transaction. Passive replies must not cancel unrelated operations.
+        self.body.clear();
+        self.state = match *marker {
+            b"[200~" => State::Paste {
+                matched: 0,
+                refusal: Some(PasteRefusal::LateOpener),
+            },
+            b"[?5522;" => State::Sequence(Sequence::Discard),
+            _ => {
+                self.retiring_frame |= !matches!(*marker, b"]72;" | b"]5522;");
+                State::String {
+                    kind: if *marker == b"_Gi=" {
+                        StringKind::Apc
+                    } else {
+                        StringKind::Osc
+                    },
+                    esc: false,
+                    discarded: true,
+                }
+            }
+        };
     }
 
     fn legacy(&mut self, byte: u8, mods: KeyModifiers) -> Option<Input> {
@@ -934,6 +964,79 @@ mod tests {
     }
 
     #[test]
+    fn delayed_terminal_replies_are_neither_keys_nor_grants() {
+        for (suffix, transfer) in [
+            (
+                b"]5522;type=read:status=DATA:id=d1;bGl0ZXJhbA==".as_slice(),
+                true,
+            ),
+            (b"]72;t=r:i=11:o=0;YWJj", true),
+            (b"]99;i=1:p=?;p=title,body:o=unfocused", false),
+            (b"]7501;?", false),
+        ] {
+            for end in [b"\x07".as_slice(), b"\x1b\\"] {
+                let tail = [suffix, end].concat();
+                let mut expected = Vec::new();
+                if transfer {
+                    expected.push(Input::InvalidOsc);
+                }
+                check_late_reply(&tail, expected);
+            }
+        }
+        check_late_reply(b"[?5522;2$y", Vec::new());
+        check_late_reply(b"_Gi=31;OK\x1b\\", Vec::new());
+    }
+
+    fn check_late_reply(tail: &[u8], mut expected: Vec<Input>) {
+        let keys = b"i\x1b[A\x1bS";
+        expected.extend(fresh(keys));
+        for cut in 0..=tail.len() {
+            let (mut decoder, now) = (Decoder::default(), Instant::now());
+            assert!(feed(&mut decoder, b"\x1b", now).is_empty());
+            assert_eq!(decoder.next(now + KEY_GAP), Some(key(K::Esc, M::NONE)));
+            let mut out = feed(&mut decoder, &tail[..cut], now + Duration::from_millis(160));
+            out.extend(feed(
+                &mut decoder,
+                &[&tail[cut..], keys].concat(),
+                now + Duration::from_secs(1),
+            ));
+            assert_eq!(out, expected, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_handoff_retires_only_the_old_prefix_or_reply() {
+        let frame = b"]5522;type=paste:id=d1;dGV4dA==\x1b\\";
+        for cut in 0..frame.len() {
+            let (mut decoder, now) = (Decoder::default(), Instant::now());
+            assert!(feed(&mut decoder, b"\x1b", now).is_empty());
+            assert_eq!(
+                feed(&mut decoder, &frame[..cut], now + KEY_GAP),
+                [key(K::Esc, M::NONE)]
+            );
+            decoder.retire();
+            assert_eq!(
+                feed(
+                    &mut decoder,
+                    &[&frame[cut..], b"x"].concat(),
+                    now + 2 * KEY_GAP
+                ),
+                fresh(b"x"),
+                "cut at {cut}"
+            );
+        }
+
+        let (mut decoder, now) = (Decoder::default(), Instant::now());
+        assert!(feed(&mut decoder, b"\x1b", now).is_empty());
+        assert_eq!(
+            feed(&mut decoder, b"]5", now + KEY_GAP),
+            [key(K::Esc, M::NONE)]
+        );
+        decoder.retire();
+        assert_eq!(feed(&mut decoder, b"52x", now + 2 * KEY_GAP), fresh(b"52x"));
+    }
+
+    #[test]
     fn aged_read_ahead_does_not_expire_a_buffered_opener() {
         let (mut decoder, now) = (Decoder::default(), Instant::now());
         decoder.push(b"i\x1b", now);
@@ -954,6 +1057,12 @@ mod tests {
             b"[20\x1b[A",
             b"[200\x1bS",
             b"[201~",
+            b"]5522a",
+            b"]99xyz",
+            b"]72!",
+            b"]7501\x1b[A",
+            b"[?5522x",
+            b"_GiX",
             b"\x1b[1;5D",
             "λ".as_bytes(),
         ] {
