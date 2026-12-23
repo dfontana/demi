@@ -8,7 +8,7 @@ mod path;
 pub(crate) mod probe;
 mod status;
 
-pub(crate) use input::Input;
+pub(crate) use input::{Input, PasteRefusal};
 pub(crate) use path::{Screen, TerminalPath};
 
 use std::io::{self, Write};

@@ -19,11 +19,20 @@ const MAX_READ: usize = 8192;
 const MAX_SEQUENCE: usize = 256;
 const MAX_STRING: usize = 256 * 1024;
 const MAX_PASTE: usize = 1024 * 1024;
+const PASTE_AFTER_ESC: &[u8] = b"[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PasteRefusal {
+    LateOpener,
+    TooLarge,
+    InvalidUtf8,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Input {
     Event(Event),
+    PasteRefused(PasteRefusal),
     Osc(Vec<u8>),
     /// An OSC ended but could not be delivered. Abort any dependent transfer.
     InvalidOsc,
@@ -46,6 +55,9 @@ enum State {
     #[default]
     Ground,
     Escape(Instant),
+    /// A bare Esc has already gone to the UI. Only a complete, adjacent
+    /// paste opener can still claim its payload; never infer an Alt/CSI key.
+    AfterEscape(usize),
     Utf8 {
         bytes: [u8; 4],
         used: usize,
@@ -64,7 +76,7 @@ enum State {
     },
     Paste {
         matched: usize,
-        discarded: bool,
+        refusal: Option<PasteRefusal>,
     },
 }
 
@@ -107,12 +119,18 @@ impl Decoder {
                     self.read_at.is_some_and(|t| t >= deadline)
                 }
             {
-                self.state = State::Ground;
+                self.state = State::AfterEscape(0);
                 return Some(key(KeyCode::Esc, KeyModifiers::NONE));
             }
             let byte = self.pending.pop_front()?;
             let after_gap = std::mem::take(&mut self.after_gap);
             let input = self.accept(byte, after_gap);
+            // Painting earlier keys can take longer than KEY_GAP. At a read
+            // boundary, give the next read a chance before declaring Esc:
+            // the rest of the frame may already be in the terminal queue.
+            if self.pending.is_empty() && matches!(self.state, State::Escape(_)) {
+                self.state = State::Escape(now + KEY_GAP);
+            }
             if self.retiring_frame {
                 // Consume only through the end of the old recognizable
                 // frame. Its tail is neither a new key nor a new grant.
@@ -130,12 +148,17 @@ impl Decoder {
         while self.next(now).is_some() {}
         self.retiring_frame = true;
         match &mut self.state {
-            State::String { discarded, .. } | State::Paste { discarded, .. } => {
+            State::String { discarded, .. } => {
                 *discarded = true;
                 self.body.clear();
             }
-            State::Sequence(_) | State::X10 { .. } => {}
-            State::Ground | State::Escape(_) | State::Utf8 { .. } => {
+            State::Paste { .. } => self.body.clear(),
+            State::Sequence(_) | State::X10 { .. } | State::AfterEscape(1..) => {}
+            State::Escape(_) | State::AfterEscape(0) => {
+                self.state = State::AfterEscape(0);
+                self.retiring_frame = false;
+            }
+            State::Ground | State::Utf8 { .. } => {
                 self.state = State::Ground;
                 self.retiring_frame = false;
             }
@@ -155,9 +178,41 @@ impl Decoder {
         }
     }
 
+    /// A legacy Alt+P, for instance, is indistinguishable from DCS.
+    /// Offer recovery, but never use silence to turn payload into keys.
+    pub(super) fn waiting_for_control(&self, now: Instant) -> bool {
+        matches!(self.state, State::String { .. })
+            && self
+                .read_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
+    }
+
     fn accept(&mut self, byte: u8, after_gap: bool) -> Option<Input> {
         match std::mem::take(&mut self.state) {
             State::Ground => self.legacy(byte, KeyModifiers::NONE),
+            State::AfterEscape(matched) => {
+                if byte == PASTE_AFTER_ESC[matched] {
+                    self.state = if matched + 1 == PASTE_AFTER_ESC.len() {
+                        State::Paste {
+                            matched: 0,
+                            refusal: Some(PasteRefusal::LateOpener),
+                        }
+                    } else {
+                        State::AfterEscape(matched + 1)
+                    };
+                } else {
+                    // Not a paste. Put back at most four literal ASCII bytes
+                    // and the disambiguating byte, in order. Never replay Esc
+                    // or a prefix retired at a foreground handoff.
+                    self.pending.push_front(byte);
+                    if !self.retiring_frame {
+                        for &ch in PASTE_AFTER_ESC[..matched].iter().rev() {
+                            self.pending.push_front(ch);
+                        }
+                    }
+                }
+                None
+            }
             State::Escape(_) => {
                 match byte {
                     b'[' => self.state = State::Sequence(Sequence::Csi),
@@ -221,7 +276,7 @@ impl Decoder {
                 esc,
                 discarded,
             } => self.string_byte(kind, esc, discarded, byte, after_gap),
-            State::Paste { matched, discarded } => self.paste_byte(matched, discarded, byte),
+            State::Paste { matched, refusal } => self.paste_byte(matched, refusal, byte),
         }
     }
 
@@ -296,7 +351,7 @@ impl Decoder {
             self.body.clear();
             self.state = State::Paste {
                 matched: 0,
-                discarded: false,
+                refusal: None,
             };
             return None;
         }
@@ -384,28 +439,36 @@ impl Decoder {
         None
     }
 
-    fn paste_byte(&mut self, matched: usize, mut discarded: bool, byte: u8) -> Option<Input> {
+    fn paste_byte(
+        &mut self,
+        matched: usize,
+        mut refusal: Option<PasteRefusal>,
+        byte: u8,
+    ) -> Option<Input> {
         let matched = if byte == PASTE_END[matched] {
             matched + 1
         } else {
             // No internal ESC in the marker: the only overlapping prefix
             // starts at the new byte. Everything else is literal paste text.
-            if !discarded {
-                discarded = !append(&mut self.body, &PASTE_END[..matched], MAX_PASTE)
-                    || (byte != ESC && !append(&mut self.body, &[byte], MAX_PASTE));
+            if !self.retiring_frame
+                && refusal.is_none()
+                && (!append(&mut self.body, &PASTE_END[..matched], MAX_PASTE)
+                    || (byte != ESC && !append(&mut self.body, &[byte], MAX_PASTE)))
+            {
+                refusal = Some(PasteRefusal::TooLarge);
             }
             usize::from(byte == ESC)
         };
         if matched == PASTE_END.len() {
-            if discarded {
-                return None;
+            if let Some(reason) = refusal {
+                return Some(Input::PasteRefused(reason));
             }
-            let bytes = std::mem::take(&mut self.body);
-            let text = String::from_utf8(bytes)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-            return Some(Input::Event(Event::Paste(text)));
+            return Some(match String::from_utf8(std::mem::take(&mut self.body)) {
+                Ok(text) => Input::Event(Event::Paste(text)),
+                Err(_) => Input::PasteRefused(PasteRefusal::InvalidUtf8),
+            });
         }
-        self.state = State::Paste { matched, discarded };
+        self.state = State::Paste { matched, refusal };
         None
     }
 }
@@ -842,6 +905,83 @@ mod tests {
     }
 
     #[test]
+    fn late_paste_opener_quarantines_payload_across_every_split() {
+        let suffix = b"[200~i\r\n q\x18\x1b[13u\x1b[201~z";
+        let now = Instant::now();
+        for cut in 0..=suffix.len() {
+            let mut decoder = Decoder::default();
+            assert!(feed(&mut decoder, b"\x1b", now).is_empty());
+            let mut out = feed(
+                &mut decoder,
+                &suffix[..cut],
+                now + Duration::from_millis(160),
+            );
+            out.extend(feed(
+                &mut decoder,
+                &suffix[cut..],
+                now + Duration::from_secs(1),
+            ));
+            assert_eq!(
+                out,
+                [
+                    key(K::Esc, M::NONE),
+                    Input::PasteRefused(PasteRefusal::LateOpener),
+                    key(K::Char('z'), M::NONE)
+                ],
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn aged_read_ahead_does_not_expire_a_buffered_opener() {
+        let (mut decoder, now) = (Decoder::default(), Instant::now());
+        decoder.push(b"i\x1b", now);
+        assert_eq!(decoder.next(now), Some(key(K::Char('i'), M::NONE)));
+        let later = now + Duration::from_secs(1);
+        assert_eq!(decoder.next(later), None);
+        assert_eq!(
+            feed(&mut decoder, b"[200~i\r\x1b[201~", later),
+            [Input::Event(Event::Paste("i\r".into()))]
+        );
+    }
+
+    #[test]
+    fn late_non_paste_input_stays_literal_and_ordered() {
+        for bytes in [
+            b"[A".as_slice(),
+            b"[2!",
+            b"[20\x1b[A",
+            b"[200\x1bS",
+            b"[201~",
+            b"\x1b[1;5D",
+            "λ".as_bytes(),
+        ] {
+            let (mut decoder, now) = (Decoder::default(), Instant::now());
+            assert!(feed(&mut decoder, b"\x1b", now).is_empty());
+            assert_eq!(decoder.next(now + KEY_GAP), Some(key(K::Esc, M::NONE)));
+            assert_eq!(
+                feed(&mut decoder, bytes, now + Duration::from_secs(2)),
+                fresh(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn retiring_a_late_prefix_never_replays_old_input() {
+        for tail in [b"00~i\r\x1b[201~z".as_slice(), b"z"] {
+            let (mut decoder, now) = (Decoder::default(), Instant::now());
+            assert!(feed(&mut decoder, b"\x1b", now).is_empty());
+            assert_eq!(
+                feed(&mut decoder, b"[2", now + KEY_GAP),
+                [key(K::Esc, M::NONE)]
+            );
+            decoder.retire();
+            assert_eq!(feed(&mut decoder, tail, now + KEY_GAP), fresh(b"z"));
+        }
+    }
+
+    #[test]
     fn legacy_utf8_alt_and_control_follow_crossterm() {
         let (mut decoder, now) = (Decoder::default(), Instant::now());
         assert_eq!(
@@ -1058,6 +1198,8 @@ mod tests {
                     expected.push(valid);
                 } else if open == b"\x1b]" {
                     expected.push(Input::InvalidOsc);
+                } else if open == b"\x1b[200~" {
+                    expected.push(Input::PasteRefused(PasteRefusal::TooLarge));
                 }
                 expected.push(key(K::Char('a'), M::NONE));
                 assert_eq!(out, expected);

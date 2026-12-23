@@ -16,6 +16,9 @@ pub(super) fn wheel_delta(kind: MouseEventKind) -> Option<isize> {
 
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
+        if self.paste_refusal.is_some() {
+            return;
+        }
         self.cancel_older_step();
         let owner = self.input_owner();
         if owner != InputOwner::Panel {
@@ -87,6 +90,9 @@ impl App {
     }
 
     pub(super) fn mouse_at(&mut self, kind: MouseEventKind, x: u16, y: u16, now: Instant) {
+        if self.paste_refusal.is_some() {
+            return;
+        }
         if matches!(
             kind,
             MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown

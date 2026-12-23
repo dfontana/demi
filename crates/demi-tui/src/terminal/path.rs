@@ -220,6 +220,10 @@ impl TerminalPath {
             .is_some_and(|probe| probe.answered && now < probe.deadline)
     }
 
+    pub(crate) fn waiting_for_control(&self, now: Instant) -> bool {
+        self.decoder.waiting_for_control(now)
+    }
+
     pub(crate) fn read(&mut self, wait: Duration) -> io::Result<Option<Input>> {
         let now = Instant::now();
         // Querying the window does not consume input. In particular no

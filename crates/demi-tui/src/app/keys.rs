@@ -74,6 +74,13 @@ impl App {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
+        if self.paste_refusal.is_some() {
+            if is_shortcut_press(key) && key.code == CrosstermKeyCode::Esc {
+                self.paste_refusal = None;
+                self.dirty = true;
+            }
+            return None;
+        }
         let now = Instant::now();
         let original_kind = key.kind;
         let key = self.normalize_arrow(key, now);

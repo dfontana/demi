@@ -137,6 +137,20 @@ paste without these protocols.
 - **Desktop alerts (OSC 99).** With `desktop = true` under `[notify]` (the default), Demi sends eligible alerts to the oldest active alert subscription from an owner TUI whose terminal advertises title, body and `o=unfocused`. **The terminal decides** whether its window is unfocused at receipt. Switching chats inside Demi neither enables nor suppresses alerts. A focused terminal can discard an alert; Demi never redirects it to a second window. Expect requests, errors, rate limits and eligible worker completions without a listening parent, not every director reply. Alerts for one agent are debounced for two seconds. There is no delivery receipt, replay or alternate desktop service. Bell and [phone notifications](#phone-notifications) are independent. Alerts include the agent name. To keep names off the desktop, set `desktop = false` under `[notify]` and restart the daemon.
 - **Program status (OSC 7501).** A supporting terminal can show Needs input, Working, Failed or Done for the **whole dashboard**, regardless of the open pane. The terminal title stays `demi`; open Inbox to see actionable requests. Done requires a committed import or a newly settled direct project lead turn with a verified `Outcome: complete` report. A mixed burst with an unverified finish cannot produce Done. Going idle or receiving a chat reply isn't proof that work finished. Failed and Done last at most 30 seconds, and Demi clears only its own record. Terminal configuration controls whether a badge is displayed. If Kitty advertises status but a custom tab bar hides it, check the program-status fields supported by your version’s tab title template. Template changes are optional; they cannot add protocol support.
 
+**Ordinary bracketed paste** accepts up to 1 MiB of UTF-8 text per paste,
+separately from OSC 5522. If the text is larger, invalid, or the opener
+arrives after its first byte already acted as Esc, Demi refuses the whole
+paste. **Paste refused** blocks input, including Enter. Press Esc to dismiss,
+check the recipient, mode and draft, then paste smaller sections or use
+`Ctrl+g` for the external editor. A terminal sending ordinary keystrokes
+instead of bracketed paste cannot distinguish a pasted return from Enter.
+
+**Waiting for terminal data** means a control string hasn't ended. On a
+legacy keyboard path, a quick Esc then uppercase P can start such a string.
+If input stalls, a raw Ctrl+x (CAN) cancels the string; keys swallowed
+inside it aren't replayed. Some terminals encode Ctrl+x differently.
+Don't keep typing commands into a stalled connection.
+
 **Before importing.** Even an unsent image or file is copied to the host running Demi, under `$XDG_CACHE_HOME/demi/terminal-imports-v1/` (default `~/.cache/demi/terminal-imports-v1/`). Trust that host and the terminal path. Removing a reference is not erasure. Agents run with your OS permissions. Sending to a delegated worker can share a prompt excerpt and reply with its parent. Take over first for private project work; Hand back can reuse that context. Keep originals outside the cache.
 
 **Files in the draft.** A chat needs a live headless writer. Topics and historical views aren't destinations. Nor are stopped or attached agents, a pending Attach or a still-private run after Hand back. Leave Insert or change recipients to cancel an unfinished import. While copying, **Esc** cancels and **Enter** does not schedule a send. **Alt+d** removes the last reference from the draft; it doesn't delete the cached copy.

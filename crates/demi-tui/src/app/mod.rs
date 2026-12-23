@@ -104,7 +104,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::clipboard::TextClipboard;
 use crate::files::{Entry, Query, Source};
 use crate::graphics::{self, Images};
-use crate::terminal::{Input, Screen, TerminalGuard, TerminalPath, with_terminal_suspended};
+use crate::terminal::{
+    Input, PasteRefusal, Screen, TerminalGuard, TerminalPath, with_terminal_suspended,
+};
 use crate::worker::{ActionEvent, Feed, Receipt, Work, Worker};
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
@@ -1210,6 +1212,8 @@ struct App {
     history_pos: Option<(AgentId, usize)>,
     // Only the chosen, visibly rendered operation can be accepted.
     quit_confirmation: Option<Confirmation>,
+    paste_refusal: Option<PasteRefusal>,
+    waiting_for_control: bool,
     quit: bool,
     redraw_after_external: bool,
 }
@@ -1306,6 +1310,8 @@ impl Default for App {
             history: HashMap::new(),
             history_pos: None,
             quit_confirmation: None,
+            paste_refusal: None,
+            waiting_for_control: false,
             quit: false,
             redraw_after_external: false,
         }
@@ -1345,7 +1351,10 @@ impl App {
     /// Foreground-to-background paint order. The panel is painted in the
     /// underlying chat pane, but unlike slash/path completion it is modal.
     fn input_owner(&self) -> InputOwner {
-        if self.quit_confirmation.is_some() || self.outbox.review_open() || self.fresh.review_open()
+        if self.paste_refusal.is_some()
+            || self.quit_confirmation.is_some()
+            || self.outbox.review_open()
+            || self.fresh.review_open()
         {
             InputOwner::Confirmation
         } else if self.message_reader_visible() {
@@ -1661,7 +1670,11 @@ impl App {
                 self.rebuild_chat_keys();
                 self.dirty = true;
             }
-            self.tick_visual_deadlines(Instant::now());
+            let now = Instant::now();
+            self.tick_visual_deadlines(now);
+            let waiting = self.tty.waiting_for_control(now);
+            self.dirty |= waiting != self.waiting_for_control;
+            self.waiting_for_control = waiting;
             let owner = self.input_owner();
             crate::terminal::report_all_key_events(
                 terminal.backend_mut(),
@@ -1717,6 +1730,13 @@ impl App {
             };
             let event = match input {
                 Input::Event(event) => event,
+                Input::PasteRefused(reason) => {
+                    // A trailing Enter must not send the pre-paste draft,
+                    // accept a form, or activate whatever was underneath.
+                    self.paste_refusal = Some(reason);
+                    self.dirty = true;
+                    continue;
+                }
                 Input::Apc(body) => {
                     self.tty.apc(&body);
                     continue;
@@ -1900,6 +1920,46 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
+        self.draw_screen(frame);
+        let (title, detail, hint) = if self.waiting_for_control {
+            (
+                "Waiting for terminal data",
+                "Incomplete control string",
+                "Ctrl+x cancel (legacy terminal)",
+            )
+        } else if let Some(reason) = &self.paste_refusal {
+            let detail = match reason {
+                PasteRefusal::LateOpener => "Late paste after Esc",
+                PasteRefusal::TooLarge => "Text exceeds 1 MiB",
+                PasteRefusal::InvalidUtf8 => "Invalid UTF-8 text",
+            };
+            ("Paste refused", detail, "Esc dismiss · check draft")
+        } else {
+            return;
+        };
+        let area = frame.area();
+        let width = area.width.min(36);
+        let height = area.height.min(5);
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        let lines = vec![
+            Line::styled(title, theme::ATTENTION),
+            Line::from(detail),
+            Line::from(hint),
+        ];
+        let mut message = Paragraph::new(lines);
+        if width >= 34 && height >= 5 {
+            message = message.block(Block::bordered().border_style(theme::ATTENTION));
+        }
+        frame.render_widget(Clear, popup);
+        frame.render_widget(message, popup);
+    }
+
+    fn draw_screen(&mut self, frame: &mut ratatui::Frame<'_>) {
         let area = frame.area();
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
