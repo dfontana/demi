@@ -2,6 +2,7 @@
 //! editor, its undo/history, or the queue's text-only take-back path.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus};
 use demi_protocol::attachment::{AttachmentDraft, AttachmentRef, AttachmentSendParams, MAX_FILES};
@@ -34,7 +35,8 @@ pub(super) fn append_refs(current: &mut Vec<AttachmentRef>, refs: Vec<Attachment
 pub(super) struct Attachments {
     pub(super) generation: Option<String>,
     drafts: HashMap<AgentId, Slot>,
-    pub(super) fence_enter: bool,
+    /// Last report of an Enter burst fenced by a transfer or file action.
+    pub(super) fenced_enter: Option<Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

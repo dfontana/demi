@@ -604,6 +604,47 @@ fn file_only_draft_is_not_stashed_taken_back_or_lost_without_quit_confirmation()
 }
 
 #[test]
+fn paste_refusal_consumes_enter_but_still_tracks_the_burst() {
+    let (mut app, _feed) = setup();
+    app.paste("draft");
+    app.paste_refusal = Some(crate::terminal::PasteRefusal::InvalidUtf8);
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert!(app.attachments.fenced_enter.is_some());
+    app.attachments.fenced_enter = Some(Instant::now() - Duration::from_secs(2));
+    raw_enter(&mut app);
+    assert!(app.paste_refusal.is_some() && app.pending.is_none());
+    press(&mut app, KeyCode::Esc);
+    raw_enter(&mut app);
+    assert!(app.pending.is_none());
+    app.paste_refusal = Some(crate::terminal::PasteRefusal::InvalidUtf8);
+    release_enter(&mut app);
+    assert!(app.paste_refusal.is_some() && app.pending.is_none());
+    press(&mut app, KeyCode::Esc);
+    raw_enter(&mut app);
+    assert!(matches!(app.pending, Some(Work::Send(_))));
+}
+
+#[test]
+fn followup_refusal_fences_the_file_but_shift_enter_still_edits() {
+    let (mut app, _feed) = setup();
+    attach(&mut app);
+    app.paste("caption");
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    raw_enter(&mut app); // Alt came up first
+    assert!(app.pending.is_none());
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    assert_eq!(app.editor.text(), "caption\n");
+    raw_enter(&mut app);
+    assert!(app.pending.is_none());
+    release_enter(&mut app);
+    raw_enter(&mut app);
+    assert_eq!(
+        take_send(&mut app).attachments.unwrap().params.attachments,
+        [file(1).id]
+    );
+}
+
+#[test]
 fn attachment_payload_cannot_enter_command_followup_held_or_plain_send_paths() {
     let (mut app, _feed) = setup();
     let target = attach(&mut app);
@@ -629,6 +670,7 @@ fn attachment_payload_cannot_enter_command_followup_held_or_plain_send_paths() {
     assert!(!app.queue(Work::Send(send.clone())));
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
     assert!(app.pending.is_none());
+    release_enter(&mut app);
     app.agents
         .iter_mut()
         .find(|row| row.id == target.draft.id)

@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn held_enter_after_a_late_drop_reply_cannot_start_a_caption_only_project() {
+    for press in [b"\x1b\r".as_slice(), b"\r"] {
+        late_drop_after_enter(press);
+    }
+}
+
+fn late_drop_after_enter(press: &[u8]) {
+    let mut world = import_world(Terminal::Ssh);
+    world.start_daemon(&[]);
+    let director = ensure_director(&mut world.client());
+    let mut tui = open(&world, 28, 54, false);
+    tui.send(DRAFT.as_bytes());
+    tui.wait_for("caption", WAIT, |t| composer(t, DRAFT).is_some());
+    let id = arm(&mut tui, 0);
+    start_drop_at(&mut tui, id, &hostname(&world), 54, NEW, DRAFT);
+    let since = tui.output().len();
+    uri_offer(&mut tui, id, &world.path("absent/drop.bin"), true);
+    let request = format!("t=r:i={id}:x=3:y=1");
+    await_frame(&mut tui, since, &request);
+    tui.key(press); // Alt may come up first, leaving only raw CR repeats.
+
+    let reply = format!("{}{}", file_data(id), osc(&request));
+    tui.send(b"\x1b");
+    tui.collect(std::time::Duration::from_millis(175));
+    show(&mut tui, "Copy canceled");
+    await_frame(&mut tui, since, &format!("t=r:i={id}:o=0"));
+    tui.send(&[&reply.as_bytes()[1..], b"\r\r"].concat());
+    tui.collect(std::time::Duration::from_millis(200));
+    assert_eq!(world.rows().len(), 1, "{}", tui.screen());
+    assert!(prompts(&world, &director).is_empty());
+    assert!(cached_payloads(&world.path(CACHE)).is_empty());
+    // A genuine edit breaks the burst; the next press may start the project.
+    tui.send(b"i now");
+    tui.wait_for("project remains editable", WAIT, |t| {
+        t.shown(NEW) && composer(t, EDITED).is_some()
+    });
+    world.expect_case("worker", vec![pi_text_exchange(EDITED, REPLY)]);
+    tui.send(b"\r");
+    show(&mut tui, REPLY);
+    assert_eq!(world.rows().len(), 2);
+    assert!(prompts(&world, &director).is_empty());
+    tui.quit();
+}
+
+#[test]
 fn paste_and_drop_are_exclusive_and_cancellation_stays_on_the_project() {
     let mut world = import_world(Terminal::Clipboard);
     world.start_daemon(&[]);

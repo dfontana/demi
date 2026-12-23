@@ -240,7 +240,7 @@ impl App {
         }
         let files = self.has_attachment_refs(&params.id);
         if self.queue(Work::DirectorFresh { params, revision }) {
-            self.attachments.fence_enter = files;
+            self.attachments.fenced_enter = files.then_some(now);
             self.fresh.review = None;
         }
     }

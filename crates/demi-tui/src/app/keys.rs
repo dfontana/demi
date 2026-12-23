@@ -73,7 +73,46 @@ impl App {
         key
     }
 
+    // Track the physical Enter independently of artifact confirmations. Alt
+    // or Meta may come up before Enter; legacy repeats can look like presses
+    // of a different shortcut. Never change the event routed to the editor.
+    fn transfer_holds_enter(&mut self, key: KeyEvent, owner: InputOwner, now: Instant) -> bool {
+        let last = self.attachments.fenced_enter.take();
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+
+        let chat = owner == InputOwner::Pane && self.focus == Focus::Input;
+        let project = self.project_prompt_root().is_some();
+        let newline = key.modifiers.contains(KeyModifiers::SHIFT)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && ((chat && self.editor.is_inserting())
+                || (project
+                    && self
+                        .project_draft_editor()
+                        .is_some_and(|(e, _)| e.is_inserting())));
+        let held = last.is_some_and(|at| {
+            key.kind == KeyEventKind::Repeat
+                || now.saturating_duration_since(at) < super::inbox::LEGACY_REVIEW_QUIET
+        });
+        let transfer = (chat || project)
+            && (self.import_pending()
+                || self.paste_pending()
+                || (project && self.project_has_files())
+                || (chat && !self.current_attachment_refs().is_empty()));
+        if held || self.paste_refusal.is_some() || (transfer && !newline) {
+            self.attachments.fenced_enter = Some(now);
+        }
+        held && !newline
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
+        use CrosstermKeyCode::{Enter, Esc, Modifier};
+        let now = Instant::now();
+        let owner = self.input_owner();
+        // Even when a refusal or completion consumes the event, observe
+        // each Enter report: a swallowed repeat isn't a quiet interval.
+        let transfer_held = key.code == Enter && self.transfer_holds_enter(key, owner, now);
         if self.paste_refusal.is_some() {
             if is_shortcut_press(key) && key.code == CrosstermKeyCode::Esc {
                 self.paste_refusal = None;
@@ -81,48 +120,28 @@ impl App {
             }
             return None;
         }
-        let now = Instant::now();
         let original_kind = key.kind;
         let key = self.normalize_arrow(key, now);
-        let owner = self.input_owner();
         let held_enter = self.artifacts.enter_held(key, now);
-        if self.attachments.fence_enter {
-            // Neither a refusal, a finished copy nor a local or peer /new
-            // makes the tail of a held Enter a new Send. A release, quiet
-            // interval, or another deliberate key press ends this burst.
-            if held_enter {
-                return None;
-            }
-            if key.code == CrosstermKeyCode::Enter || key.kind == KeyEventKind::Press {
-                self.attachments.fence_enter = false;
-            }
+        if transfer_held {
+            return None;
         }
-        // A completion can consume Esc without leaving Insert, or use an
-        // Enter whose repeats would then send the newly exposed draft.
-        // Honor transfer cancellation and fence the burst before routing
-        // either key to the picker, popup, or editor.
+        // Esc may be the first byte of a delayed reply. Let it cancel
+        // normally, but only a deliberate new key breaks the burst.
+        if key.kind == KeyEventKind::Press && !matches!(key.code, Enter | Esc | Modifier(_)) {
+            self.attachments.fenced_enter = None;
+        }
+        // A completion can consume Esc without leaving Insert.
         if is_shortcut_press(key)
-            && matches!(key.code, CrosstermKeyCode::Esc | CrosstermKeyCode::Enter)
+            && key.code == CrosstermKeyCode::Esc
+            && ((owner == InputOwner::Pane && self.focus == Focus::Input)
+                || (owner == InputOwner::Desk && self.project_prompt_root().is_some()))
         {
-            let chat = owner == InputOwner::Pane && self.focus == Focus::Input;
-            let project = self.project_prompt_root().is_some();
-            if key.code == CrosstermKeyCode::Esc && (chat || (project && owner == InputOwner::Desk))
-            {
-                if self.import_pending() {
-                    self.release_imports();
-                }
-                if self.paste_pending() {
-                    self.cancel_copies("Paste canceled");
-                }
+            if self.import_pending() {
+                self.release_imports();
             }
-            if key.code == CrosstermKeyCode::Enter
-                && (chat || project)
-                && (self.import_pending()
-                    || self.paste_pending()
-                    || (project && self.project_has_files())
-                    || (chat && !self.current_attachment_refs().is_empty()))
-            {
-                self.attachments.fence_enter = true;
+            if self.paste_pending() {
+                self.cancel_copies("Paste canceled");
             }
         }
         if held_enter && self.artifacts.fence_enter_after_unpublish {
@@ -1553,13 +1572,6 @@ impl App {
     }
 
     fn submit_composer_text(&mut self, mode: SendMode) {
-        if mode == SendMode::Auto
-            && (self.import_pending()
-                || self.paste_pending()
-                || !self.current_attachment_refs().is_empty())
-        {
-            self.attachments.fence_enter = true;
-        }
         if self.import_pending() {
             self.show_import_send_blocked();
             return;
