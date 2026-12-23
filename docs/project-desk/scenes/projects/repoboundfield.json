@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Repository field · a source is already selected",
   "caption": "This same draft already has /work/atlas bound. Esc cancels editing without changing the prompt, launch options or source. Ctrl+x clears only the source.",
   "note": "Enter chooses a path locally; the daemon verifies the exact external registered JJ checkout root and owning store at creation. A linked checkout can qualify; a subdirectory or Demi-managed checkout or store cannot. Esc keeps the previous choice. Ctrl+x clears it; a blank field is not Clear. In a blank composer /repo /absolute/path or /repo @/absolute/path sets it locally; /repo clear clears it.",

@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Tree menu",
   "caption": "Tree targets the addressed agent and registered descendants by exact ID. Resume, Park, Wake and Compact act immediately on eligible members; Demi rechecks exact branch membership and displayed eligibility at menu admission and again before dispatch. Only Resume that may release held input shows a painted r resume review. Interrupt remains a deliberate Enter action.",
   "note": "Keep the exact branch scope. A Resume warning names only eligible members whose held input it may release; do not broaden the batch or submit text to skipped members. Wake is promptless and leaves held input alone. Show partial results and skips explicitly.",

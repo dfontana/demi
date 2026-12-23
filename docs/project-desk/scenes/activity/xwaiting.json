@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Waiting on you",
   "caption": "The line stops. A question stays in Inbox and the Updates count does not move. Waiting for your answer is not active work.",
   "note": "A worker parked on a question is not doing active work. An idle composer uses the same rule, so no rows move. Waiting, queued, retrying, and rate-limited should not all look alike.",

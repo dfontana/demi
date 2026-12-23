@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Project desk",
   "caption": "Space w opens the Desk for this director. Enter opens the selected project’s Overview; Right expands its registered descendant tree and Left folds it. Rows without descendants have no disclosure triangle.",
   "note": "Report missing means the last eligible lead run did not yield a verified completion report; it does not prove the work failed. A historical Last turn label is not proof of prompt delivery, landing, integration or safe deletion. Press n for a local project draft.",

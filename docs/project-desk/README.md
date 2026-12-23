@@ -1,6 +1,6 @@
 # Project Desk design reference
 
-An offline, interactive reference for Demi v0.1.6. **v0.1.6 illustration**
+An offline, interactive reference for Demi v0.1.7. **v0.1.7 illustration**
 means a source-backed workflow with hand-edited terminal cells, sample data
 and abbreviated chrome, not a release capture or a promise about every layout.
 **Current working-tree illustration** identifies hand-edited examples of

@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Project created",
   "caption": "A matching receipt identifies Atlas, not whether the first prompt reached its writer. Check the actual lead chat and held input before sending again.",
   "note": "Normally Demi opens the verified owner-held lead. This is the saved receipt view; the editor no longer holds the submitted text. Done closes the receipt and returns to the local draft, keeping any stash. First prompt is a separate read-only copy, not a delivery receipt.",

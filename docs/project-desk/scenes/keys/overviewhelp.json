@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Overview help",
   "caption": "Press ? on Project Overview for local controls. j/k selects, Enter opens the selected row, and Esc goes back to Desk. The help layer can be closed with Esc or ?.",
   "note": "Project commands are in Space p, not unmodified l, n, or r on Overview. This distinction keeps Enter as navigation and prevents a selected row from becoming the addressed worker. This illustration shows the centered help popup over its underlying context.",

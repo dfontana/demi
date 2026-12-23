@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Direct chat with Mira",
   "caption": "The request is settled and the chat stays addressed to Mira. Space p h Hand back changes only who coordinates this branch.",
   "note": "Hand back is immediate in this clean state. It sends no note or director prompt and keeps the current chat.",

@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Repository selected · still unsent",
   "caption": "An optional source is visible before Send. The draft retains its prompt and source on refusal or loss of binding support; it does not silently start unbound.",
   "note": "Binding is an implementation gateway, not workspace allocation or authorization. In this isolated example, the direct implementation worker uses the exact checkout and verified JJ store; deeper work stays in that store. No substitute or fallback is shown. The example assumes explicit implementation intent and verified isolated placement.",

@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Agent menu",
   "caption": "Space a opens Agent for the addressed session. Mira is idle here, so x Interrupt is unavailable. In a busy chat it acts immediately on just that agent. Attach/rejoin, Resume, Park, Wake and Compact also act directly when eligible; Resume asks for confirmation if it may release held input.",
   "note": "Keep focus and current eligibility exact. Kill and Delete remain deliberate reviews. If Resume may release held input, show Resume · <name> and require r resume; otherwise Resume is direct. Never send a draft or auto-answer a request.",

@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Mira · All",
   "caption": "Tool evidence is local to Mira. Switching views is never an implicit project toggle; Space p h Hand back does not send the local draft.",
   "note": "The draft stays with Mira until an explicit chat send. Hand back changes project coordination only.",

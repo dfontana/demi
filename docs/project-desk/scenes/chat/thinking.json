@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Change thinking level",
   "caption": "Space c t cycles supported thinking levels. The new value is shown only on confirmation. Usage belongs to the same session.",
   "note": "Example: high → xhigh. The current command is a cycle, not a second selection dialog. Use the existing model catalog to decide which levels are available.",

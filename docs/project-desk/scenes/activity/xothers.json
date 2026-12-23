@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Workers only",
   "caption": "Demi is idle. The line keeps moving because two workers in this director’s tree are still working.",
   "note": "A director can be idle without the project being done. The line names one active worker. The +1 counts the other working descendant, even on a folded branch. Idle siblings and other directors do not count.",

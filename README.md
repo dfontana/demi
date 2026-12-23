@@ -4,10 +4,10 @@
 
 ## Install and start
 
-**Upgrading to v0.1.6?** Read
-[Upgrade and rollback](docs/guide.md#upgrade-and-rollback) before switching.
-Back up before using live handoffs or owner-held Attach: older daemons cannot
-open Registry 9.
+**Upgrading to v0.1.7?** Follow [Upgrade and rollback](docs/guide.md#upgrade-and-rollback)
+before switching. Stop the old runtime, back up, then use the matching daemon,
+CLI/TUI and newly launched Pi writers. Don't downgrade a registry used to
+start projects with files.
 
 Put Pi on `PATH`, along with [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach.
 
@@ -30,7 +30,13 @@ cargo install --locked --path crates/demi
 demi
 ```
 
-Run [`demi repair doctor`](docs/guide.md#diagnose-infrastructure) to check the install without starting the daemon. The client starts the daemon when needed. When updating an existing installation, follow the [upgrade runbook](docs/guide.md#upgrade-and-rollback) before replacing the binary. Demi installs its Pi extension for its own launches; there is no separate Pi plugin installation.
+Run [`demi repair doctor`](docs/guide.md#diagnose-infrastructure) at an idle prompt in the terminal you’ll use. Wait for the report before typing. It checks the install and terminal without starting the daemon. The client starts the daemon when needed. Demi installs its Pi extension for its own launches; there is no separate Pi plugin installation.
+
+**Clipboard and desktop alerts now depend on the terminal**, even locally.
+There’s no host clipboard or notification service fallback. Over SSH, check
+the whole route. A supporting terminal can also transfer files into drafts
+and show dashboard status. See [terminal features and limits](docs/guide.md#terminal-features)
+before pasting or dropping sensitive data.
 
 For repeated optimized builds of both the app and the integration-test helper:
 
@@ -46,7 +52,7 @@ match the shipping settings.
 ## A typical session
 
 1. **I delegate.** I open `demi` and give my director a task and an absolute repo path in **General**. For a change I want to review, I ask it to dispatch one isolated lead in a jj workspace. Placement and the exact base are fixed at dispatch; I tell the lead which work should share a workspace and which needs a separate one. `Space g` switches directors; `n` in that chooser creates an independent director without pausing the others.
-2. **I follow the project.** `Space w` opens the **Project Desk**. General is my conversation with the director. I open a lead's Overview or use **Look at lead** (`Space p l`) to inspect its chat without taking over; the Overview shows the lead chat and its direct workers, while deeper descendants remain in the Desk tree. `Space n` in General or `n` at the top of the Desk opens a local **New project** draft; see [Owner-led projects](#owner-led-projects) for its lifecycle and worker targeting. `Space p n` (**Discuss with &lt;director&gt;**) starts a separate discussion with the director from any project's Overview or exact chat; the lead's chat remains separate. I check the exact project, conversation and handler before writing; drafts never follow me to another conversation. `Space p a` lists [review artifacts](docs/guide.md#review-artifacts) for the current project or worker subtree. From General, I use `Space p`, choose General, press Enter, then `a` to see only that director's artifacts, including those published before `/new`. In a list, Enter or `y` copies the link; `u` reviews exactly which edition to unpublish.
+2. **I follow the project.** `Space w` opens the **Project Desk**. I expand a lead with Right or its triangle to see the worker tree; Left collapses it. General is my conversation with the director. I open a lead's Overview or use **Look at lead** (`Space p l`) to inspect its chat without taking over; the Overview shows the lead chat and its direct workers, while deeper descendants remain in the Desk tree. `Space n` in General or `n` at the top of the Desk opens a local **New project** draft; see [Owner-led projects](#owner-led-projects) for its lifecycle and worker targeting. `Space p n` (**Discuss with &lt;director&gt;**) starts a separate discussion with the director from any project's Overview or exact chat; the lead's chat remains separate. I check the exact project, conversation and handler before writing; drafts never follow me to another conversation. `Space p a` lists [review artifacts](docs/guide.md#review-artifacts) for the current project or worker subtree. From General, I use `Space p`, choose General, press Enter, then `a` to see only that director's artifacts, including those published before `/new`. In a list, Enter or `y` copies the link; `u` reviews exactly which edition to unpublish.
 3. **I decide whether to intervene.** `Space i` opens **Inbox**. I review and answer the exact request there; an Inbox answer does not take over its branch or send my chat draft. I can steer the exact lead or worker without taking over; while the director handles it, the reply and a prompt excerpt can be shared. To handle a branch myself, I use its Project command `Space p h`; the visible action is **Take over** when Demi handles it and **Hand back** when I do. A clean toggle is immediate. If **Take over** finds an open request, it shows **Take over this project?** and **Reviewed request** before changing the handler; accepting does not answer the request or send a prompt. **Hand back** sends no note or chat message. Live work can finish privately while the director takes over coordination; new shared turns may reuse that context. I use `Space p c` to check the current handler and exact retained transfer; it never retries. A recent success notice can be reopened with `Space c n` while available; it is a summary, not the transfer receipt. [Transfer and recovery](docs/guide.md#check-before-retrying).
 4. **I inspect before landing.** I can give feedback on a [review artifact](docs/guide.md#review-artifacts) and revisit the same link for revisions. Approving the review does not authorize landing or releasing code. I ask the original lead to fold and reap its disposable workers, keep its own workspace, and report the full base and tip, location, tests and limits. I inspect that pair with jj, or open the project's current unlanded stack with [external review](docs/guide.md#external-review). I land it myself, or explicitly authorize the director or lead to do it. I identify the repo, bookmark and reviewed endpoints; a local landing is not permission to push, and review notes, boards and tool results aren't owner approval.
 5. **I leave work running.** `Space q` quits a clean TUI immediately; it never stops the daemon or agents. If quitting would lose a nonempty unsent local draft or the exact current-TUI operation ID needed to inspect an unsettled handoff or other unconfirmed action, Demi shows `Quit Demi?` and names what is at risk; an empty New project composer alone is not at risk. I press `q` on that warning to quit. Other active agents or an already attached Pi alone do not trigger it. To borrow an exact session in native Pi, `Space a a` attaches/rejoins directly and shows the existing `Attaching to …` handoff progress. **Quit Pi** to return the writer; **detaching** zmx (`Ctrl+\`) leaves Pi in control. [Attach and writer recovery](crates/demi-daemon/ATTACH.md).
@@ -96,7 +102,7 @@ General, lead and worker chats, and editable topics use the same editor and comm
 
 A successful **project-creation receipt** proves that the lead was created, not that its original prompt reached the lead. Check the actual lead chat and held input before sending anything again; a local **First prompt** copy is read-only, not a delivery receipt. If creation is unconfirmed, only the originating TUI can check its exact opaque Operation ID, while it still holds the attempt; the status query never resubmits. After quitting, the local check is gone and there is no typed-ID lookup. A created lead appears in the Desk on restart; a missing status or row is not proof of refusal.
 
-When your project chat shows `Alt+↑ recover`, press `Alt+↑` to return unsent text to that lead's draft. No worker starts and nothing is sent. If the reply is lost, use **Check held recovery** in Overview rather than trying again. **Recovered input** shows the latest confirmed copy, read-only even after restart. See [the operator guide](docs/guide.md#check-before-retrying) for the receipt and retry details.
+If a lead's opening is held, **Resume can send it**. To replace it instead, use `Alt+↑` when recovery is offered. Recovery sends nothing. Ordinary text returns to the lead’s draft, but an opening with files yields only a read-only text receipt, not the files. If the reply is lost, use **Check held recovery** in Overview rather than trying again. Confirm recovery before composing a replacement and re-attaching files. See [queued and held openings](docs/guide.md#owner-led-projects).
 
 ### Project Desk work status
 

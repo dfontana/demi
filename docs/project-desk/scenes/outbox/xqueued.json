@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Queued follow-up",
   "caption": "The current prompt was queued as a follow-up, not placed in the stash. The queue is live: the next turn may start before you take it back.",
   "note": "Enter uses Auto: steer when busy, start an idle turn. Alt+Enter requests a follow-up. Alt+↑ takes back only eligible owner-queued input; it does not interrupt the active turn or take another sender’s work.",

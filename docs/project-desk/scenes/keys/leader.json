@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Leader menu",
   "caption": "Press Space, then the command letter. The complete chord acts immediately. Space q quits a clean TUI; only a nonempty local draft or the exact TUI-local operation ID needed for an unsettled handoff/action opens the named Quit review. An empty New project composer, other agents, or an attached Pi alone do not.",
   "note": "Space opens on a fresh Normal boundary. This General example includes New project. Backspace steps up in a submenu; Esc cancels. Unknown keys stay in the menu. The exact target is checked before effects. Only consequence reviews require another accept key.",

@@ -33,7 +33,8 @@ Type chords in sequence, not together. In Normal mode, **Space** opens commands 
 | --- | --- |
 | Create an owner-led project | `Space n` in General or `n` at the Desk top opens a local draft. `/repo /absolute/path` selects a source; `Ctrl+x` in its picker clears it. The exact external JJ checkout root and owning store must verify; a subdirectory or managed workspace is rejected. See [the walkthrough](../README.md#owner-led-projects). |
 | Take over or check a project | `Space p h` toggles **Take over** / **Hand back**; `Space p c` reads current handler and any retained receipt without retry. Take over reviews only an actual open request. |
-| Open Desk, Updates, Inbox or Issues | `Space w`, `Space u`, `Space i` or `Space l`. Updates lists verified complete project reports; Inbox is decisions; Issues holds local diagnostics and Check reminders. |
+| See the full worker tree | `Space w` opens Project Desk. Expand or collapse a lead with Right/Left or its triangle. This replaces the separate chat activity view; `Space c a` is no longer a command. |
+| Open Updates, Inbox or Issues | `Space u`, `Space i` or `Space l`. Updates lists verified complete project reports; Inbox is decisions; Issues holds local diagnostics and Check reminders. |
 | Stash or restore the exact draft | In Normal mode, `Space c s` toggles the current chat/topic draft immediately. Restore works only into an empty composer and never overwrites either draft. |
 | Act on an agent or branch | `Space a r/p/w/c` resumes, parks, wakes or compacts eligible selected agents. `Space t r/p/w/c` targets the addressed agent and its registered descendants; Resume shows a target-bound review if it may release held input. |
 | Interrupt a mistaken turn | `Space a x` immediately requests interruption of just the addressed agent (the director in General), like `Ctrl+C` in chat. Children keep working. Wait for idle and check the draft for returned queue text before sending a correction. For the whole branch, use `Space t x` then Enter. |
@@ -121,18 +122,26 @@ Checks use the caller's config, cwd and `PATH`, not a running daemon or agent's.
 
 ## Terminal features
 
+In v0.1.7 the TUI asks the terminal for each feature independently, both
+locally and over SSH. Clipboard and desktop alerts replace the old local
+backends. There’s no fallback to the host clipboard, OSC 52 or a host
+notification service. You can still type and use ordinary bracketed text
+paste without these protocols.
+
 `demi repair doctor` asks **its own foreground terminal** which features it supports. Run it from an idle prompt on the same route as the TUI, including over SSH. Wait for the report before typing: doctor briefly reads replies with echo off. It uses the TUI’s response windows in parallel (500 ms for desktop alerts, one second for drops and status, two seconds for clipboard mode). A reply later than the final deadline can reach the shell. It doesn't access clipboard contents, register a drop target, send alerts or change status. The TUI negotiates separately whenever it takes control.
 
 **Supported** means the terminal advertised the feature, not that a transfer, permission prompt or notification will succeed. **Limited** means the reply lacks something Demi needs. **Not advertised before DA1** means the terminal answered the device-attributes query without first advertising that protocol. **Timed out** means support wasn't verified. On a possible relay, doctor checks only status. If input or output is redirected, the terminal is busy or the command isn't in the foreground, it skips the queries instead of listing untested features.
 
-- **Clipboard (OSC 5522).** A selection, yank, diagnostic, response or artifact URL is copied once. Only the terminal's matching completion confirms it. Unsupported, denied and unconfirmed are different results; a timeout doesn't retry. Use the terminal’s own Paste in Insert. An actual Paste event may grant one read of text or a PNG/JPEG image; text takes priority. In macOS Kitty 0.51, the native Paste menu can be disabled for image-only content. Try the terminal’s direct **Ctrl+Shift+V** action in Insert. Ordinary bracketed paste remains text, even if it looks like a file path. Demi doesn't follow clipboard URIs.
+- **Clipboard (OSC 5522).** Demi makes one copy request for a selection, yank, diagnostic, response or artifact URL (up to 8 MiB of text). Only the terminal's matching completion confirms it. Unsupported, denied and unconfirmed are different results; a timeout doesn't retry. Use the terminal’s own Paste in Insert. An actual Paste event may grant one read of text or a PNG/JPEG image (up to 16 MiB); text takes priority. In macOS Kitty 0.51, the native Paste menu can be disabled for image-only content. Try the terminal’s direct **Ctrl+Shift+V** action in Insert. Ordinary bracketed paste remains text, even if it looks like a file path. Demi doesn't follow clipboard URIs.
 - **Drop (OSC 72).** In General, New project, or a lead or worker chat, switch to Insert. Hover a regular file over the draft text area. Check the recipient and host before releasing: a drop discloses filenames **and contents** to that host. The copy goes into the draft, not to the agent. Locally and over SSH the terminal must supply file bytes; Demi never opens the desktop path. Paths alone (including a client's own upload-and-insert-path feature) aren't transfers. Limits: eight files per draft, 16 MiB per file, 32 MiB per batch, 128 MiB per agent or pending project draft, 512 MiB overall.
-- **Desktop alerts (OSC 99).** With `[notify].desktop` enabled, Demi sends eligible alerts to the oldest active alert subscription from an owner TUI whose terminal advertises title, body and `o=unfocused`. **The terminal decides** whether its window is unfocused at receipt. Switching chats inside Demi neither enables nor suppresses alerts. A focused terminal can discard an alert; Demi never redirects it to a second window. Expect requests, errors, rate limits and eligible worker completions without a listening parent, not every director reply. Alerts for one agent are debounced for two seconds. There is no delivery receipt, replay or alternate desktop service. Bell and [phone notifications](#phone-notifications) are independent. Upgrade both daemon and TUI for the unfocused-only feed.
-- **Program status (OSC 7501).** A supporting terminal can show Needs input, Working, Failed or Done for the **whole dashboard**, regardless of the open pane. The terminal title stays `demi`; open Inbox to see actionable requests. Done requires a committed import or a newly settled direct project lead turn with a verified `Outcome: complete` report. A mixed burst with an unverified finish cannot produce Done. Going idle or receiving a chat reply isn't proof that work finished. Failed and Done last at most 30 seconds, and Demi clears only its own record. Terminal configuration controls whether a badge is displayed.
+- **Desktop alerts (OSC 99).** With `desktop = true` under `[notify]` (the default), Demi sends eligible alerts to the oldest active alert subscription from an owner TUI whose terminal advertises title, body and `o=unfocused`. **The terminal decides** whether its window is unfocused at receipt. Switching chats inside Demi neither enables nor suppresses alerts. A focused terminal can discard an alert; Demi never redirects it to a second window. Expect requests, errors, rate limits and eligible worker completions without a listening parent, not every director reply. Alerts for one agent are debounced for two seconds. There is no delivery receipt, replay or alternate desktop service. Bell and [phone notifications](#phone-notifications) are independent. Alerts include the agent name. To keep names off the desktop, set `desktop = false` under `[notify]` and restart the daemon.
+- **Program status (OSC 7501).** A supporting terminal can show Needs input, Working, Failed or Done for the **whole dashboard**, regardless of the open pane. The terminal title stays `demi`; open Inbox to see actionable requests. Done requires a committed import or a newly settled direct project lead turn with a verified `Outcome: complete` report. A mixed burst with an unverified finish cannot produce Done. Going idle or receiving a chat reply isn't proof that work finished. Failed and Done last at most 30 seconds, and Demi clears only its own record. Terminal configuration controls whether a badge is displayed. If Kitty advertises status but a custom tab bar hides it, check the program-status fields supported by your version’s tab title template. Template changes are optional; they cannot add protocol support.
+
+**Before importing.** Even an unsent image or file is copied to the host running Demi, under `$XDG_CACHE_HOME/demi/terminal-imports-v1/` (default `~/.cache/demi/terminal-imports-v1/`). Trust that host and the terminal path. Removing a reference is not erasure. Agents run with your OS permissions. Sending to a delegated worker can share a prompt excerpt and reply with its parent. Take over first for private project work; Hand back can reuse that context. Keep originals outside the cache.
 
 **Files in the draft.** A chat needs a live headless writer. Topics and historical views aren't destinations. Nor are stopped or attached agents, a pending Attach or a still-private run after Hand back. Leave Insert or change recipients to cancel an unfinished import. While copying, **Esc** cancels and **Enter** does not schedule a send. **Alt+d** removes the last reference from the draft; it doesn't delete the cached copy.
 
-**New project** has no writer yet. Files belong to that draft, including while stashed or visiting another chat. The repository picker is not a drop target. **Enter send** starts one project with the files and optional caption. A refusal before creation keeps the draft; an unconfirmed start offers a check, not another send. Creation assigns the copies to the new lead’s cache, even when launch waits for capacity. The receipt proves creation, not delivery. Only that owner-held lead can receive them in its opening. **First prompt** records the caption and file count, not reusable files. If the opening is held, recovery shows text only, without restoring the files or filling in the draft. Re-attach them before sending. Unsubmitted copies expire after 15 minutes without renewal from the originating TUI or on daemon restart. Removing the last reference stops renewal; removing one file need not free its batch.
+**New project** has no writer yet. Files belong to that draft, including while stashed or visiting another chat. The repository picker is not a drop target. **Enter send** starts one project with the files and optional caption. A refusal before creation keeps the draft; an unconfirmed start offers a check, not another send. Creation assigns the copies to the new lead’s cache, even when launch waits for capacity. The receipt proves creation, not delivery. Only that owner-held lead can receive them in its opening. **First prompt** records the caption and file count, not reusable files. If the opening is held, [recover before Resume](#owner-led-projects) to replace it. Recovery shows text only, without restoring the files or filling in the draft. Re-attach them before sending a replacement. Unsubmitted copies expire after 15 minutes without renewal from the originating TUI or on daemon restart. Removing the last reference stops renewal; removing one file need not free its batch.
 
 **In chat**, Enter sends a plain message with local cache paths only when the agent can accept it immediately, with no held or queued input. If busy, the draft stays put. After a refusal or reset, release Enter before trying again. On terminals without key releases, pause a second so a held key can't send the files. Those paths are visible in the receiving agent’s prompt and session. A conversation reset keeps unsent files, but a change of audience does not authorize reuse: remove the old references and check the new audience before importing again. Stop and Park retain copies. Remove cleans that agent's import cache even when keeping the workspace. After a daemon restart, remove stale references and import again.
 
@@ -232,10 +241,35 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 
 ## Upgrade and rollback
 
-Upgrade the daemon, CLI/TUI and embedded Pi bridge as a matching runtime. A client-only update does not replace a running daemon or a bridge already loaded by Pi. Restart the daemon before using session actions such as `/model`, `/thinking`, `/compact`, Copy or Export. An older daemon can accept the connection without enforcing the new checks that the conversation is still the one you selected. Back up before a state transition, keep durable state separate from disposable caches, and never edit a registry version marker or strip its ledger rows to make an older binary start.
+**Upgrading to v0.1.7:** Switch the CLI/TUI, daemon and Pi writers together.
+Protocol 9 and Registry 9 are unchanged from v0.1.6. A successful connection
+does not establish support for file drafts, the unfocused-only alert feed or
+the same conversation and history checks. A surviving Pi process keeps its
+old bridge.
 
-**Upgrading to v0.1.6:** Let active work finish, restart the daemon and
-relaunch Pi writers with the matching bridge. The
+1. With the old runtime, let work settle. Check queued and held input, resolve
+   uncertain operations and save local drafts you need. Quit attached Pi
+   sessions rather than detaching. Close all TUIs.
+2. Stop live writers, including directors, then run `demi daemon stop`.
+   Verify no old writers remain; daemon shutdown alone is not proof. If
+   uncertain, stop here and use [writer recovery](#attach-and-writer-recovery).
+   Never remove locks or proof files to force a start.
+3. Make a consistent [backup of state and data](#configuration-and-state),
+   including sessions, workspaces and review bundles. Check the older
+   upgrade guidance below if skipping versions. Replace the binary.
+4. Verify `demi --version` prints `demi 0.1.7`. Run `demi repair doctor` on
+   the [intended terminal route](#terminal-features). Start the new daemon
+   and reopen clients. Relaunch the Pi writers you need with the matching
+   bridge. Review held input before Resume; don't repeat an uncertain send.
+
+**Rollback:** Quiesce the runtime again and restore a separate, consistent
+pre-upgrade backup with its matching binary. Later work is not in that
+backup. Never edit registry markers or strip ledger rows. In particular,
+**do not downgrade a registry used to start projects with files**, even
+after delivery. Older daemons cannot interpret outstanding file openings
+and lack the history checks described below.
+
+**Coming from before v0.1.6?** The
 [project report](#project-reports) fixes apply to new runs only. Updates
 keeps existing cutoffs and does not backfill earlier replies. The
 [workspace cleanup](#remove-an-agent-or-workspace) change applies only to
@@ -256,9 +290,7 @@ Workspace placement is not a privacy boundary. Like other leads, these projects 
 
 **Before the first project handler change or New project**, back up the quiesced registry, session data, workspaces and review bundles. Opening the current runtime adds compatible tables without raising the marker. A successful Take over on Registry 2 advances it to Registry 3; Hand back does not lower it, so an older Registry-2-only runtime cannot reuse it. A successful default/Inherit New project create advances an earlier compatible marker to Registry 4 and stores a durable receipt; an explicit model or thinking choice advances to Registry 5 with its options ledger. Reading options, renaming and changing a handler do not activate Registry 5. Older runtimes refuse persisted newer markers. For rollback restore a separate backup, not the live registry.
 
-**Before downgrading after starting projects with files**, resolve any queued or held file openings first. Older daemons cannot read this input; do not assume a restart means it was delivered.
-
-**Before starting a project with files**, use matching builds. Do not downgrade that registry: an older daemon cannot interpret an outstanding file-bearing opening and lacks its history checks. After any launch attempt on a file-origin lead, even a failed or later public launch, a non-private agent client cannot read the mixed transcript or session name, copy or export the history, or Attach. The owner's access, new delegated work and public results are unchanged. The project name is not private: rename before sharing if the first line of the caption is sensitive.
+**Projects started with files.** A restart is not evidence that a queued or held opening was sent. [Check the exact lead before retrying](#owner-led-projects). After any launch attempt on a file-origin lead, even a failed or later public launch, a non-private agent client cannot read the mixed transcript or session name, copy or export the history, or Attach. The owner's access, new delegated work and public results are unchanged. The project name is not private: rename before sharing if the first line of the caption is sensitive.
 
 **Before the first repository-bound New project**, back up the quiesced registry and session data. A successful bound create advances to Registry 7, or Registry 8 if General already used `/new`; the first `/new` after Registry 7 also advances to Registry 8. Opening the picker, refused creates and unbound creates do not activate those markers. Older daemons refuse Registry 7 or 8 rather than dropping saved bindings. Use a matching runtime; do not edit the marker or discard binding records to downgrade.
 
@@ -269,8 +301,6 @@ Protocol 9 operations require the matching daemon; a new TUI does not add them t
 **Older than Registry 2 or unversioned** is a fresh-state boundary, not an in-place conversion. Quiesce writers and clients, back up old state and data, and cut over to fresh separate XDG state and data directories. Old sessions, agents, boards, receipts and publications will not appear. Never point the new registry at an old artifact store: reconciliation can remove bundles without registered creators. Never interchange registry files or copy SQLite files over a running daemon.
 
 General `/new` refuses Pi session paths containing a `..` component before stopping the old writer or changing the conversation; Pi can normalize such a path differently when a symlink precedes it. A symlink in `XDG_DATA_HOME` without `..` is supported. Use an absolute `XDG_DATA_HOME` without `..` for new setups. If a director already has a registered path containing `..`, changing the environment does not update it; leave that conversation in place.
-
-For a breaking protocol or writer-lifecycle upgrade, use the **old runtime** to leave attachments and stop every live writer, including directors. Quit Pi rather than detaching, stop the old daemon with `demi daemon stop`, verify no old writers remain, back up durable state, then replace the binary. A shim-based daemon stop alone may leave shims running. Do not do a rolling restart: surviving Pi processes do not reload their embedded bridge, and an older build may not honor a newer writer fence. Quiesce and prove cleanup before rollback too; never delete a lock or proof file to force a start.
 
 An ordinary `demi daemon restart` interrupts headless work, although a stable interactive attachment can remain in zmx. Reopen clients and explicitly resume the headless agents you want to continue; do not blindly reissue interrupted prompts. Do not let a short-lived `systemd-run` helper auto-start demid: service teardown can kill both daemon and guards. Run `demi daemon` in a dedicated durable service or owner terminal.
 
@@ -323,8 +353,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.6 -r main@origin
-   jj git push --remote origin --tag v0.1.6
+   jj tag set v0.1.7 -r main@origin
+   jj git push --remote origin --tag v0.1.7
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -335,7 +365,7 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-apple-darwin.tar.gz`
 
    Smoke-test that public version, e.g.
-   `mise exec github:dfontana/demi@0.1.6 -- demi --version` → `demi 0.1.6`.
+   `mise exec github:dfontana/demi@0.1.7 -- demi --version` → `demi 0.1.7`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 

@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Chat menu",
   "caption": "Chat commands follow the addressed agent. Usage and the MCP panel belong to Demi here, not the last project you inspected. In this example, Stash / restore moves your draft into this chat’s empty stash.",
   "note": "This is a General chat example. Repository appears in the New project draft’s Chat menu only. A fresh Last notice is frozen at the opening Space, not at the final n.",

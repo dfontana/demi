@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Back in the editor",
   "caption": "Demi confirmed which queued text it returned to this editor. The older stashed prompt is still separate.",
   "note": "Restore only the confirmed subset to its original recipient. If confirmation is incomplete, keep a Check entry. Do not imply that the current turn was interrupted.",

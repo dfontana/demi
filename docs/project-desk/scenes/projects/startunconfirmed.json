@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Start not confirmed",
   "caption": "Demi did not receive the creation reply. The exact lead may already exist.",
   "note": "Enter checks the same opaque operation ID, never resubmits. A missing receipt leaves the outcome unknown. The check exists only in this TUI; after restart inspect the Desk for the exact director and lead. There is no typed-ID lookup or automatic rerun.",

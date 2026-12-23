@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "New project · first prompt",
   "caption": "This example has a nonblank first prompt. Enter sends only while the exact Enter send action is visible. Opening, paste, and file completion do not send.",
   "note": "This draft is unbound. Repository, Model and Thinking are independent options. The first nonblank line supplies the initial project label. A creation receipt does not establish that the lead received the prompt.",

@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Boards menu",
   "caption": "From Mira’s chat. These stay at Space b a and Space b r. Agent and repository boards are different scopes, not different sort orders.",
   "note": "This menu shows an Atlas example. Repository access depends on prior grant. Reading or refreshing is pull-only and never posts or wakes an agent.",

@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Reading history",
   "caption": "The reader stays anchored while new output arrives. “Latest” moves only the viewport. The selected result is a copy in General, not the Atlas source.",
   "note": "The fold affects only this copy. It changes no progress count, decision or diagnostic. The activity line must not force follow mode.",

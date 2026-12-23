@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Two drafts kept",
   "caption": "The editor already contains a draft and this chat’s stash is occupied. Space c s changes neither and shows a notice in the chat, not a panel.",
   "note": "Restore only into an empty editor in the same chat or topic. Alt+Shift+S and Alt+Ctrl+S have the same guard. Pending or uncertain sends are left alone.",

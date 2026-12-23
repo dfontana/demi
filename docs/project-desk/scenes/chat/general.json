@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "General",
   "caption": "Your question and the director’s reply stay together. Two projects changed. One decision needs you. Neither steals the line above your draft.",
   "note": "General is the addressed director’s conversation. Esc leaves Insert before Space opens the leader; other chats never inherit this local draft. /new starts a fresh conversation only after review; Space n is New project instead.",
