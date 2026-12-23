@@ -1,4 +1,5 @@
 {
+  "working_tree": true,
   "title": "The registered project tree",
   "caption": "Right on the Atlas branch reveals descendants nested under their registered parents. Left collapses back to Atlas. Enter on a selected child opens that child’s real chat; do not send to a highlight.",
   "note": "This illustration shows a deep branch. Desk disclosure is not a pause, an Inbox decision or an authority change. Agent and Tree commands use the addressed chat once it is open, and Tree is bounded to its registered descendants.",
@@ -48,7 +49,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open"
     ],
     "p": [
       "{pine-bold}Project desk{}                    {muted}Esc back{}",
@@ -90,7 +91,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open"
     ],
     "k": [
       "{pine-bold}Project desk{}                    {muted}Esc back{}",
@@ -114,7 +115,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open"
     ],
     "80": [
       "{pine-bold}Project desk{}                                                            {muted}Esc back{}",
@@ -140,7 +141,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open"
     ],
     "120": [
       "{pine-bold}Project desk{}                                                                                                    {muted}Esc back{}",
@@ -166,7 +167,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:child}Enter{} open"
     ]
   },
   "pair": ""

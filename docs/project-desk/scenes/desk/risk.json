@@ -42,7 +42,7 @@
       "",
       "",
       "",
-      "{pine-bold:usage}Demi idle{} {line:moving}──────────────────────────────────{} {iris-bold:xteamidle}2 workers",
+      "{pine-bold:usage}Demi idle{} {line:moving}──────────────────────────────────{} {iris-bold}2 workers",
       "If that slips, move the preview to{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}               {pine-bold:xmcp}MCP 2 on"
     ],
@@ -84,7 +84,7 @@
       "",
       "",
       "",
-      "{pine-bold:usage}Demi idle{} {line:moving}────────────────────{} {iris-bold:xteamidle}2 workers",
+      "{pine-bold:usage}Demi idle{} {line:moving}────────────────────{} {iris-bold}2 workers",
       "If that slips, move the preview to{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{} {pine-bold:xmcp}MCP 2 on"
     ],
@@ -108,7 +108,7 @@
       "",
       "",
       "",
-      "{pine-bold:usage}Demi idle{} {line:moving}────────────────────{} {iris-bold:xteamidle}2 workers",
+      "{pine-bold:usage}Demi idle{} {line:moving}────────────────────{} {iris-bold}2 workers",
       "If that slips, move the preview to{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{} {pine-bold:xmcp}MCP 2 on"
     ],
@@ -134,7 +134,7 @@
       "",
       "",
       "",
-      "{pine-bold:usage}Demi idle{} {line:moving}────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}2 workers",
+      "{pine-bold:usage}Demi idle{} {line:moving}────────────────────────────────────────────────────────────{} {iris-bold}2 workers",
       "If that slips, move the preview to {ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}                                         {pine-bold:xmcp}MCP 2 on"
     ],
@@ -160,7 +160,7 @@
       "",
       "",
       "",
-      "{pine-bold:usage}Demi idle{} {line:moving}────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}2 workers",
+      "{pine-bold:usage}Demi idle{} {line:moving}────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold}2 workers",
       "If that slips, move the preview to {ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}                                                                                 {pine-bold:xmcp}MCP 2 on"
     ]

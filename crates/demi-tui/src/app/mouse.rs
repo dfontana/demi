@@ -254,10 +254,7 @@ impl App {
         if self.drag_mouse(kind, x, y, now) {
             return;
         }
-        if self.message_mouse(kind, at, now)
-            || self.chat_header_mouse(kind, at)
-            || self.composer_chrome_mouse(kind, at)
-        {
+        if self.message_mouse(kind, at, now) || self.chat_header_mouse(kind, at) {
             return;
         }
         if matches!(self.focus, Focus::Input | Focus::Transcript)

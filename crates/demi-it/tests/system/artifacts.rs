@@ -215,9 +215,8 @@ pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
     terminal.wait_for("director General with current idle telemetry", WAIT, |t| {
         t.shown("General")
             && t.shown("To director  ")
-            && t.screen_rows()
-                .iter()
-                .any(|row| row.starts_with("ctx ") && row.contains("· idle"))
+            && t.current_chat_telemetry()
+                .is_some_and(|row| row.contains("· idle"))
     });
     terminal.send(b" ");
     terminal.wait_for("leader advertises Project Desk", WAIT, |t| {

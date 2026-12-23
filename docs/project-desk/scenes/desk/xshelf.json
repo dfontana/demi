@@ -48,7 +48,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
       "",
       "{pine-bold:desk}Enter bring back{}                           {muted:xhidden}Esc to Desk"
     ],
@@ -90,7 +90,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
       "",
       "{pine-bold:desk}Enter bring back{}             {muted:xhidden}Esc to Desk"
     ],
@@ -114,7 +114,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
       "",
       "{pine-bold:desk}Enter bring back{}             {muted:xhidden}Esc to Desk"
     ],
@@ -140,7 +140,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
       "{pine-bold:desk}Enter bring back{}                                                     {muted:xhidden}Esc to Desk"
     ],
@@ -166,7 +166,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
       "{pine-bold:desk}Enter bring back{}                                                                                             {muted:xhidden}Esc to Desk"
     ]

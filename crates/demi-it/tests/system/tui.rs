@@ -265,13 +265,11 @@ fn closing_the_autostarting_tui_pty_mid_turn_keeps_the_same_daemon_and_pi_launch
     assert!(world.agent_dir(id).join("launch.1.json").is_file());
     first.send(format!("i{prompt}\r").as_bytes());
     let hold = gate.wait_for_peer();
-    first.wait_for("director thinking", WAIT, |t| t.shown("thinking"));
+    wait_chat_state(&mut first, "director", "thinking");
     first.hangup();
 
     let mut second = TuiPty::spawn(&world, 28, 110, &[]);
-    second.wait_for("reconnected to in-flight turn", WAIT, |t| {
-        addressed(t, "director") && t.shown("director thinking")
-    });
+    wait_chat_state(&mut second, "director", "thinking");
     let assert_same = || {
         assert_eq!(world.row("director")["id"], id);
         assert_eq!(world.daemon_pid(), Some(daemon));
@@ -1492,26 +1490,26 @@ fn chat_mode(terminal: &TuiPty, mode: &str) -> bool {
 }
 
 fn composer_rule_cells<'a>(terminal: &'a TuiPty, activity: &str) -> Option<Vec<&'a Cell>> {
-    // Read the glyphs and ANSI colors painted on the named composer rule,
-    // not escape traffic or changing text elsewhere in the terminal.
-    let prefix = format!(" {activity} ");
-    terminal
-        .screen_rows()
-        .iter()
-        .enumerate()
-        .find_map(|(row, line)| {
-            let width = line
-                .strip_prefix(&prefix)?
-                .chars()
-                .take_while(|ch| matches!(ch, '─' | '·' | '•' | '●'))
-                .count();
-            let start = prefix.width();
-            (width >= 4).then(|| {
-                (start..start + width)
-                    .map(|x| terminal.cell(row, x).expect("painted rule cell"))
-                    .collect()
-            })
-        })
+    // These journeys have a one-line editor and no held/queued rows. Read
+    // its rule, never the similar separator below the chat header.
+    let rows = terminal.screen_rows();
+    let row = rows.len().checked_sub(3)?;
+    let prefix = if activity.is_empty() {
+        String::new()
+    } else {
+        format!(" {activity} ")
+    };
+    let width = rows[row]
+        .strip_prefix(&prefix)?
+        .chars()
+        .take_while(|ch| matches!(ch, '─' | '·' | '•' | '●'))
+        .count();
+    let start = prefix.width();
+    (width >= 4).then(|| {
+        (start..start + width)
+            .map(|x| terminal.cell(row, x).expect("painted rule cell"))
+            .collect()
+    })
 }
 
 fn echo_frame(cells: &[&Cell], border: Color, ink: Color, bold: bool) -> Option<String> {
@@ -1551,7 +1549,7 @@ fn static_rule(terminal: &TuiPty, activity: &str) -> bool {
 }
 
 fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, activity: &str, message: &str) {
-    terminal.wait_for("named working composer rule", Duration::from_secs(8), |t| {
+    terminal.wait_for("working composer rule", Duration::from_secs(8), |t| {
         composer_rule_cells(t, activity)
             .is_some_and(|cells| echo_frame(&cells, Color::Idx(2), Color::Default, true).is_some())
             && (message.is_empty() || t.shown(message))
@@ -1607,7 +1605,7 @@ fn stays_stopped(terminal: &mut TuiPty, rule: &str, message: &str) {
 }
 
 #[test]
-fn composer_echo_stays_beside_the_label_with_distinct_normal_and_insert_ink() {
+fn composer_echo_uses_the_full_unlabeled_rule_with_distinct_normal_and_insert_ink() {
     for width in [28, 54, 120] {
         let (world, peer, mut terminal) = adversarial_world("spinner", 28, width);
         peer.push_row(json!({"id":"w1","name":"w1","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
@@ -1631,10 +1629,10 @@ fn composer_echo_stays_beside_the_label_with_distinct_normal_and_insert_ink() {
                         if t.footer().split_whitespace().next() != Some(mode) {
                             return false;
                         }
-                        let Some(cells) = composer_rule_cells(t, "w1 thinking") else {
+                        let Some(cells) = composer_rule_cells(t, "") else {
                             return false;
                         };
-                        assert_eq!(cells.len(), usize::from(width) - " w1 thinking ".width());
+                        assert_eq!(cells.len(), usize::from(width));
                         let Some(frame) = echo_frame(&cells, border, ink, bold) else {
                             return false;
                         };
@@ -1689,39 +1687,42 @@ fn composer_echo_animates_for_confirmed_tree_work_not_pending_requests() {
     // The thinking row queued a chat-state read behind the pending Send.
     // Gone progress alone does not mean the peer has finished that read.
     terminal.wait_for("turn remains active after the chat refresh", WAIT, |t| {
-        composer_rule_cells(t, "w1 thinking").is_some()
+        t.current_chat_telemetry()
+            .is_some_and(|row| row.contains("· thinking"))
+            && composer_rule_cells(t, "").is_some()
             && !t.shown("Sending to w1")
             && chat_mode(t, "Quiet")
     });
     assert!(!terminal.footer().contains("Message accepted"));
-    animates(&mut terminal, &peer, "w1 thinking", "");
+    animates(&mut terminal, &peer, "", "");
     assert!(terminal.shown("original edited while waiting"));
     terminal.send(b"\x03");
     terminal.wait_for("interrupt pending", Duration::from_secs(8), |_| {
         peer.interrupts().len() == 1
     });
     assert_eq!(peer.interrupts()[0]["id"], "w1");
-    animates(&mut terminal, &peer, "w1 thinking", "Interrupting w1");
+    animates(&mut terminal, &peer, "", "Interrupting w1");
     peer.release_interrupt();
     terminal.wait_for("All presentation refreshed after Interrupt", WAIT, |t| {
         chat_mode(t, "All")
     });
-    stopped(&mut terminal, "w1 idle", "Interrupt requested for w1");
+    wait_chat_state(&mut terminal, "w1", "idle");
+    stopped(&mut terminal, "", "Interrupt requested for w1");
     assert!(terminal.shown("original edited while waiting"));
     peer.push_row(json!({"id":"w2","name":"w2","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
-    stays_stopped(&mut terminal, "w1 idle", "Interrupt requested for w1");
+    stays_stopped(&mut terminal, "", "Interrupt requested for w1");
 
     let mut deep = json!({"id":"deep","name":"deep","role":"worker","depth":2,"parentId":"lead","harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"tool","openRequests":0});
     peer.push_row(deep.clone());
     animates(
         &mut terminal,
         &peer,
-        "w1 idle · deep tool",
+        "deep tool",
         "Interrupt requested for w1",
     );
     deep["status"] = json!("idle");
     peer.push_row(deep);
-    stays_stopped(&mut terminal, "w1 idle", "Interrupt requested for w1");
+    stays_stopped(&mut terminal, "", "Interrupt requested for w1");
 
     terminal.send(b"\x1b[27u%vdi/name Spinner journey\r");
     terminal.wait_for("session-name control", Duration::from_secs(8), |_| {
@@ -1731,27 +1732,27 @@ fn composer_echo_animates_for_confirmed_tree_work_not_pending_requests() {
         peer.controls()[0]["action"],
         json!({"kind":"set_session_name","data":{"name":"Spinner journey"}})
     );
-    stopped(&mut terminal, "w1 idle", "Updating w1's session name");
+    stopped(&mut terminal, "", "Updating w1's session name");
     peer.release_control(0);
     stopped(
         &mut terminal,
-        "w1 idle",
+        "",
         "Updated w1's session name to Spinner journey",
     );
     terminal.send(b"/name Rejected\r");
     terminal.wait_for("second control", Duration::from_secs(8), |_| {
         peer.controls().len() == 2
     });
-    stopped(&mut terminal, "w1 idle", "Updating w1's session name");
+    stopped(&mut terminal, "", "Updating w1's session name");
     assert!(!terminal.shown("/name Rejected"));
     peer.release_control(1);
-    stopped(&mut terminal, "w1 idle", "Name w1 not confirmed");
+    stopped(&mut terminal, "", "Name w1 not confirmed");
     assert!(!terminal.shown("/name Rejected"));
     terminal.key(b"\x1b[27u\x1b[27u ak");
     wait_shown(&mut terminal, "Kill w1?");
     terminal.key(pty::ESC);
     terminal.wait_for("cancelled Kill returns to static composer", WAIT, |t| {
-        !t.shown("Kill w1?") && static_rule(t, "w1 idle")
+        !t.shown("Kill w1?") && static_rule(t, "")
     });
     assert!(!peer.calls().iter().any(|call| call == "agents.stop"));
     assert_eq!(peer.sent().len(), 1);
@@ -2398,7 +2399,10 @@ fn push_transcript_rows_focus_and_reconnect_do_not_poll_or_duplicate() {
     peer.push_row(json!({"id":"w2","name":"w2","role":"worker","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
     choose_unrooted_chat(&mut terminal, b"\x1b[B", "w2");
     terminal.wait_for("focus follows selection", Duration::from_secs(8), |t| {
-        addressed(t, "w2") && t.shown("w2 thinking") && peer.call_count("transcript.get") == 5
+        addressed(t, "w2")
+            && t.current_chat_telemetry()
+                .is_some_and(|row| row.contains("· thinking"))
+            && peer.call_count("transcript.get") == 5
     });
     terminal.collect(Duration::from_millis(800));
     assert_eq!(peer.call_count("agents.list"), 3);
@@ -2975,7 +2979,7 @@ fn retired_project_set_aside_chords_do_not_navigate_or_mutate() {
             t.shown("Project desk") && lead_row(t)
         });
         tui.send(b"j\r");
-        review_operation(&mut tui, "Lead / Overview", "Lead · lead chat");
+        review_operation(&mut tui, "Lead / Overview", "› Lead ");
 
         for suffix in *b"sf" {
             tui.send(b" p");
@@ -4605,10 +4609,16 @@ fn wait_recipient(terminal: &mut TuiPty, name: &str) {
     // Restoring the address can precede the authoritative snapshot. Wait
     // for current session telemetry before using a scope-checked command.
     terminal.wait_for(&format!("current address To {name}"), WAIT, |t| {
+        addressed_to(t, name) && t.current_chat_telemetry().is_some()
+    });
+}
+
+fn wait_chat_state(terminal: &mut TuiPty, name: &str, state: &str) {
+    let label = format!("· {state}");
+    terminal.wait_for(&format!("{name} {state}"), WAIT, |t| {
         addressed_to(t, name)
-            && t.screen_rows()
-                .iter()
-                .any(|row| row.starts_with("ctx ") && !row.contains(" · stale"))
+            && t.current_chat_telemetry()
+                .is_some_and(|row| row.contains(&label))
     });
 }
 
@@ -4744,8 +4754,7 @@ fn tui_agent_interrupt_corrects_general_then_its_still_busy_child() {
             assert_eq!(owner.row(&child)["status"], "thinking");
             choose_project_chat(&mut tui, name);
         }
-        wait_recipient(&mut tui, name);
-        wait_shown(&mut tui, &format!("{name} thinking"));
+        wait_chat_state(&mut tui, name, "thinking");
         tui.send(b"icorrect course\x1b[27u a");
         wait_shown(&mut tui, "x  Interrupt");
         assert!(!tui.shown("Interrupt…"));
@@ -4758,12 +4767,12 @@ fn tui_agent_interrupt_corrects_general_then_its_still_busy_child() {
         tui.send(b"\x1b[120;1:2u\x1b[120;1:3u");
         owner.idle(id);
         wait_shown(&mut tui, &format!("Interrupt requested for {name}"));
-        wait_shown(&mut tui, &format!("{name} idle"));
+        wait_chat_state(&mut tui, name, "idle");
         assert!(tui.shown("correct course"));
         tui.send(b"\r");
         wait_shown(&mut tui, "course corrected");
         owner.idle(id);
-        wait_shown(&mut tui, &format!("{name} idle"));
+        wait_chat_state(&mut tui, name, "idle");
         tui.send(b" ax");
         wait_shown(&mut tui, "Command unavailable here");
         tui.send(pty::ESC);
@@ -5862,7 +5871,7 @@ fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held
     wait_shown(&mut terminal, "▸ Lead");
     assert!(!terminal.shown("Deep"));
     terminal.send(b"j\r");
-    review_operation(&mut terminal, "Lead / Overview", "Lead · lead chat");
+    review_operation(&mut terminal, "Lead / Overview", "› Lead ");
     terminal.send(b" pl");
     wait_recipient(&mut terminal, "Lead");
     terminal.send(b"iLead draft\x1b[27u\x1b[27u tp");
@@ -5964,7 +5973,7 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
     wait_shown(&mut terminal, "▸ Lead");
     assert!(!terminal.shown("Deep"));
     terminal.send(b"j\r");
-    review_operation(&mut terminal, "Lead / Overview", "Lead · lead chat");
+    review_operation(&mut terminal, "Lead / Overview", "› Lead ");
     terminal.send(b" pl");
     wait_recipient(&mut terminal, "Lead");
     terminal.send(b"iLead draft\x1b[27u\x1b[27u");

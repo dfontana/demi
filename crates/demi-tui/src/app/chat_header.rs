@@ -91,6 +91,73 @@ pub(super) fn project_status_style(agent: &AgentRow) -> Style {
     }
 }
 
+fn header_state(agent: &AgentRow, current: bool, width: usize) -> String {
+    if !current {
+        "stale".into()
+    } else if width <= 44
+        && agent.status == RunStatus::WaitingInput
+        && agent.lifecycle == Lifecycle::Running
+    {
+        "waiting".into()
+    } else {
+        super::chat_details::session_status(agent)
+    }
+}
+
+/// Keep the recipient's state and stale-workspace warning together. If even
+/// the short warning would displace the state, use one more header row.
+fn usage_lines(
+    agent: &AgentRow,
+    current: bool,
+    width: usize,
+) -> (Line<'static>, Option<Line<'static>>) {
+    let usage = current.then_some(agent.usage.as_ref()).flatten();
+    let mut metrics = Line::from(vec![
+        Span::styled(super::chat_details::context_summary(usage), theme::MUTED),
+        Span::raw("  "),
+        Span::styled(super::chat_details::usd(usage), theme::ACCENT),
+    ]);
+    let style = if current {
+        project_status_style(agent)
+    } else {
+        theme::ATTENTION
+    };
+    let state = Span::styled(header_state(agent, current, width), style);
+    let diff = agent
+        .diffstat
+        .filter(|_| current && agent.role != Role::Director)
+        .map(|diff| format!(" · {} files +{} -{}", diff.files, diff.added, diff.removed));
+    let inline = metrics.width() + 3 + state.width();
+    let warning = if agent.workspace_stale {
+        " · ws stale".width()
+    } else {
+        0
+    };
+    let split = inline + warning > width;
+    let mut extra = split.then(Line::default);
+    let line = extra.as_mut().unwrap_or(&mut metrics);
+    if !split {
+        line.push_span(Span::styled(" · ", theme::MUTED));
+    }
+    line.push_span(state);
+    if agent.workspace_stale {
+        let diff_width = diff.as_ref().map_or(0, |label| label.width());
+        let stale = if line.width() + " · workspace stale".width() + diff_width <= width {
+            "workspace stale"
+        } else {
+            "ws stale"
+        };
+        line.push_span(Span::styled(" · ", theme::MUTED));
+        line.push_span(Span::styled(stale, theme::ATTENTION));
+    }
+    if let Some(label) = diff
+        && line.width() + label.width() <= width
+    {
+        line.push_span(Span::styled(label, theme::MUTED));
+    }
+    (metrics, extra)
+}
+
 const PROJECT_PILL: Style = Style::new()
     .fg(Color::Rgb(40, 105, 131)) // Rosé Pine Dawn pine
     .bg(Color::Rgb(250, 244, 237)) // Dawn base, shown as text under reverse video
@@ -462,8 +529,11 @@ impl App {
             address_width
         };
         let inline_mode = model_end + mode.width() < width;
-        let has_rule =
-            area.height > 3 + u16::from(split_model) + u16::from(super::has_header_location(agent));
+        let (usage, state) = usage_lines(agent, current, width);
+        let has_rule = area.height
+            > 3 + u16::from(split_model)
+                + u16::from(state.is_some())
+                + u16::from(super::has_header_location(agent));
         let overflow = if area.height >= 2 {
             let (nav, overflow) =
                 self.navigation_line(area, agent, (!inline_mode).then_some(mode), has_rule);
@@ -502,74 +572,16 @@ impl App {
             lines.push(Line::from(cells));
         }
         if lines.len() < usize::from(area.height) {
-            let usage = current.then_some(agent.usage.as_ref()).flatten();
-            let mut cells = vec![
-                Span::styled(super::chat_details::context_summary(usage), theme::MUTED),
-                Span::raw("  "),
-                Span::styled(super::chat_details::usd(usage), theme::ACCENT),
-            ];
-            let state = if !current {
-                "stale".into()
-            } else if width <= 44
-                && agent.status == RunStatus::WaitingInput
-                && agent.lifecycle == Lifecycle::Running
-            {
-                "waiting".into()
-            } else {
-                super::chat_details::session_status(agent)
-            };
-            let mut secondary = vec![(
-                state,
-                if current {
-                    project_status_style(agent)
-                } else {
-                    theme::ATTENTION
-                },
-            )];
-            if agent.workspace_stale {
-                secondary.push(("workspace stale".into(), theme::ATTENTION));
-            }
-            if let Some(diff) = agent
-                .diffstat
-                .filter(|_| current && agent.role != Role::Director)
-            {
-                secondary.push((
-                    format!(
-                        "diff {} files +{} -{}",
-                        diff.files, diff.added, diff.removed
-                    ),
-                    theme::MUTED,
-                ));
-            }
-            let mut used: usize = cells.iter().map(Span::width).sum();
-            if agent.workspace_stale
-                && used + " · ws stale".width() <= width
-                && used
-                    + 2
-                    + secondary
-                        .iter()
-                        .map(|(value, _)| value.width() + 3)
-                        .sum::<usize>()
-                    > width
-            {
-                cells.push(Span::styled(" · ws stale", theme::ATTENTION));
-                used += " · ws stale".width();
-                secondary.retain(|(value, _)| value != "workspace stale");
-            }
-            for (label, style) in secondary {
-                if used + 3 + label.width() <= width {
-                    used += 3 + label.width();
-                    cells.extend([
-                        Span::styled(" · ", theme::MUTED),
-                        Span::styled(label, style),
-                    ]);
-                }
-            }
-            if used <= width {
+            if usage.width() <= width {
                 self.chat_header.usage =
-                    Rect::new(area.x, area.y + lines.len() as u16, used as u16, 1);
+                    Rect::new(area.x, area.y + lines.len() as u16, usage.width() as u16, 1);
             }
-            lines.push(wrap::truncate(Line::from(cells), width));
+            lines.push(wrap::truncate(usage, width));
+            if lines.len() < usize::from(area.height)
+                && let Some(state) = state
+            {
+                lines.push(wrap::truncate(state, width));
+            }
         }
         if lines.len() < usize::from(area.height)
             && let Some(stage) = self.lightweight_stage_label(&agent.id)
@@ -617,11 +629,10 @@ impl App {
             .chat_header
             .tags
             .label(agent, &self.agents, width.saturating_sub(3));
-        if name.width() + super::chat_details::model_label(agent).width() + 5 <= width {
-            3
-        } else {
-            4
-        }
+        let split_model =
+            name.width() + super::chat_details::model_label(agent).width() + 5 > width;
+        let (_, state) = usage_lines(agent, self.telemetry_current(), width);
+        3 + u16::from(split_model) + u16::from(state.is_some())
     }
 
     // A command chooser may retain a different lead while this header still

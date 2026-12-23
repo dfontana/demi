@@ -1,4 +1,5 @@
 {
+  "working_tree": true,
   "title": "Leader menu",
   "caption": "Press Space, then the command letter. The complete chord acts immediately. Space q quits a clean TUI; only a nonempty local draft or the exact TUI-local operation ID needed for an unsettled handoff/action opens the named Quit review. An empty New project composer, other agents, or an attached Pi alone do not.",
   "note": "Space opens on a fresh Normal boundary. This General example includes New project. Backspace steps up in a submenu; Esc cancels. Unknown keys stay in the menu. The exact target is checked before effects. Only consequence reviews require another accept key.",
@@ -89,7 +90,7 @@
     "54": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}           {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
       "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}                {iris-bold}idle",
-      "{muted}ctx 42k/200k · 21%   $3.4217{}                     {pine-bold}Quiet",
+      "{muted}42k/200k · 21%   $3.4217{}                         {pine-bold}Quiet",
       "{line}──────────────────────────────────────────────────────",
       "",
       "",
@@ -112,14 +113,14 @@
       "{pine-on-f2e9e1-bold:blankproject} n {} {:blankproject}New project",
       "{muted:general}Esc cancel{}                             {pine-bold:keymap}? Key reference",
       "",
-      "{pine-bold:usage}To Demi{} {line:moving}───────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}───────────────────────────────────────────{} {iris-bold}Draft kept",
       "If that slips, move the preview to                    ",
       "{muted}NORMAL  Esc cancels menu{}                      {pine-bold:xmcp}MCP 2 on"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}    {pine-on-f2e9e1-bold:forms}◆ 2   Updates 2 ",
       "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}  {iris-bold}idle",
-      "{muted}ctx 42k/200k · 21%   $3.4217{}       {pine-bold}Quiet",
+      "{muted}42k/200k · 21%   $3.4217{}           {pine-bold}Quiet",
       "{line}────────────────────────────────────────",
       "",
       "{rose-bold}Can we show the preview at noon?",
@@ -154,14 +155,14 @@
       "{pine-on-f2e9e1-bold:blankproject} n {} {:blankproject}New project",
       "{muted:general}Esc cancel{}                        {pine-bold:keymap}? Keys",
       "",
-      "{pine-bold:usage}To Demi{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}─────────────────────────────{} {iris-bold}Draft kept",
       "If that slips, move the preview to      ",
       "{muted}NORMAL  Esc cancels menu{}             {pine-bold:xmcp}MCP"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}    {pine-on-f2e9e1-bold:forms}◆ 2   Updates 2 ",
       "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}  {iris-bold}idle",
-      "{muted}ctx 42k/200k · 21%   $3.4217{}       {pine-bold}Quiet",
+      "{muted}42k/200k · 21%   $3.4217{}           {pine-bold}Quiet",
       "{line}────────────────────────────────────────",
       "",
       "",
@@ -178,14 +179,14 @@
       "{pine-on-f2e9e1-bold:blankproject} n {} {:blankproject}New project",
       "{muted:general}Esc cancel{}                        {pine-bold:keymap}? Keys",
       "",
-      "{pine-bold:usage}To Demi{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}─────────────────────────────{} {iris-bold}Draft kept",
       "If that slips, move the preview to      ",
       "{muted}NORMAL  Esc cancels menu{}             {pine-bold:xmcp}MCP"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                     {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
       "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}                                          {iris-bold}idle",
-      "{muted}ctx 42k/200k · 21%   $3.4217{}                                               {pine-bold}Quiet",
+      "{muted}42k/200k · 21%   $3.4217{}                                                   {pine-bold}Quiet",
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "",
       "{rose-bold}Can we show the preview at noon?",
@@ -204,14 +205,14 @@
       "{pine-on-f2e9e1-bold:blankproject} n {} {:blankproject}New project",
       "{muted:general}Esc cancel{}                                                       {pine-bold:keymap}? Key reference",
       "",
-      "{pine-bold:usage}To Demi{} {line:moving}─────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}─────────────────────────────────────────────────────────────────────{} {iris-bold}Draft kept",
       "If that slips, move the preview to                                              ",
       "{muted}NORMAL  Esc cancels menu{}                                                {pine-bold:xmcp}MCP 2 on"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                                                             {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
       "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}                                                                                  {iris-bold}idle",
-      "{muted}ctx 42k/200k · 21%   $3.4217{}                                                                                       {pine-bold}Quiet",
+      "{muted}42k/200k · 21%   $3.4217{}                                                                                           {pine-bold}Quiet",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "{rose-bold}Can we show the preview at noon?",
@@ -230,7 +231,7 @@
       "{pine-on-f2e9e1-bold:blankproject} n {} {:blankproject}New project",
       "{muted:general}Esc cancel{}                                                                                               {pine-bold:keymap}? Key reference",
       "",
-      "{pine-bold:usage}To Demi{} {line:moving}─────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}─────────────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold}Draft kept",
       "If that slips, move the preview to                                                                                      ",
       "{muted}NORMAL  Esc cancels menu{}                                                                                        {pine-bold:xmcp}MCP 2 on"
     ]

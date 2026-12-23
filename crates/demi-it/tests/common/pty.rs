@@ -411,6 +411,16 @@ impl TuiPty {
             .collect()
     }
 
+    /// In chat the model may wrap onto its own row. Match the usage ratio in
+    /// the header, not a state word echoed in the transcript or composer.
+    pub fn current_chat_telemetry(&self) -> Option<String> {
+        self.screen_rows().into_iter().skip(2).take(2).find(|row| {
+            row.split_once(" · ")
+                .is_some_and(|(ratio, _)| ratio.contains('/') && !ratio.contains(' '))
+                && !row.contains(" · stale")
+        })
+    }
+
     pub fn footer(&self) -> String {
         self.screen_rows()
             .last()

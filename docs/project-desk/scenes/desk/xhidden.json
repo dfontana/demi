@@ -13,7 +13,7 @@
     [
       "Example",
       "Working chat",
-      "xteam"
+      "xbusy"
     ],
     [
       "Example",
@@ -48,7 +48,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
       "",
       "{pine-bold:xshelf}Enter open{}                            {muted:xbusy}Esc General"
     ],
@@ -90,7 +90,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
       "",
       "{pine-bold:xshelf}Enter open{}              {muted:xbusy}Esc General"
     ],
@@ -114,7 +114,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
       "",
       "{pine-bold:xshelf}Enter open{}              {muted:xbusy}Esc General"
     ],
@@ -140,7 +140,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
       "{pine-bold:xshelf}Enter open{}                                                      {muted:xbusy}Esc General"
     ],
@@ -166,7 +166,7 @@
       "",
       "",
       "",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}Demi thinking{muted} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
       "{pine-bold:xshelf}Enter open{}                                                                                              {muted:xbusy}Esc General"
     ]

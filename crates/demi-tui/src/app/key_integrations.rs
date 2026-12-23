@@ -106,7 +106,7 @@ impl App {
             A::NewTopic => self.link.connected && self.desk_project_target().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::LookAtLead => self.desk_project_target().is_some(),
-            A::Identity | A::Active => self.chat_detail_available(),
+            A::Identity => self.chat_detail_available(),
             A::Workspace => self.key_workspace_details_target().is_some(),
             _ => unreachable!("not an integrated leader action"),
         }
@@ -273,7 +273,6 @@ impl App {
             A::NewTopic => self.new_project_topic(),
             A::CheckHandler => self.open_direct_details(),
             A::Identity => self.open_identity_usage(),
-            A::Active => self.open_active_tree(),
             A::Workspace => {
                 if let Some(target) = self.key_workspace_details_target() {
                     self.open_workspace_identity(&target);

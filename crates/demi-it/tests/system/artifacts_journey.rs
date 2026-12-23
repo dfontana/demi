@@ -130,9 +130,7 @@ fn chat(tui: &mut TuiPty, name: &str) {
     tui.wait_for(&address, WAIT, |t| {
         let rows = t.screen_rows();
         (rows[1].trim_end() == address || rows[1].starts_with(&format!("{address}  ")))
-            && rows
-                .iter()
-                .any(|row| row.starts_with("ctx ") && !row.contains("stale"))
+            && t.current_chat_telemetry().is_some()
     });
 }
 

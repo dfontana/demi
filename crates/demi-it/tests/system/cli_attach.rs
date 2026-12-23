@@ -214,9 +214,8 @@ fn open_worker_chat(terminal: &mut TuiPty, name: &str, moves: &[u8]) {
     terminal.wait_for("director General with current idle telemetry", WAIT, |t| {
         t.shown("General")
             && t.shown("To director  ")
-            && t.screen_rows()
-                .iter()
-                .any(|row| row.starts_with("ctx ") && row.contains("· idle"))
+            && t.current_chat_telemetry()
+                .is_some_and(|row| row.contains("· idle"))
     });
     let desk_row = |t: &TuiPty, marker: char| {
         let prefix = format!("{marker} {name}");

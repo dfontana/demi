@@ -2,7 +2,6 @@
 //! of how any of its chats are placed on disk.
 use super::*;
 
-const LEAD_CHAT: &str = " · lead chat";
 const COLUMN_GAP: usize = 2;
 const MIN_NAME: usize = 7;
 const CONTEXT_GAP: &str = " · ";
@@ -65,6 +64,37 @@ impl App {
         // Show the chat's own state. A nested worker is not an Overview chat
         // row, even if that worker has an actionable branch request here.
         let work = self.desk_work_status(row, BranchWork::Clear, needs_owner);
+        let status = if self.authoritative_snapshot_received && !self.telemetry_current() {
+            "Status unknown".to_owned()
+        } else if work.report_issue() {
+            work.label.clone()
+        } else {
+            let status = super::super::chat_details::session_status(row);
+            if status == "idle" {
+                "Idle".to_owned()
+            } else {
+                status
+            }
+        };
+        let visible_status = overview_visible_status(self.desk.pane.width, &status);
+        let name_room = usize::from(self.desk.pane.width).saturating_sub(
+            "  ".width()
+                + visible_status.width()
+                + COLUMN_GAP * usize::from(!visible_status.is_empty()),
+        );
+        let name = self.desk_agent_label(&row.id, name_room);
+        let location = super::super::workspace_header_label(row);
+        let workspace_inline = location.as_ref().is_some_and(|location| {
+            name.width() + CONTEXT_GAP.width() + location.width() <= name_room
+        });
+        let title = if workspace_inline {
+            format!(
+                "{name}{CONTEXT_GAP}{}",
+                location.as_deref().unwrap_or_default()
+            )
+        } else {
+            name
+        };
         let mut context = Vec::new();
         if self.desk_chat_draft_present(&row.id) {
             context.push("Draft held".to_owned());
@@ -72,23 +102,28 @@ impl App {
         if row.held > 0 {
             context.push(format!("{} held", row.held));
         }
+        if let Some(cue) = work.exceptional_turn() {
+            context.push(cue.to_owned());
+        }
         let workspace_stale = self.telemetry_current() && row.workspace_stale;
         if workspace_stale {
             context.push("WS stale".to_owned());
         }
         // Reserve space for local cues first. Keep the tail of a long
-        // workspace name visible: collision suffixes are at the end.
+        // workspace name visible when it needs the secondary line.
         let used: usize = context
             .iter()
             .map(|cue| cue.width() + CONTEXT_GAP.width())
             .sum();
         let room = usize::from(self.desk.pane.width).saturating_sub(3 + used);
-        if let Some(location) = super::super::workspace_header_label(row) {
-            let workspace = location.strip_prefix("ws:").unwrap_or(&location);
-            context.push(format!(
-                "ws:{}",
-                compact_tail(workspace, room.saturating_sub(3))
-            ));
+        if let Some(location) = location {
+            if !workspace_inline {
+                let workspace = location.strip_prefix("ws:").unwrap_or(&location);
+                context.push(format!(
+                    "ws:{}",
+                    compact_tail(workspace, room.saturating_sub(3))
+                ));
+            }
         } else if row.lightweight_name_revision.is_some() {
             context.push("No workspace".to_owned());
         } else if !row.cwd.as_os_str().is_empty() {
@@ -106,24 +141,9 @@ impl App {
                 context.push(preview);
             }
         }
-        if let Some(turn) = work.last_turn() {
-            context.push(turn);
-        }
-        let status = if self.authoritative_snapshot_received && !self.telemetry_current() {
-            "Status unknown".to_owned()
-        } else if work.report_issue() {
-            work.label.clone()
-        } else {
-            let status = super::super::chat_details::session_status(row);
-            if status == "idle" {
-                "Idle".to_owned()
-            } else {
-                status
-            }
-        };
         Row::new(
             RowId::Chat(row.id.clone()),
-            "",
+            title,
             status,
             context.join(CONTEXT_GAP),
         )
@@ -132,40 +152,6 @@ impl App {
         } else {
             theme::MUTED
         })
-    }
-
-    pub(super) fn overview_chat_line(
-        &self,
-        width: u16,
-        lead: &AgentId,
-        agent: &AgentId,
-        row: &Row,
-        selected: bool,
-    ) -> Line<'static> {
-        let marker = if selected { "› " } else { "  " };
-        let suffix = if lead == agent { LEAD_CHAT } else { "" };
-        let room = usize::from(width).saturating_sub(marker.width());
-        let suffix = if room >= suffix.width() + MIN_NAME {
-            suffix
-        } else {
-            ""
-        };
-        let room = room.saturating_sub(suffix.width());
-        let status = if row.right.width() <= usize::from(width) / 2
-            && room >= row.right.width() + COLUMN_GAP + MIN_NAME
-        {
-            row.right.as_str()
-        } else {
-            ""
-        };
-        // Size the name before drawing, so clipping does not strip its
-        // stable identity tag when two chats share a long display name.
-        let name = self.desk_agent_label(
-            agent,
-            room.saturating_sub(status.width() + COLUMN_GAP * usize::from(!status.is_empty())),
-        );
-        let title = format!("{marker}{name}{suffix}");
-        desk_columns(width, &title, status, row.right_style).0
     }
 
     pub(super) fn draw_overview_notes(
@@ -207,5 +193,14 @@ impl App {
         if let Some(status) = self.overview_discussion_status(lead) {
             self.desk_line(frame, take_rows(area, 1), status, "", false, None);
         }
+    }
+}
+
+pub(super) fn overview_visible_status(width: u16, status: &str) -> &str {
+    let room = usize::from(width).saturating_sub("  ".width());
+    if status.width() <= usize::from(width) / 2 && room >= status.width() + COLUMN_GAP + MIN_NAME {
+        status
+    } else {
+        ""
     }
 }

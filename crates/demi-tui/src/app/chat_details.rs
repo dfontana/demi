@@ -1,7 +1,6 @@
-//! Read-only, exact-recipient telemetry and director-tree activity.
+//! Read-only identity/workspace details and shared director-tree work evidence.
 
 use super::board::safe_inline;
-use super::chat_identity::shorten_name;
 use super::tree::{lifecycle_name, row_forest};
 use super::{App, Focus, InputOwner, Link, workspace_header_label};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
@@ -12,7 +11,6 @@ use demi_protocol::ids::{AgentId, Timestamp};
 use demi_render::{theme, wrap};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
@@ -22,7 +20,6 @@ const UNKNOWN: &str = "—";
 pub(super) enum DetailKind {
     Identity,
     Workspace,
-    Activity,
 }
 
 pub(super) struct ChatDetail {
@@ -92,7 +89,7 @@ pub(super) fn context_summary(usage: Option<&UsageSnapshot>) -> String {
         .and_then(|c| c.percent)
         .filter(|n| n.is_finite() && *n >= 0.0)
         .map_or_else(|| UNKNOWN.into(), |n| format!("{n:.0}%"));
-    format!("ctx {used}/{window} · {percent}")
+    format!("{used}/{window} · {percent}")
 }
 
 fn grouped(n: u64) -> String {
@@ -130,15 +127,12 @@ pub(super) fn confirms_work(row: &AgentRow) -> bool {
 
 pub(super) struct Activity<'a> {
     pub root: &'a AgentRow,
-    pub rows: Vec<(&'a AgentRow, usize)>,
+    pub rows: Vec<&'a AgentRow>,
 }
 
 impl<'a> Activity<'a> {
     pub(super) fn working(&self) -> impl Iterator<Item = &'a AgentRow> + '_ {
-        self.rows
-            .iter()
-            .map(|(row, _)| *row)
-            .filter(|row| confirms_work(row))
+        self.rows.iter().copied().filter(|row| confirms_work(row))
     }
 }
 
@@ -174,9 +168,7 @@ impl App {
         let rows = self
             .chat_rows()
             .into_iter()
-            .filter_map(|entry| {
-                (root(&entry.row.id)?.id == director.id).then_some((entry.row, entry.level))
-            })
+            .filter_map(|entry| (root(&entry.row.id)?.id == director.id).then_some(entry.row))
             .collect();
         Some(Activity {
             root: director,
@@ -190,11 +182,12 @@ impl App {
     }
 
     pub(super) fn open_identity_usage(&mut self) {
-        self.open_recipient_detail(DetailKind::Identity);
-    }
-
-    pub(super) fn open_active_tree(&mut self) {
-        self.open_recipient_detail(DetailKind::Activity);
+        if self.input_owner() != InputOwner::Pane || !self.chat_detail_available() {
+            return;
+        }
+        if let Some(recipient) = self.selected.clone() {
+            self.open_chat_detail(DetailKind::Identity, recipient.clone(), recipient);
+        }
     }
 
     /// Project workspace is a read, not a selection. The caller passes the
@@ -215,7 +208,7 @@ impl App {
         if target != &origin
             && !self.activity_scope(&origin).is_some_and(|scope| {
                 agent.parent_id.as_ref() == Some(&scope.root.id)
-                    && scope.rows.iter().any(|(row, _)| &row.id == target)
+                    && scope.rows.iter().any(|row| &row.id == target)
             })
         {
             return;
@@ -227,15 +220,6 @@ impl App {
         self.input_owner() == InputOwner::Desk
             && self.desk_is_open()
             && !self.desk_topic_entry_active()
-    }
-
-    fn open_recipient_detail(&mut self, kind: DetailKind) {
-        if self.input_owner() != InputOwner::Pane || !self.chat_detail_available() {
-            return;
-        }
-        if let Some(recipient) = self.selected.clone() {
-            self.open_chat_detail(kind, recipient.clone(), recipient);
-        }
     }
 
     fn open_chat_detail(&mut self, kind: DetailKind, origin: AgentId, recipient: AgentId) {
@@ -320,10 +304,7 @@ impl App {
         }
         let width = usize::from(area.width);
         let height = usize::from(area.height);
-        let (title, lines) = match detail.kind {
-            DetailKind::Identity | DetailKind::Workspace => self.identity_page(detail),
-            DetailKind::Activity => self.activity_page(detail, width),
-        };
+        let (title, lines) = self.identity_page(detail);
         let lines: Vec<_> = lines
             .into_iter()
             .flat_map(|line| wrap::wrap_line(line, width))
@@ -491,92 +472,6 @@ impl App {
             rows.splice(2.., workspace_rows);
         }
         (title, rows)
-    }
-
-    fn activity_page(&self, detail: &ChatDetail, width: usize) -> (String, Vec<Line<'static>>) {
-        if self.selected.as_ref() != Some(&detail.recipient) {
-            return (
-                "Activity".into(),
-                vec![Line::styled(
-                    "Recipient changed · Esc back",
-                    theme::ATTENTION,
-                )],
-            );
-        }
-        let Some(scope) = self
-            .activity_scope(&detail.recipient)
-            .filter(|scope| Some(&scope.root.id) == detail.root.as_ref())
-        else {
-            return (
-                "Activity".into(),
-                vec![Line::styled(
-                    "No confirmed director tree for this chat",
-                    theme::ATTENTION,
-                )],
-            );
-        };
-        let current = self.telemetry_current();
-        let title = format!(
-            "{} / Activity",
-            shorten_name(&safe_inline(&scope.root.name), width.saturating_sub(11))
-        );
-        let workers = scope
-            .working()
-            .filter(|row| row.id != scope.root.id)
-            .count();
-        let summary = if current {
-            format!("{workers} workers active · this director only")
-        } else {
-            "Stale · activity not confirmed".into()
-        };
-        let mut lines = vec![
-            Line::styled(
-                summary,
-                if current {
-                    theme::MUTED
-                } else {
-                    theme::ATTENTION
-                },
-            ),
-            Line::default(),
-        ];
-        lines.extend(scope.rows.into_iter().map(|(row, level)| {
-            let mark = if row.id == detail.recipient {
-                "› "
-            } else {
-                "  "
-            };
-            let indent = " ".repeat(level.min(width / 10) * 2);
-            let status = if current {
-                session_status(row)
-            } else {
-                UNKNOWN.to_owned()
-            };
-            let label = self.chat_header.tags.label(
-                row,
-                &self.agents,
-                width.saturating_sub(mark.len() + indent.len() + status.len() + 2),
-            );
-            let pad = width.saturating_sub(
-                mark.len()
-                    + indent.len()
-                    + unicode_width::UnicodeWidthStr::width(label.as_str())
-                    + status.len(),
-            );
-            Line::from(vec![
-                Span::styled(format!("{mark}{indent}{label}"), theme::ACCENT),
-                Span::raw(" ".repeat(pad)),
-                Span::styled(
-                    status,
-                    if current {
-                        super::chat_header::project_status_style(row)
-                    } else {
-                        Style::default()
-                    },
-                ),
-            ])
-        }));
-        (title, lines)
     }
 }
 

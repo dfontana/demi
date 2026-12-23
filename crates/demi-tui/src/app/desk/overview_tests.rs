@@ -4,6 +4,23 @@ use crate::app::{Snapshot, test_support::row};
 use crate::worker::Completion;
 use demi_protocol::agent::{Diffstat, RunStatus, SettledTurnSummary, StopReason};
 use demi_protocol::delivery::TurnStatus;
+use ratatui::{Terminal, backend::TestBackend};
+
+fn paint_overview_page(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| app.draw_project_desk(frame, frame.area(), false))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 #[test]
 fn overview_distinguishes_a_workspace_plan_from_an_active_checkout() {
@@ -123,7 +140,8 @@ fn overview_chat_scope_and_identity_do_not_depend_on_placement_kind_or_handler()
                 "{view}"
             );
             assert!(rows[1].subtitle.contains("2 held · /checkout/unbound"));
-            assert!(rows[1].subtitle.contains("Last turn #3: done"));
+            assert!(!rows[1].subtitle.contains("Last turn #3: done"));
+            assert!(!rows[0].title.contains("lead chat"));
             assert_eq!(rows[1].right, "stopped");
             assert!(rows[2].subtitle.contains("ws:lead-ws"));
             assert!(rows[3].subtitle.contains("7tsazr@"));
@@ -142,6 +160,192 @@ fn overview_chat_scope_and_identity_do_not_depend_on_placement_kind_or_handler()
             assert_eq!(app.selected.as_ref(), Some(&root));
         }
     }
+}
+
+#[test]
+fn overview_places_workspace_inline_only_when_it_does_not_shorten_the_chat_name() {
+    let mut app = populated();
+    app.agents[1].name = "Atlas".into();
+    app.agents[1].jj_workspace = Some("short".into());
+    app.open_project_desk();
+    app.open_project_overview("lead-a".into());
+    let view = paint(&mut app, 54, 28);
+    let row = app
+        .desk_rows()
+        .into_iter()
+        .find(|row| row.id == RowId::Chat("lead-a".into()))
+        .unwrap();
+    assert_eq!(row.title, "Atlas · ws:short@");
+    assert!(!row.subtitle.contains("ws:"), "{}", row.subtitle);
+    let line = view
+        .lines()
+        .nth(
+            app.desk
+                .hits
+                .iter()
+                .find(|hit| hit.action == Action::Row(RowId::Chat("lead-a".into())))
+                .unwrap()
+                .area
+                .y as usize,
+        )
+        .unwrap();
+    assert!(
+        line.contains("Atlas · ws:short@") && line.contains("Idle"),
+        "{line}"
+    );
+
+    let mut narrow = populated();
+    narrow.agents[1].name = "Atlas".into();
+    narrow.agents[1].jj_workspace = Some("demi-long-managed-workspace-name".into());
+    narrow.link.lists_due = true;
+    narrow.open_project_desk();
+    narrow.open_project_overview("lead-a".into());
+    let view = paint(&mut narrow, 40, 22);
+    let row = narrow
+        .desk_rows()
+        .into_iter()
+        .find(|row| row.id == RowId::Chat("lead-a".into()))
+        .unwrap();
+    assert_eq!(row.title, "Atlas");
+    assert!(row.subtitle.contains("ws:"), "{}", row.subtitle);
+    assert!(
+        view.contains("Status unknown") && view.contains("ws:"),
+        "{view}"
+    );
+    assert_eq!(view.matches("ws:").count(), 1, "{view}");
+}
+
+#[test]
+fn overview_mixed_rows_scroll_without_blank_gaps_or_painting_past_the_pane() {
+    let mut app = populated();
+    let lead: AgentId = "lead-a".into();
+    app.agents[1].name = "Atlas".into();
+    for index in 0..8 {
+        let mut worker = row(&format!("worker-{index}"));
+        worker.parent_id = Some(lead.clone());
+        if index % 2 == 0 {
+            worker.held = 1;
+        }
+        app.agents.push(worker);
+    }
+    app.open_project_desk();
+    app.open_project_overview(lead.clone());
+    let view = paint(&mut app, 40, 12);
+    assert!(view.contains("Atlas / Overview"), "{view}");
+    let rows = app.desk_rows();
+    for pair in app.desk.hits.windows(2) {
+        let (Action::Row(left), Action::Row(_)) = (&pair[0].action, &pair[1].action) else {
+            continue;
+        };
+        let Some(previous) = rows.iter().find(|row| &row.id == left) else {
+            continue;
+        };
+        if previous.subtitle.is_empty() {
+            assert_eq!(pair[1].area.y, pair[0].area.y + 1, "{view}");
+        }
+    }
+    let target = RowId::Chat("worker-7".into());
+    app.desk.select(Some(target.clone()));
+    let view = paint(&mut app, 40, 12);
+    assert!(app.desk.scroll > 0, "{view}");
+    assert!(app.desk.selection_visible, "{view}");
+    let hit = app
+        .desk
+        .hits
+        .iter()
+        .find(|hit| hit.action == Action::Row(target.clone()))
+        .unwrap();
+    assert!(hit.area.height > 0 && hit.area.bottom() <= app.desk.pane.bottom());
+    assert!(app.desk.pane.bottom() <= 12);
+    assert!(view.contains("Atlas / Overview"), "{view}");
+}
+
+#[test]
+fn overview_keeps_exceptional_last_turn_cues_without_turn_number_details() {
+    for (status, cue) in [
+        (TurnStatus::Error, "Last turn failed"),
+        (TurnStatus::Aborted, "Last turn aborted"),
+        (TurnStatus::Interrupted, "Last: interrupted"),
+        (TurnStatus::RateLimited, "Last: rate limited"),
+    ] {
+        let mut app = populated();
+        app.agents[3].lifecycle = Lifecycle::Parked { auto: None };
+        app.agents[3].last_settled_turn = Some(SettledTurnSummary {
+            turn: 17,
+            status,
+            report_outcome: None,
+        });
+        app.open_project_desk();
+        app.open_project_overview("lead-a".into());
+        let view = paint(&mut app, 40, 22);
+        let worker = app
+            .desk_rows()
+            .into_iter()
+            .find(|row| row.id == RowId::Chat("worker".into()))
+            .unwrap();
+        assert_eq!(worker.right, "parked");
+        assert!(worker.subtitle.contains(cue), "{}", worker.subtitle);
+        assert!(
+            view.contains(cue) && !view.contains("Last turn #17:"),
+            "{view}"
+        );
+    }
+}
+
+#[test]
+fn overview_keeps_scroll_offset_when_moving_up_with_two_line_rows() {
+    let mut app = populated();
+    let lead: AgentId = "lead-a".into();
+    app.agents[1].held = 1;
+    app.agents.retain(|row| row.id != AgentId::from("worker"));
+    for index in 0..5 {
+        let mut worker = row(&format!("worker-{index}"));
+        worker.parent_id = Some(lead.clone());
+        worker.cwd.clear();
+        worker.held = 1;
+        app.agents.push(worker);
+    }
+    app.open_project_desk();
+    app.open_project_overview(lead);
+    app.desk.select(Some(RowId::Chat("worker-4".into())));
+    let at_bottom = paint_overview_page(&mut app, 40, 13);
+    assert_eq!(app.desk.scroll, 1, "{at_bottom}");
+    let first_before = app
+        .desk
+        .hits
+        .iter()
+        .find_map(|hit| match &hit.action {
+            Action::Row(id) => Some((id.clone(), hit.area.y)),
+            _ => None,
+        })
+        .unwrap();
+
+    app.desk.select(Some(RowId::Chat("worker-3".into())));
+    let one_row_up = paint_overview_page(&mut app, 40, 13);
+    let first_after = app
+        .desk
+        .hits
+        .iter()
+        .find_map(|hit| match &hit.action {
+            Action::Row(id) => Some((id.clone(), hit.area.y)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(app.desk.scroll, 1, "{one_row_up}");
+    assert_eq!(first_after, first_before, "{one_row_up}");
+    assert!(
+        one_row_up
+            .lines()
+            .next()
+            .unwrap()
+            .contains("lead-a / Overview")
+    );
+    assert!(
+        app.desk
+            .hits
+            .iter()
+            .all(|hit| { hit.area.height > 0 && hit.area.bottom() <= app.desk.pane.bottom() })
+    );
 }
 
 #[test]

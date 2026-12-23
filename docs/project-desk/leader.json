@@ -23,7 +23,6 @@
     "label": "Chat",
     "commands": {
       "u": "Identity & usage",
-      "a": "Who’s active",
       "m": "Model",
       "t": "Thinking",
       "p": "MCP panel",

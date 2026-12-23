@@ -340,7 +340,7 @@ fn narrow_worker_transcript_selection_keeps_insert_through_outside_release() {
     );
     terminal.key(b"\r");
     terminal.wait_for("worker Overview and selected lead chat", WAIT, |t| {
-        t.shown("narrow-worker / Overview") && t.shown("› narrow-worker · lead chat")
+        t.shown("narrow-worker / Overview") && selected_desk_row(t, WORKER)
     });
     terminal.key(b"\r");
     terminal.wait_for("exact worker chat is addressed", WAIT, |t| {

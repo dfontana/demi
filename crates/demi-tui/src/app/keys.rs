@@ -1079,7 +1079,7 @@ impl App {
                 .is_some_and(|leader| leader.notice.is_some()),
             A::ToggleActivity => self.chat_presentation_available(),
             A::StartProject => self.can_start_project_from_general(),
-            A::Identity | A::Active => addressed && self.key_integrated_action_available(action),
+            A::Identity => addressed && self.key_integrated_action_available(action),
             A::Model | A::Thinking if self.project_prompt_page() => {
                 self.project_launch_controls_available()
             }
@@ -1148,7 +1148,6 @@ impl App {
             A::Desk
             | A::Updates
             | A::Identity
-            | A::Active
             | A::LookAtLead
             | A::NewTopic
             | A::CheckHandler

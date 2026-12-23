@@ -112,6 +112,21 @@ Keep screen-specific feedback scoped to that screen.
 >
 > **How to check it** …
 
+> **Prefer** showing a fact once on the current screen. Keep the chat
+> recipient and state in the header; use the composer rule for activity
+> elsewhere, not another copy of the same name and state.
+>
+> **Where this applies** Chat, Project Desk, Overview and New project.
+> Keep the full worker tree in the Desk (`Space w`) rather than maintaining
+> a second activity view.
+>
+> **Why** Repeated labels and default-state explanations compete with the
+> details that actually change.
+>
+> **How to check it** Compare an idle chat with a busy project at wide and
+> narrow widths. Check that the target, work by others, pending decisions
+> and non-default states such as an unconfirmed send are still legible.
+
 > **Prefer** a clearly framed, opaque `?` popup that lists local shortcuts
 > and points to `Space commands` once.
 >

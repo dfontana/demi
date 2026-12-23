@@ -191,7 +191,6 @@ enum Action {
         report: ObservedUpdate,
         acknowledge: bool,
     },
-    Updates,
     Acknowledge(ObservedUpdate),
     NewProject(AgentId),
     ProjectPrompt(project_start::PromptAction),
@@ -1127,7 +1126,6 @@ impl App {
             } => {
                 self.desk_open_report_lead(report, acknowledge);
             }
-            Action::Updates => self.open_project_updates(),
             Action::Acknowledge(report) => self.acknowledge_desk_report(report),
             Action::NewProject(root)
                 if self.desk.root.as_ref() == Some(&root)
@@ -1378,7 +1376,7 @@ impl App {
         }
         if standalone_heading
             && area.height >= 10
-            && !matches!(page, Page::Updates | Page::Report(..))
+            && !matches!(page, Page::Updates | Page::Report(..) | Page::NewProject)
         {
             let deck = take_rows(&mut area, 1);
             let (label, scope) = match &page {
@@ -1481,22 +1479,17 @@ impl App {
         mut area: Rect,
         back_in_heading: bool,
     ) {
-        // Place Back and Updates at stable right-edge positions; only publish
-        // clicks for labels that fit. No second copy of the shell key legend.
-        for (label, action, style) in [
-            (
-                if area.width >= 48 { "Esc back" } else { "Esc" },
-                (!back_in_heading).then_some(Action::Back),
-                theme::MUTED.bold(),
-            ),
-            ("Updates", Some(Action::Updates), theme::ACCENT),
-        ] {
-            let Some(action) = action else { continue };
+        // Keep only Back in the footer; Updates remains available from Space.
+        if !back_in_heading {
+            let label = if area.width >= 48 { "Esc back" } else { "Esc" };
             let width = label.width() as u16;
             if width <= area.width {
                 let at = Rect::new(area.right() - width, area.y, width, 1);
-                surface::draw_row(frame, at, Line::styled(label, style));
-                self.desk.hits.push(Hit { area: at, action });
+                surface::draw_row(frame, at, Line::styled(label, theme::MUTED.bold()));
+                self.desk.hits.push(Hit {
+                    area: at,
+                    action: Action::Back,
+                });
                 area.width = area.width.saturating_sub(width + 2);
             }
         }
@@ -1595,7 +1588,9 @@ impl App {
         let summary_height = work_height + u16::from(show_detail) + cue_height;
         area.height -= summary_height;
         let summary_area = Rect::new(area.x, area.bottom(), area.width, summary_height);
-        let row_height = if compact_list || area.height < 5 {
+        let overview = matches!(page, Page::Overview(_));
+        let overview_details = overview && area.height >= 5;
+        let row_height = if compact_list || area.height < 5 || overview {
             1
         } else {
             2
@@ -1607,13 +1602,36 @@ impl App {
         if let Some(index) = index {
             scroll_into_view(&mut self.desk.scroll, index, capacity);
         }
-        self.desk.scroll = self.desk.scroll.min(rows.len().saturating_sub(capacity));
+        if overview_details {
+            self.desk.scroll = self.desk.scroll.min(rows.len().saturating_sub(1));
+            if let Some(index) = index {
+                while self.desk.scroll < index
+                    && rows[self.desk.scroll..=index]
+                        .iter()
+                        .map(|row| 1 + usize::from(!row.subtitle.is_empty()))
+                        .sum::<usize>()
+                        > usize::from(area.height)
+                {
+                    self.desk.scroll += 1;
+                }
+            }
+        } else {
+            self.desk.scroll = self.desk.scroll.min(rows.len().saturating_sub(capacity));
+        }
         for (i, row) in rows
             .iter()
             .enumerate()
             .skip(self.desk.scroll)
             .take(capacity)
         {
+            if area.is_empty() {
+                break;
+            }
+            let row_height = if overview_details && !row.subtitle.is_empty() {
+                area.height.min(2)
+            } else {
+                row_height
+            };
             let at = take_rows(&mut area, row_height);
             let selected = index == Some(i);
             self.desk.selection_visible |= selected;
@@ -1621,12 +1639,13 @@ impl App {
             if let Some(compact) = &row.compact {
                 self.draw_compact_desk_row(frame, head, row, compact, selected, capacity);
             } else {
-                let line = if let (Page::Overview(lead), RowId::Chat(agent)) = (page, &row.id) {
-                    self.overview_chat_line(head.width, lead, agent, row, selected)
+                let title = format!("{} {}", if selected { "›" } else { " " }, row.title);
+                let right = if overview && matches!(&row.id, RowId::Chat(_)) {
+                    overview::overview_visible_status(head.width, &row.right)
                 } else {
-                    let title = format!("{} {}", if selected { "›" } else { " " }, row.title);
-                    desk_columns(head.width, &title, &row.right, row.right_style).0
+                    &row.right
                 };
+                let line = desk_columns(head.width, &title, right, row.right_style).0;
                 draw_desk_note(
                     frame,
                     head,

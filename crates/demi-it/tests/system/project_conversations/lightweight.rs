@@ -401,12 +401,10 @@ fn mobile_project_picker_and_path_completion_only_edit_until_the_opening_is_sent
     let mut tui = mobile(&world);
     new_project(&mut tui, b" n");
     tui.wait_for("exact root and local launch hints", WAIT, |t| {
-        t.shown("Under director")
-            && t.shown("Unsent")
-            && t.shown("Model: Inherit")
-            && t.shown("Thinking: Inherit · low")
+        t.shown("Under director") && t.shown("Model: Inherit") && t.shown("Thinking: Inherit · low")
     });
     assert!(project_inserting(&tui, ""));
+    assert!(!tui.shown("Project details"), "{}", tui.screen());
     assert!(!addressed_to(&tui, "director"));
     assert!(projects(&mut owner).is_empty());
 
@@ -838,8 +836,9 @@ fn mobile_creation_is_durable_even_if_pi_drops_the_only_prompt_and_demi_never_re
     tui.key(OPEN_PROJECTS);
     select_project_desk_row(&mut tui, text);
     tui.key(b"\r");
+    let selected_lead = format!("› {text}");
     tui.wait_for("new TUI can still open the registered lead", WAIT, |t| {
-        desk_page(t, &overview) && t.shown("lead chat")
+        desk_page(t, &overview) && t.shown(selected_lead.as_str())
     });
     assert!(!tui.shown("First prompt"), "{}", tui.screen());
     tui.key(b"\r");

@@ -1,4 +1,5 @@
 {
+  "working_tree": true,
   "title": "Direct · send a prompt",
   "caption": "The Inbox answer is confirmed. Space p h Hand back is a separate immediate authority change; it does not send the current Mira draft.",
   "note": "An accepted answer and a chat send have separate receipts. Hand back sends neither a note nor a prompt.",
@@ -19,7 +20,7 @@
     "54": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}                            {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}                        {muted}idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}                         {ink-bold:usagelead}$1.2864",
+      " {:usagelead}96k/200k  ·  48%{}                              {ink-bold:usagelead}$1.2864",
       " {pine-bold}You handling · direct{}                          {iris-bold:rawlead}Quiet",
       " {thin}────────────────────────────────────────────────────",
       "",
@@ -42,14 +43,14 @@
       "",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}─────────────────────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}─────────────────────────────────────────────",
       "Show me one sample row.{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}               {pine-bold}MCP 1 on"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}          {muted}idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}           {ink-bold:usagelead}$1.2864",
+      " {:usagelead}96k/200k  ·  48%{}                {ink-bold:usagelead}$1.2864",
       " {pine-bold}You handling · direct{}            {iris-bold:rawlead}Quiet",
       " {thin}──────────────────────────────────────",
       "",
@@ -84,14 +85,14 @@
       "",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}───────────────────────────────",
       "Show me one sample row.{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{} {pine-bold}MCP 1 on"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}          {muted}idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}           {ink-bold:usagelead}$1.2864",
+      " {:usagelead}96k/200k  ·  48%{}                {ink-bold:usagelead}$1.2864",
       " {pine-bold}You handling · direct{}            {iris-bold:rawlead}Quiet",
       " {thin}──────────────────────────────────────",
       "  {pine-bold}Direct{}              {muted}no director turn",
@@ -108,13 +109,13 @@
       "",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}───────────────────────────────",
       "Show me one sample row.{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{} {pine-bold}MCP 1 on"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}             {muted:rawlead}Quiet · idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                   {pine-bold}You handling",
+      " {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                        {pine-bold}You handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8",
       " {pine-bold}Direct · replies here only{muted}  no director turn",
       " {thin}──────────────────────────────────────────────────────────────────────────────",
@@ -134,13 +135,13 @@
       "",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}───────────────────────────────────────────────────────────────────────",
       "Show me one sample row.{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}                                         {pine-bold}MCP 1 on"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}                                                     {muted:rawlead}Quiet · idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                           {pine-bold}You handling",
+      " {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                                {pine-bold}You handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8{}                                                       {muted}source · Mira",
       " {pine-bold}Direct · replies here only{muted}  no director turn",
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
@@ -160,7 +161,7 @@
       "",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}───────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "Show me one sample row.{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}                                                                                 {pine-bold}MCP 1 on"
     ]

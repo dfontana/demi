@@ -189,6 +189,14 @@ impl DeskWork {
         self.priority == Priority::History && self.turn.and_then(report_issue).is_some()
     }
 
+    pub(super) fn exceptional_turn(&self) -> Option<&str> {
+        (self.priority == Priority::History
+            && self
+                .turn
+                .is_some_and(|turn| turn.status != TurnStatus::Done))
+        .then_some(self.label.as_str())
+    }
+
     pub(super) fn qualifier(&self, row: &AgentRow) -> String {
         if self.priority == Priority::History && row.lifecycle != Lifecycle::Running {
             session_status(row)
@@ -218,10 +226,6 @@ impl DeskWork {
                 }
             }),
         })
-    }
-
-    pub(super) fn last_turn(&self) -> Option<String> {
-        self.turn.map(turn_summary)
     }
 }
 

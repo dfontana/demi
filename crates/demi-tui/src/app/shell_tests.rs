@@ -5,7 +5,7 @@ use super::test_support::row;
 use super::*;
 use crate::worker::Completion;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
-use demi_protocol::agent::RunStatus;
+use demi_protocol::agent::{Lifecycle, RunStatus};
 use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
 use demi_protocol::ids::Timestamp;
 use demi_protocol::topics::{ProjectTopic, ProjectUpdate, ProjectUpdatesParams, TopicScope};
@@ -179,7 +179,7 @@ fn phone_header_keeps_mode_exact_address_metrics_and_distinct_count_hits() {
             "Quiet",
             "General",
             "To director  openai/gpt-6.3-astra:high",
-            "ctx 42k/200k · 21%",
+            "42k/200k · 21%",
             "$3.4217",
             "Inbox 1",
             "Updates 1",
@@ -218,6 +218,31 @@ fn phone_header_keeps_mode_exact_address_metrics_and_distinct_count_hits() {
 }
 
 #[test]
+fn chat_menu_has_no_route_to_the_retired_activity_view() {
+    let mut app = fixture();
+    app.focus = Focus::Transcript;
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('c'));
+    let menu = screen(&mut app, 54, 28);
+    assert!(menu.contains("Identity & usage"), "{menu}");
+    assert!(!menu.contains("Who’s active"), "{menu}");
+
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(
+        app.leader.as_ref().map(|leader| leader.menu),
+        Some(super::help::LeaderMenu::Chat)
+    );
+    assert!(app.chat_header.detail.is_none());
+    let after = screen(&mut app, 54, 28);
+    assert!(after.contains("No command for c a"), "{after}");
+    assert!(!after.contains("Who’s active"), "{after}");
+
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.focus, Focus::Input, "i still enters the composer");
+}
+
+#[test]
 fn phone_waiting_request_hint_matches_the_transcript_route() {
     for handler in [ProjectHandler::Owner, ProjectHandler::Director] {
         for (width, height) in SIZES {
@@ -250,6 +275,7 @@ fn phone_waiting_request_hint_matches_the_transcript_route() {
                 "{footer}"
             );
             if handler == ProjectHandler::Director {
+                assert!(!footer.contains("i compose"), "{footer}");
                 assert!(footer.contains("Send unavailable"), "{footer}");
                 if width >= 54 {
                     assert!(footer.contains("Space p h Take over"), "{footer}");
@@ -486,6 +512,84 @@ fn composer_echo_crops_in_place_without_touching_labels_stash_or_rest_of_rule() 
 }
 
 #[test]
+fn composer_rule_avoids_repeating_the_current_chat_and_preserves_other_work() {
+    let mut app = fixture();
+    let working = screen(&mut app, 54, 28);
+    let rule = working
+        .lines()
+        .nth(usize::from(app.hit_rects.input_rect.y))
+        .unwrap();
+    assert!(rule.contains("2 workers"), "{rule}");
+    assert!(
+        !rule.contains("Demi") && !rule.contains("thinking") && !rule.contains("atlas"),
+        "{rule}"
+    );
+    assert!(app.composer_chrome.echo_cells > 0, "{rule}");
+
+    app.agents[0].status = RunStatus::Idle;
+    let idle = screen(&mut app, 54, 28);
+    let rule = idle
+        .lines()
+        .nth(usize::from(app.hit_rects.input_rect.y))
+        .unwrap();
+    assert!(rule.contains("tool") && rule.contains("+1"), "{rule}");
+    assert!(
+        !rule.contains("Demi") && !rule.contains("idle") && !rule.contains("2 workers"),
+        "{rule}"
+    );
+    assert!(app.composer_chrome.echo_cells > 0, "{rule}");
+
+    let recipient = app.selected.clone();
+    let draft = app.editor.text().to_owned();
+    app.focus = Focus::Transcript;
+    screen(&mut app, 54, 28);
+    let input = app.hit_rects.input_rect;
+    app.mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        input.x.saturating_add(1),
+        input.y,
+    );
+    assert!(
+        app.chat_header.detail.is_none(),
+        "composer click opens no tree view"
+    );
+    assert_eq!(app.selected, recipient);
+    assert_eq!(app.editor.text(), draft);
+}
+
+#[test]
+fn narrow_header_keeps_rate_limit_and_workspace_staleness_visible() {
+    let mut app = fixture();
+    let usage = app.agents[0].usage.clone();
+    let worker = app
+        .agents
+        .iter_mut()
+        .find(|agent| agent.id.0 == "west")
+        .unwrap();
+    worker.usage = usage;
+    worker.lifecycle =
+        Lifecycle::Stopped(demi_protocol::agent::StopReason::RateLimited { resets_at: None });
+    app.selected = Some("west".into());
+    app.sync_editor_agent();
+    app.transcript.agent = app.selected.clone();
+
+    for (width, height) in [(40, 22), (54, 28)] {
+        let rendered = screen(&mut app, width, height);
+        let header = rendered.lines().take(6).collect::<Vec<_>>().join("\n");
+        assert!(
+            header.contains("rate limited"),
+            "rate limit state missing at {width}x{height}: {header}"
+        );
+        assert!(
+            header.contains("workspace stale") || header.contains("ws stale"),
+            "workspace warning missing at {width}x{height}: {header}"
+        );
+        assert!(header.contains("42k/200k · 21%"), "{header}");
+        assert!(header.contains("$3.4217"), "{header}");
+    }
+}
+
+#[test]
 fn responsive_shell_snapshot() {
     let mut app = fixture();
     let mut frames = String::new();
@@ -500,9 +604,6 @@ fn responsive_shell_snapshot() {
     app.open_identity_usage();
     assert!(app.input_owner() == InputOwner::ChatPicker);
     snapshot("usage details", &mut app, 54, 28);
-    app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    app.open_active_tree();
-    snapshot("active tree", &mut app, 40, 22);
     app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.selected = Some("west".into());
     app.sync_editor_agent();

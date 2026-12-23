@@ -1,4 +1,5 @@
 {
+  "working_tree": true,
   "title": "Tree menu",
   "caption": "Tree targets the addressed agent and registered descendants by exact ID. Resume, Park, Wake and Compact act immediately on eligible members; Demi rechecks exact branch membership and displayed eligibility at menu admission and again before dispatch. Only Resume that may release held input shows a painted r resume review. Interrupt remains a deliberate Enter action.",
   "note": "Keep the exact branch scope. A Resume warning names only eligible members whose held input it may release; do not broaden the batch or submit text to skipped members. Wake is promptless and leaves held input alone. Show partial results and skips explicitly.",
@@ -44,7 +45,7 @@
     "54": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}             {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
       "{pine-bold:usagelead}To Mira{}  {:models}openai/gpt-6.2-sol:xhigh{}                 {iris-bold}idle",
-      "{muted}ctx 96k/200k · 48%   $1.2864{}              {pine-bold}You handling",
+      "{muted}96k/200k · 48%   $1.2864{}                  {pine-bold}You handling",
       "{line}──────────────────────────────────────────────────────",
       "",
       "{rose-bold}Show me one sample row.",
@@ -67,14 +68,14 @@
       "",
       "{muted:general}⌫ back · Esc cancel{}                    {pine-bold:keymap}? Key reference",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}───────────────────────────────────────────{} {iris-bold}Draft kept",
       "Add the migration note.                               ",
       "{muted}NORMAL  Esc cancels menu{}                      {pine-bold}MCP 1 on"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}      {pine-on-f2e9e1-bold:forms}◆ 2   Updates 2 ",
       "{pine-bold:usagelead}To Mira{}  {:models}openai/gpt-6.2-sol:xhigh{}   {iris-bold}idle",
-      "{muted}ctx 96k/200k · 48%   $1.2864{}      {pine-bold}Direct",
+      "{muted}96k/200k · 48%   $1.2864{}          {pine-bold}Direct",
       "{line}────────────────────────────────────────",
       "",
       "{rose-bold}Show me one sample row.",
@@ -109,14 +110,14 @@
       "",
       "{muted:general}⌫ back · Esc cancel{}               {pine-bold:keymap}? Keys",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}─────────────────────────────{} {iris-bold}Draft kept",
       "Add the migration note.                 ",
       "{muted}NORMAL  Esc cancels menu{}             {pine-bold:xmcp}MCP"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}      {pine-on-f2e9e1-bold:forms}◆ 2   Updates 2 ",
       "{pine-bold:usagelead}To Mira{}  {:models}openai/gpt-6.2-sol:xhigh{}   {iris-bold}idle",
-      "{muted}ctx 96k/200k · 48%   $1.2864{}      {pine-bold}Direct",
+      "{muted}96k/200k · 48%   $1.2864{}          {pine-bold}Direct",
       "{line}────────────────────────────────────────",
       "",
       "{rose-bold}Show me one sample row.",
@@ -133,14 +134,14 @@
       "",
       "{muted:general}⌫ back · Esc cancel{}               {pine-bold:keymap}? Keys",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}─────────────────────────────{} {iris-bold}Draft kept",
       "Add the migration note.                 ",
       "{muted}NORMAL  Esc cancels menu{}             {pine-bold:xmcp}MCP"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}                                       {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
       "{pine-bold:usagelead}To Mira{}  {:models}openai/gpt-6.2-sol:xhigh{}                                           {iris-bold}idle",
-      "{muted}ctx 96k/200k · 48%   $1.2864{}                                        {pine-bold}You handling",
+      "{muted}96k/200k · 48%   $1.2864{}                                            {pine-bold}You handling",
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "",
       "{rose-bold}Show me one sample row.",
@@ -159,14 +160,14 @@
       "",
       "{muted:general}⌫ back · Esc cancel{}                                              {pine-bold:keymap}? Key reference",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}─────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}─────────────────────────────────────────────────────────────────────{} {iris-bold}Draft kept",
       "Add the migration note.                                                         ",
       "{muted}NORMAL  Esc cancels menu{}                                                {pine-bold}MCP 1 on"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}                                                                               {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
       "{pine-bold:usagelead}To Mira{}  {:models}openai/gpt-6.2-sol:xhigh{}                                                                                   {iris-bold}idle",
-      "{muted}ctx 96k/200k · 48%   $1.2864{}                                                                                {pine-bold}You handling",
+      "{muted}96k/200k · 48%   $1.2864{}                                                                                    {pine-bold}You handling",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "{rose-bold}Show me one sample row.",
@@ -185,7 +186,7 @@
       "",
       "{muted:general}⌫ back · Esc cancel{}                                                                                      {pine-bold:keymap}? Key reference",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}─────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "{line}─────────────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold}Draft kept",
       "Add the migration note.                                                                                                 ",
       "{muted}NORMAL  Esc cancels menu{}                                                                                        {pine-bold}MCP 1 on"
     ]

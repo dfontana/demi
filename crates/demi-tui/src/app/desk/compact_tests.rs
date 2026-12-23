@@ -452,6 +452,7 @@ fn overview_keeps_context_and_navigable_rows_without_action_chrome() {
         let mut app = populated();
         app.agents[0].name = "Demi".into();
         app.agents[1].name = "Atlas".into();
+        app.agents[1].jj_workspace = Some("demi-atlas".into());
         app.direct.supported = true;
         app.direct.fresh = true;
         let lead: AgentId = "lead-a".into();
@@ -494,7 +495,15 @@ fn overview_keeps_context_and_navigable_rows_without_action_chrome() {
             .iter()
             .find(|hit| hit.action == Action::Row(RowId::Chat(lead.clone())))
             .unwrap();
-        assert!(text(chat.area).contains("Atlas · lead chat"));
+        assert!(text(chat.area).contains("Atlas · ws:demi-atlas@"));
+        assert!(!text(chat.area).contains("lead chat"));
+        let worker = app
+            .desk
+            .hits
+            .iter()
+            .find(|hit| hit.action == Action::Row(RowId::Chat("worker".into())))
+            .unwrap();
+        assert_eq!(worker.area.y, chat.area.y + 1, "empty context has no row");
         let overview = (pane.y..pane.bottom())
             .map(|y| text(Rect { y, ..pane }))
             .collect::<Vec<_>>()

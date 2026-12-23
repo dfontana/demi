@@ -9,10 +9,20 @@ const WEST: &str = "Scout west";
 fn enter_overview(tui: &mut TuiPty) {
     tui.key(OPEN_PROJECTS);
     select_project_desk_row(tui, LEAD);
+    assert!(
+        !tui.screen_rows()
+            .iter()
+            .rev()
+            .take(2)
+            .any(|line| line.contains("Updates")),
+        "unexpected Updates footer:\n{}",
+        tui.screen()
+    );
     tui.key(b"\r");
     tui.wait_for(OVERVIEW, WAIT, |t| {
-        desk_page(t, OVERVIEW) && t.shown("› Atlas · lead chat")
+        desk_page(t, OVERVIEW) && t.shown("› Atlas ")
     });
+    assert!(!tui.shown("lead chat"), "{}", tui.screen());
 }
 
 fn worker(world: &World, parent: &str, name: &str, folder: &str) -> String {
@@ -47,9 +57,42 @@ fn overview_distinguishes_direct_worker_chats_and_keeps_general_draft() {
 
         let mut tui = TuiPty::spawn(&world, rows, cols, &[]);
         wait_recipient(&mut tui, "director");
+        tui.wait_for("usage values in the trimmed chat header", WAIT, |t| {
+            t.current_chat_telemetry().is_some()
+        });
+        assert!(
+            !tui.shown("ctx ") && !tui.shown("i compose"),
+            "{}",
+            tui.screen()
+        );
+        let composer_rule = tui
+            .screen_rows()
+            .into_iter()
+            .rev()
+            .take(5)
+            .find(|row| row.contains("──"))
+            .expect("visible composer rule");
+        assert!(
+            !composer_rule.contains("director") && !composer_rule.contains("idle"),
+            "composer repeats the current recipient/state:\n{composer_rule}"
+        );
         tui.key(b"i");
         tui.paste(DRAFT.as_bytes());
         tui.wait_for("draft bound to General", WAIT, |t| t.inserting(DRAFT));
+        tui.key(ESC);
+        tui.key(b" c");
+        tui.wait_for("Chat submenu has no retired activity route", WAIT, |t| {
+            t.shown("Space c · Chat")
+        });
+        assert!(!tui.shown("Who’s active"), "{}", tui.screen());
+        tui.key(b"a");
+        tui.wait_for("old Space c a route is rejected", WAIT, |t| {
+            t.shown("No command for c a")
+        });
+        tui.key(ESC);
+        tui.wait_for("dismiss the retired chord and keep General", WAIT, |t| {
+            addressed_to(t, "director") && t.shown(DRAFT) && !t.shown("Activity")
+        });
         transcript_focus(&mut tui);
         enter_overview(&mut tui);
         show(&mut tui, "Project · director handling");
@@ -149,6 +192,22 @@ fn overview_distinguishes_direct_worker_chats_and_keeps_general_draft() {
         tui.wait_for("unsent draft returns to General only", WAIT, |t| {
             t.inserting(DRAFT)
         });
+        transcript_focus(&mut tui);
+        tui.key(b" n");
+        tui.wait_for("New project opens as a separate local draft", WAIT, |t| {
+            desk_page(t, "New project") && t.shown("Enter send") && t.shown("INSERT")
+        });
+        assert!(
+            !tui.shown("Project details") && !tui.shown("Unsent · no workspace or session"),
+            "{}",
+            tui.screen()
+        );
+        tui.key(&[ESC, ESC].concat());
+        tui.wait_for(
+            "cancelled New project returns to the same General draft",
+            WAIT,
+            |t| addressed_to(t, "director") && t.shown(DRAFT) && !t.shown("New project"),
+        );
         assert!(prompt_inputs(&world, &root, 1).is_empty());
         assert_eq!(prompt_inputs(&world, &east, 1), vec!["Check east"]);
         assert_eq!(prompt_inputs(&world, &west, 1), vec!["Check west"]);

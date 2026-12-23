@@ -643,6 +643,24 @@ fn updates_acknowledges_the_painted_cutoff_and_never_the_newer_result() {
 }
 
 #[test]
+fn project_desk_keeps_updates_badge_and_space_route_without_footer_action() {
+    let mut app = populated();
+    app.open_project_desk();
+    load_updates(&mut app, vec![report("lead-a", "latest", 1)]);
+    let view = paint(&mut app, 54, 28);
+    assert_eq!(app.desk_update_count(), Some(1));
+    assert!(view.contains("Updates 1"), "{view}");
+    let footer = view
+        .lines()
+        .nth(usize::from(app.desk.pane.bottom() - 1))
+        .unwrap();
+    assert!(!footer.contains("Updates"), "{footer}");
+    app.key(key(KeyCode::Char(' ')));
+    app.key(key(KeyCode::Char('u')));
+    assert_eq!(app.desk.page(), Some(&Page::Updates));
+}
+
+#[test]
 fn updates_list_contains_reports_only_and_never_acknowledges_previews() {
     let mut app = populated();
     decision(&mut app);
@@ -1923,7 +1941,9 @@ fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_glo
     app.key(key(KeyCode::Enter));
     let view = paint(&mut app, 54, 28);
     assert!(
-        view.contains("lead-a · lead chat") && !view.contains("Discuss with director"),
+        view.contains("lead-a")
+            && !view.contains("lead chat")
+            && !view.contains("Discuss with director"),
         "{view}"
     );
     assert!(view.contains(question) && !view.contains("New · lead-a"));

@@ -1,4 +1,5 @@
 {
+  "working_tree": true,
   "title": "Project desk",
   "caption": "Space w opens the Desk for this director. Enter opens the selected project’s Overview; Right expands its registered descendant tree and Left folds it. Rows without descendants have no disclosure triangle.",
   "note": "Report missing means the last eligible lead run did not yield a verified completion report; it does not prove the work failed. A historical Last turn label is not proof of prompt delivery, landing, integration or safe deletion. Press n for a local project draft.",
@@ -68,7 +69,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open"
     ],
     "p": [
       "{pine-bold}Project desk{}                    {muted}Esc back{}",
@@ -110,7 +111,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open"
     ],
     "k": [
       "{pine-bold}Project desk{}                    {muted}Esc back{}",
@@ -134,7 +135,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open"
     ],
     "80": [
       "{pine-bold}Project desk{}                                                            {muted}Esc back{}",
@@ -160,7 +161,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open"
     ],
     "120": [
       "{pine-bold}Project desk{}                                                                                                    {muted}Esc back{}",
@@ -186,7 +187,7 @@
       "",
       "",
       "",
-      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open  {pine-bold:updates}Updates{}"
+      "{pine-bold:blankproject}n{} new project  {pine-bold:project}Enter{} open"
     ]
   },
   "pair": "nowchooser"

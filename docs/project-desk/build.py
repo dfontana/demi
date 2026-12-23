@@ -386,6 +386,7 @@ def echo_png(cells):
 
 CURRENT_VERSION = "v0.1.6"
 CURRENT_ILLUSTRATION = f"{CURRENT_VERSION} illustration"
+WORKING_ILLUSTRATION = "Current working-tree illustration · unreleased"
 
 
 def scene_kind(k):
@@ -393,7 +394,7 @@ def scene_kind(k):
     if scene.get("historical"):
         return "Historical v0.1.1 illustration · read only"
     if scene.get("working_tree"):
-        return "Current working-tree illustration · unreleased"
+        return WORKING_ILLUSTRATION
     if scene["g"] == "Today":
         return "Historical PTY capture"
     if scene["g"] == "Topics":
@@ -433,7 +434,7 @@ def screenbuf(k):
             val = e(t)
             cells.append(
                 a(dest, val, cl, title(dest))
-                if dest and scene_kind(k) == CURRENT_ILLUSTRATION
+                if dest and scene_kind(k) in (CURRENT_ILLUSTRATION, WORKING_ILLUSTRATION)
                 else f'<span class="{cl}">' + val + "</span>"
             )
         body.append('<div class="row">' + "".join(cells) + "</div>")
@@ -477,7 +478,6 @@ def begin(k):
             "leader": "Leader menu",
             "keymap": "Key reference",
             "pmine": "Project menu",
-            "xteamidle": "Active workers",
             "omenu": "Agent menu",
             "xtoday": "Today · Activity",
             "nowdraft": "Today · General",
@@ -506,7 +506,6 @@ def begin(k):
             "xwaiting": "Waiting",
             "xmcp": "MCP",
             "permission": "Permission",
-            "xteam": "Activity detail",
             "review": "Review stack",
             "project": "Atlas",
             "newtopic": "New topic",
@@ -659,7 +658,7 @@ def render(k):
             "Historical PTY capture": "Compare historical capture →",
             "Historical illustration · read only": "Compare historical illustration →",
             "Historical v0.1.1 illustration · read only": "Compare v0.1.1 historical illustration →",
-            "Current working-tree illustration · unreleased": "Compare current working-tree illustration →",
+            WORKING_ILLUSTRATION: "Compare current working-tree illustration →",
             "Design only": "Compare design proposal →",
             CURRENT_ILLUSTRATION: f"Compare {CURRENT_VERSION} illustration →",
         }[scene_kind(pair)]
@@ -668,7 +667,7 @@ def render(k):
         "Historical PTY capture": "Offline Pi fixture · older terminal capture.",
         "Historical illustration · read only": "Retired controls are not simulated.",
         "Historical v0.1.1 illustration · read only": "Retired v0.1.1 controls are not simulated.",
-        "Current working-tree illustration · unreleased": "Hand-edited illustration of approved unreleased behavior, not a release capture.",
+        WORKING_ILLUSTRATION: "Hand-edited illustration of approved unreleased behavior, not a release capture.",
         "Design only": "Proposal, not a current key or feature reference.",
         CURRENT_ILLUSTRATION: "Sample terminal cells · links illustrate effects, not a running app.",
     }[kind]
@@ -1161,7 +1160,7 @@ def design():
     )
     out += rule(
         "03 · Echo",
-        "The upper edge of the composer is the activity line. Echo pulses in place beside the label: 16 steps of 50 ms, a 0.80 s loop. It uses at most seven cells; with four, five or six free cells, show the center three, five or five. Below four there are no dots. The rest of the rule stays still. Echo indicates confirmed work, not percent complete. One worker is never counted twice. If the recipient is idle, name the other workers. Reduced motion keeps the thin rule and the same activity text.",
+        "The upper edge of the composer is the activity line. Echo pulses in place beside the label: 16 steps of 50 ms, a 0.80 s loop. It uses at most seven cells; with four, five or six free cells, show the center three, five or five. Below four there are no dots. The rest of the rule stays still. Echo indicates confirmed work, not percent complete. The header identifies the recipient and state. The line shows work by others without counting the recipient again. Open the Project Desk with Space w for the full tree. Reduced motion keeps the thin rule and the same activity text.",
         "Stop on stale evidence, offline, or when only questions remain. Do not animate UI requests as agent work. An unknown outcome takes priority over ordinary status. A one-line draft in the 54×28 working chat leaves 21 rows for conversation. "
         + a("xbusy", "Try activity →")
         + " · "

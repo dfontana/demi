@@ -261,7 +261,12 @@ fn owner_journey(narrow: bool, toggle: bool) {
     );
     assert!(lines[picker_border].starts_with("Beta component"));
     let composer_rule = picker[picker_border + 1].clone();
-    assert!(composer_rule.contains("director idle") && composer_rule.ends_with('─'));
+    assert!(
+        !composer_rule.contains("director")
+            && !composer_rule.contains("idle")
+            && composer_rule.ends_with('─'),
+        "composer rule repeats the current recipient/state: {composer_rule:?}"
+    );
     assert_eq!(
         lines[picker_border + 1],
         composer_rule,

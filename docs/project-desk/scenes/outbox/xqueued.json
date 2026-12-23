@@ -1,4 +1,5 @@
 {
+  "working_tree": true,
   "title": "Queued follow-up",
   "caption": "The current prompt was queued as a follow-up, not placed in the stash. The queue is live: the next turn may start before you take it back.",
   "note": "Enter uses Auto: steer when busy, start an idle turn. Alt+Enter requests a follow-up. Alt+↑ takes back only eligible owner-queued input; it does not interrupt the active turn or take another sender’s work.",
@@ -34,7 +35,7 @@
     "54": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}           {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high               {iris-bold:all}Quiet",
-      "{:usage}ctx 42k/200k · 21%   $3.4217",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking",
       "{line}──────────────────────────────────────────────────────",
       "",
       "",
@@ -57,14 +58,14 @@
       "{rose-bold}Check the examples before we decide.",
       "{ink-bold:xtaken}Queued for Demi · Which readers still use total?",
       "{pine-bold:xtaken}1 follow-up · Alt+↑ to take back",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}2 workers {line:moving}──────────────────────────────────{} {iris-bold}● Stashed",
       "{ink-on-pine} ",
       "{muted}INSERT  Enter send{}                            {pine-bold:xmcp}MCP 2 on"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high      ",
-      "{:usage}ctx 42k/200k · 21%   $3.4217{}       {iris-bold}Quiet",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking{}",
       "{line}────────────────────────────────────────",
       "",
       "",
@@ -99,14 +100,14 @@
       "",
       "{rose-bold}Check the examples before we decide.",
       "{pine-bold:xtaken}1 follow-up · Alt+↑ to take back",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
+      "{pine-bold}2 workers {line:moving}──────────────────────{} {iris-bold}● Stash",
       "{ink-on-pine} ",
       "{muted}INSERT  ↵ send  ⌥↵ next{}              {pine-bold:xmcp}MCP"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high      ",
-      "{:usage}ctx 42k/200k · 21%   $3.4217{}       {iris-bold}Quiet",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking{}",
       "{line}────────────────────────────────────────",
       "{grey}│{} {ink-bold}Demi{} {muted}· 08:57{}                         {pine-bold}▾",
       "{grey}│{} Understood. I’ll hold the release and ",
@@ -123,14 +124,14 @@
       "",
       "{rose-bold}Check the examples before we decide.",
       "{pine-bold:xtaken}1 follow-up · Alt+↑ to take back",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
+      "{pine-bold}2 workers {line:moving}──────────────────────{} {iris-bold}● Stash",
       "{ink-on-pine} ",
       "{muted}INSERT  ↵ send  ⌥↵ next{}              {pine-bold:xmcp}MCP"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                     {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high                                         {iris-bold:all}Quiet",
-      "{:usage}ctx 42k/200k · 21%   $3.4217    in 84,102 · out 5,234 · cache 17,834",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking    in 84,102 · out 5,234 · cache 17,834",
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "",
       "{rose-bold}No releases today. Keep the noon slot if we can.",
@@ -149,14 +150,14 @@
       "{rose-bold}Check the examples before we decide.",
       "{ink-bold:xtaken}Queued for Demi · Which readers still use total?",
       "{pine-bold:xtaken}1 follow-up · Alt+↑ to take back",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}2 workers {line:moving}────────────────────────────────────────────────────────────{} {iris-bold}● Stashed",
       "{ink-on-pine} ",
       "{muted}INSERT  Enter send{}                                                      {pine-bold:xmcp}MCP 2 on"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                                                             {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high                                                                                 {iris-bold:all}Quiet",
-      "{:usage}ctx 42k/200k · 21%   $3.4217    in 84,102 · out 5,234 · cache 17,834",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking    in 84,102 · out 5,234 · cache 17,834",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "{rose-bold}No releases today. Keep the noon slot if we can.",
@@ -175,7 +176,7 @@
       "{rose-bold}Check the examples before we decide.",
       "{ink-bold:xtaken}Queued for Demi · Which readers still use total?",
       "{pine-bold:xtaken}1 follow-up · Alt+↑ to take back",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}2 workers {line:moving}────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold}● Stashed",
       "{ink-on-pine} ",
       "{muted}INSERT  Enter send{}                                                                                              {pine-bold:xmcp}MCP 2 on"
     ]

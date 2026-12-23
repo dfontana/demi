@@ -1,4 +1,5 @@
 {
+  "working_tree": true,
   "title": "Folded copy",
   "caption": "The copy from Mira is collapsed. The Atlas source is unchanged. Updates still shows two projects and Inbox still shows one decision.",
   "note": "Press Enter or click ▸ to expand this block. Neither action acknowledges progress; that takes an explicit action in Updates.",
@@ -24,7 +25,7 @@
     "54": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}           {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high               {iris-bold:all}Quiet",
-      "{:usage}ctx 42k/200k · 21%   $3.4217",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking",
       "{line}──────────────────────────────────────────────────────",
       "",
       "",
@@ -47,14 +48,14 @@
       "{foam}│{} {pine-bold:xscroll}▸{} {ink-bold}Mira{} {muted}· Atlas · copy",
       "",
       "{pine-bold:xbusy}↓ Latest · 7 newer messages",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}2 workers {line:moving}──────────────────────────────────{} {iris-bold}● Stashed",
       "Which readers still use total?                        ",
       "{muted}NORMAL  ,/. move · Enter open{}                 {pine-bold:xmcp}MCP 2 on"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high      ",
-      "{:usage}ctx 42k/200k · 21%   $3.4217{}       {iris-bold}Quiet",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking{}",
       "{line}────────────────────────────────────────",
       "",
       "",
@@ -89,14 +90,14 @@
       "{foam}│{} {pine-bold:xscroll}▸{} {ink-bold}Mira{} {muted}· Atlas · copy",
       "",
       "{pine-bold:xbusy}↓ Latest · 7 newer messages",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
+      "{pine-bold}2 workers {line:moving}──────────────────────{} {iris-bold}● Stash",
       "Which readers still use total?          ",
       "{muted}NORMAL  ,/. move · Enter open{}        {pine-bold:xmcp}MCP"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high      ",
-      "{:usage}ctx 42k/200k · 21%   $3.4217{}       {iris-bold}Quiet",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking{}",
       "{line}────────────────────────────────────────",
       "",
       "",
@@ -113,14 +114,14 @@
       "{foam}│{} {pine-bold:xscroll}▸{} {ink-bold}Mira{} {muted}· Atlas · copy",
       "",
       "{pine-bold:xbusy}↓ Latest · 7 newer messages",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
+      "{pine-bold}2 workers {line:moving}──────────────────────{} {iris-bold}● Stash",
       "Which readers still use total?          ",
       "{muted}NORMAL  ,/. move · Enter open{}        {pine-bold:xmcp}MCP"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                     {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high                                         {iris-bold:all}Quiet",
-      "{:usage}ctx 42k/200k · 21%   $3.4217    in 84,102 · out 5,234 · cache 17,834",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking    in 84,102 · out 5,234 · cache 17,834",
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "",
       "",
@@ -139,14 +140,14 @@
       "{foam}│{} {pine-bold:xscroll}▸{} {ink-bold}Mira{} {muted}· Atlas · copy",
       "",
       "{pine-bold:xbusy}↓ Latest · 7 newer messages",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}2 workers {line:moving}────────────────────────────────────────────────────────────{} {iris-bold}● Stashed",
       "Which readers still use total?                                                  ",
       "{muted}NORMAL  ,/. move · Enter open{}                                           {pine-bold:xmcp}MCP 2 on"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                                                             {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
       "{pine-bold}To Demi{}  openai/gpt-6.3-astra:high                                                                                 {iris-bold:all}Quiet",
-      "{:usage}ctx 42k/200k · 21%   $3.4217    in 84,102 · out 5,234 · cache 17,834",
+      "{:usage}42k/200k · 21%   $3.4217 · thinking    in 84,102 · out 5,234 · cache 17,834",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "",
@@ -165,7 +166,7 @@
       "{foam}│{} {pine-bold:xscroll}▸{} {ink-bold}Mira{} {muted}· Atlas · copy",
       "",
       "{pine-bold:xbusy}↓ Latest · 7 newer messages",
-      "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
+      "{pine-bold}2 workers {line:moving}────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold}● Stashed",
       "Which readers still use total?                                                                                          ",
       "{muted}NORMAL  ,/. move · Enter open{}                                                                                   {pine-bold:xmcp}MCP 2 on"
     ]

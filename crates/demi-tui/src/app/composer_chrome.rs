@@ -6,15 +6,13 @@ use super::chat_details::{confirms_work, session_status};
 use super::chat_identity::shorten_name;
 use super::feedback_layout::PaneFeedback;
 use super::message::RecoveryOrigin;
-use super::mouse::wheel_delta;
 use super::{App, Focus, InputOwner, MCP_STATUS_KEY, plain_text};
-use crossterm::event::{MouseButton, MouseEventKind};
 use demi_protocol::agent::AgentRow;
 use demi_protocol::authority::ProjectHandler;
 use demi_protocol::ids::AgentId;
 use demi_render::{theme, wrap};
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -99,8 +97,6 @@ impl WorkEcho {
 #[derive(Default)]
 pub(super) struct ComposerChrome {
     pub recipient: Option<AgentId>,
-    paint_focus: Option<Focus>,
-    pub activity_hit: Rect,
     pub echo_cells: usize,
 }
 
@@ -127,48 +123,32 @@ impl App {
         (count > 0 || confirms_work(activity.root)).then_some(count)
     }
 
-    pub(super) fn composer_chrome_mouse(&mut self, kind: MouseEventKind, at: Position) -> bool {
-        let painted_here = self.selected == self.composer_chrome.recipient
-            && self.composer_chrome.paint_focus == Some(self.focus)
-            && self.hit_rects.input_rect.contains(at)
-            && self.composer_chrome.activity_hit.contains(at);
-        if kind == MouseEventKind::Down(MouseButton::Left) && painted_here {
-            self.open_active_tree();
-            return true;
-        }
-        // A wheel gesture on the rule must not move the background transcript.
-        wheel_delta(kind).is_some() && painted_here
-    }
-
     fn activity_label(&self, agent: &AgentRow, width: usize) -> Line<'static> {
         let label = |row: &AgentRow, room| self.agent_label(&row.id, room);
         let current = self.telemetry_current();
         let activity = current.then(|| self.activity_scope(&agent.id)).flatten();
-        let status = current.then(|| session_status(agent));
-        let recipient = |room| label(agent, room);
         if !current {
             let state = if !self.link.connected && self.link.problem.is_some() {
                 "Offline"
             } else {
                 "Unconfirmed"
             };
-            return Line::styled(
-                format!(
-                    "{state} · To {}",
-                    recipient(width.saturating_sub(state.width() + 6))
-                ),
-                theme::ATTENTION,
-            );
+            let recipient = label(agent, width.saturating_sub(state.width() + 6));
+            return Line::styled(format!("{state} · To {recipient}"), theme::ATTENTION);
         }
-        let status = status.unwrap_or_default();
+
         let workers: Vec<_> = activity
             .as_ref()
             .into_iter()
             .flat_map(|scope| scope.working())
             .filter(|row| row.id != agent.id)
             .collect();
-        if !workers.is_empty() && confirms_work(agent) {
-            let count = workers.len();
+        if workers.is_empty() {
+            return Line::default();
+        }
+
+        let count = workers.len();
+        if confirms_work(agent) {
             let noun = if agent.role == demi_protocol::agent::Role::Director {
                 if count == 1 { "worker" } else { "workers" }
             } else if count == 1 {
@@ -176,53 +156,29 @@ impl App {
             } else {
                 "others"
             };
-            let tail = format!(" {status} · {count} {noun}");
-            let name = recipient(width.saturating_sub(tail.width()));
-            if !name.is_empty() {
-                return Line::styled(format!("{name}{tail}"), theme::RUNNING);
-            }
+            return Line::styled(format!("{count} {noun}"), theme::RUNNING);
         }
-        if !workers.is_empty() {
-            // Show real names if at all possible. The view-only breakdown is
-            // available from this very label when more names don't fit.
-            let count = workers.len();
-            let more = if count > 1 {
-                format!(" +{}", count - 1)
-            } else {
-                String::new()
-            };
-            let target = recipient((width / 3).clamp(7, 24));
-            let base = format!("{target} {status}");
-            let intro = if base.width() + more.width() + 9 <= width {
-                base
-            } else {
-                target
-            };
-            let room = width.saturating_sub(intro.width() + more.width() + 3);
-            if room >= 6 {
-                let verb = session_status(workers[0]);
-                let worker = label(workers[0], room);
-                let (worker, state) = if worker.width() + verb.width() < room {
-                    (worker, format!(" {verb}"))
-                } else {
-                    (worker, String::new())
-                };
-                return Line::styled(format!("{intro} · {worker}{state}{more}"), theme::RUNNING);
-            }
-            return Line::styled(format!("{intro} · {count} working"), theme::RUNNING);
-        }
-        let style = if confirms_work(agent) {
-            theme::RUNNING
+
+        let more = if count > 1 {
+            format!(" +{}", count - 1)
         } else {
-            super::chat_header::project_status_style(agent)
+            String::new()
         };
-        Line::styled(
-            format!(
-                "{} {status}",
-                recipient(width.saturating_sub(status.width() + 1))
-            ),
-            style,
-        )
+        let room = width.saturating_sub(more.width());
+        if room >= 6 {
+            let verb = session_status(workers[0]);
+            let name_room = room.saturating_sub(verb.width() + 1);
+            let name = label(workers[0], name_room);
+            if !name.is_empty() {
+                let state = if name.width() + verb.width() < room {
+                    format!(" {verb}")
+                } else {
+                    String::new()
+                };
+                return Line::styled(format!("{name}{state}{more}"), theme::RUNNING);
+            }
+        }
+        Line::styled(format!("{count} working"), theme::RUNNING)
     }
 
     pub(super) fn draw_composer_rule(
@@ -248,7 +204,6 @@ impl App {
         };
         let room = width.saturating_sub(stash.width());
         let needs_check = self.send_needs_check(&agent.id);
-        let priority = feedback.input.is_some() || completion.is_some() || needs_check;
         let activity = self.confirmed_composer_activity();
         // A local progress label isn't evidence of work, but it also doesn't
         // erase fresh work evidence. Leave it whole; only spare rule cells move.
@@ -301,13 +256,6 @@ impl App {
         let trace = if length == 0 { 0 } else { length + 2 };
         let blank = room.saturating_sub(trace);
         self.composer_chrome.recipient = Some(agent.id.clone());
-        self.composer_chrome.paint_focus = Some(self.focus);
-        let modal_free = self.input_owner() == InputOwner::Pane;
-        let nail =
-            modal_free && !priority && length > 0 && self.activity_scope(&agent.id).is_some();
-        if nail {
-            self.composer_chrome.activity_hit = Rect::new(area.x, area.y, trace as u16, 1);
-        }
         let mut spans = Vec::new();
         if trace > 0 {
             spans.push(Span::styled(" ", border));
@@ -504,9 +452,6 @@ impl App {
                 }
                 if exact_scope && self.toggle_supported(ProjectHandler::Director) {
                     hints.push(("Space p h Take over", theme::MUTED));
-                }
-                if transcript && global {
-                    hints.push(("i compose", theme::MUTED));
                 }
             }
             Some(ProjectHandler::Owner) => {

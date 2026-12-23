@@ -1,4 +1,5 @@
 {
+  "working_tree": true,
   "title": "Direct chat with Mira",
   "caption": "The request is settled and the chat stays addressed to Mira. Space p h Hand back changes only who coordinates this branch.",
   "note": "Hand back is immediate in this clean state. It sends no note or director prompt and keeps the current chat.",
@@ -44,7 +45,7 @@
     "54": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}                            {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}                        {muted}idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}                         {ink-bold:usagelead}$1.2864",
+      " {:usagelead}96k/200k  ·  48%{}                              {ink-bold:usagelead}$1.2864",
       " {pine-bold}You handling · direct{}                          {iris-bold:rawlead}Quiet",
       " {thin}────────────────────────────────────────────────────",
       "",
@@ -67,14 +68,14 @@
       "  {muted:away}Cedar passed · 2 updates",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}─────────────────────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}─────────────────────────────────────────────",
       "Add a migration note…                                 ",
       "{muted}NORMAL  i reply · Space p h Hand back{}         {pine-bold}MCP 1 on"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}          {muted}idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}           {ink-bold:usagelead}$1.2864",
+      " {:usagelead}96k/200k  ·  48%{}                {ink-bold:usagelead}$1.2864",
       " {pine-bold}You handling · direct{}            {iris-bold:rawlead}Quiet",
       " {thin}──────────────────────────────────────",
       "",
@@ -109,14 +110,14 @@
       "",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}───────────────────────────────",
       "Add a migration note…                   ",
       "{muted}NORMAL  i reply · Space p h Hand back"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}          {muted}idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}           {ink-bold:usagelead}$1.2864",
+      " {:usagelead}96k/200k  ·  48%{}                {ink-bold:usagelead}$1.2864",
       " {pine-bold}You handling · direct{}            {iris-bold:rawlead}Quiet",
       " {thin}──────────────────────────────────────",
       "  {pine-bold}Direct{}              {muted}no director turn",
@@ -133,13 +134,13 @@
       "",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}───────────────────────────────",
       "Add a migration note…                   ",
       "{muted}NORMAL  i reply · Space p h Hand back"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}             {muted:rawlead}Quiet · idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                   {pine-bold}You handling",
+      " {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                        {pine-bold}You handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8",
       " {pine-bold}Direct · replies here only{muted}  no director turn{}                         {muted}Space p h",
       " {thin}──────────────────────────────────────────────────────────────────────────────",
@@ -159,13 +160,13 @@
       "  {pine-bold:away}Cedar ✓  {muted}2 updates  ·  no decisions",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}───────────────────────────────────────────────────────────────────────",
       "Add a migration note…                                                           ",
       "{muted}NORMAL  i reply · Space p h Hand back{}                                   {pine-bold}MCP 1 on"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}                                                     {muted:rawlead}Quiet · idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                           {pine-bold}You handling",
+      " {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                                {pine-bold}You handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8{}                                                       {muted}source · Mira",
       " {pine-bold}Direct · replies here only{muted}  no director turn{}                                                                 {muted}Space p h",
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
@@ -185,7 +186,7 @@
       "  {pine-bold:away}Cedar ✓  {muted}2 updates  ·  no decisions",
       "",
       "",
-      "{pine-bold:usagelead}To Mira{} {line:moving}───────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}1 worker",
+      "{pine-bold}Kit tool {line:moving}───────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "Add a migration note…                                                                                                   ",
       "{muted}NORMAL  i reply · Space p h Hand back{}                                                                           {pine-bold}MCP 1 on"
     ]

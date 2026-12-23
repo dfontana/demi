@@ -7980,7 +7980,10 @@ fn agent_header_shows_context_cost_and_unknown_values_without_fabricating_zero()
     .unwrap();
     let context = header_stats(&agent);
     assert!(
-        context.contains("ctx —/200") && context.contains("36%") && context.contains("$1.2346"),
+        context.contains("—/200")
+            && !context.contains("ctx ")
+            && context.contains("36%")
+            && context.contains("$1.2346"),
         "{context}"
     );
     assert!(
@@ -7990,7 +7993,7 @@ fn agent_header_shows_context_cost_and_unknown_values_without_fabricating_zero()
     agent.usage = None;
     let unknown = header_stats(&agent);
     assert!(
-        unknown.contains("ctx —/— · —") && !unknown.contains("$0"),
+        unknown.contains("—/— · —") && !unknown.contains("ctx ") && !unknown.contains("$0"),
         "{unknown}"
     );
 }
@@ -8029,7 +8032,10 @@ fn agent_header_omits_cache_to_keep_diff_and_workspace_warnings_visible() {
     });
     agent.workspace_stale = true;
     let wide = &header_lines(&agent, 80)[2];
-    assert!(wide.contains("diff 2 files +42 -7"), "{wide}");
+    assert!(
+        wide.contains("2 files +42 -7") && !wide.contains("diff "),
+        "{wide}"
+    );
     assert!(
         wide.contains("workspace stale") && !wide.contains("cache"),
         "{wide}"

@@ -1,6 +1,7 @@
 {
+  "working_tree": true,
   "title": "Working with Mira",
-  "caption": "The text beside the rule names the actual recipient. Kit is working elsewhere, so Mira is not counted again. Demi keeps coordinating the other branches.",
+  "caption": "The header names the recipient and shows what she’s doing. Kit is working elsewhere, so Mira is not counted again. Demi keeps coordinating the other branches.",
   "note": "The handler belongs near the name; activity belongs near the input. Inbox and Updates stay available when the owner steps in. This later example has a separate Inbox question on another project.",
   "pair": "",
   "actions": [
@@ -24,7 +25,7 @@
     "54": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} Atlas ▾ {}                   {pine-on-f2e9e1-bold}◆ 1   Updates 2 ",
       "{pine-bold}To Mira  openai/gpt-6.2-sol:xhigh{}                {iris-bold}Quiet",
-      "ctx 96k/200k · 48%   $1.2864     {pine-bold}You handling · direct",
+      "96k/200k · 48%   $1.2864 · tool  {pine-bold}You handling · direct",
       "{line}──────────────────────────────────────────────────────",
       "",
       "{pine-bold}✓ Q17 · both headers for one release",
@@ -47,14 +48,14 @@
       "",
       "",
       "",
-      "{pine-bold}Mira running a tool{} {line:moving}───────────────────────{muted} +1 worker",
+      "{pine-bold}1 other {line:moving}──────────────────────────────────────────────",
       "Include the empty file case.{ink-on-pine} ",
       "{muted}INSERT  Enter send{}                            {pine-bold}MCP 1 on"
     ],
     "p": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} Atlas ▾ {}     {pine-on-f2e9e1-bold}◆ 1   Updates 2 ",
       "{pine-bold}To Mira  openai/gpt-6.2-sol:xhigh{}  {iris-bold}Quiet",
-      "ctx 96k/200k · 48%   $1.2864  {pine-bold}You direct",
+      "96k/200k 48% $1.2864 · tool {pine-bold}You direct",
       "{line}────────────────────────────────────────",
       "{pine-bold}✓ Q17 · both headers for one release",
       "",
@@ -89,14 +90,14 @@
       "",
       "",
       "",
-      "{pine-bold}Mira running a tool{} {line:moving}─────────{muted} +1 worker",
+      "{pine-bold}1 other {line:moving}────────────────────────────────",
       "Include the empty file case.{ink-on-pine} ",
       "{muted}INSERT  Enter send{}              {pine-bold}MCP 1 on"
     ],
     "k": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} Atlas ▾ {}     {pine-on-f2e9e1-bold}◆ 1   Updates 2 ",
       "{pine-bold}To Mira  openai/gpt-6.2-sol:xhigh{}  {iris-bold}Quiet",
-      "ctx 96k/200k · 48%   $1.2864  {pine-bold}You direct",
+      "96k/200k 48% $1.2864 · tool {pine-bold}You direct",
       "{line}────────────────────────────────────────",
       "{pine-bold}✓ Q17 · both headers for one release",
       "",
@@ -113,14 +114,14 @@
       "",
       "",
       "",
-      "{pine-bold}Mira running a tool{} {line:moving}─────────{muted} +1 worker",
+      "{pine-bold}1 other {line:moving}────────────────────────────────",
       "Include the empty file case.{ink-on-pine} ",
       "{muted}INSERT  Enter send{}              {pine-bold}MCP 1 on"
     ],
     "80": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} Atlas ▾ {}                                             {pine-on-f2e9e1-bold}◆ 1   Updates 2 ",
       "{pine-bold}To Mira  openai/gpt-6.2-sol:xhigh{}                                          {iris-bold}Quiet",
-      "ctx 96k/200k · 48%   $1.2864                               {pine-bold}You handling · direct",
+      "96k/200k · 48%   $1.2864 · tool                            {pine-bold}You handling · direct",
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "",
       "{pine-bold}✓ Q17 · both headers for one release",
@@ -139,14 +140,14 @@
       "",
       "",
       "",
-      "{pine-bold}Mira running a tool{} {line:moving}─────────────────────────────────────────────────{muted} +1 worker",
+      "{pine-bold}1 other {line:moving}────────────────────────────────────────────────────────────────────────",
       "Include the empty file case.{ink-on-pine} ",
       "{muted}INSERT  Enter send{}                                                      {pine-bold}MCP 1 on"
     ],
     "120": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} Atlas ▾ {}                                                                                     {pine-on-f2e9e1-bold}◆ 1   Updates 2 ",
       "{pine-bold}To Mira  openai/gpt-6.2-sol:xhigh{}                                                                                  {iris-bold}Quiet",
-      "ctx 96k/200k · 48%   $1.2864                                                                       {pine-bold}You handling · direct",
+      "96k/200k · 48%   $1.2864 · tool                                                                    {pine-bold}You handling · direct",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "{pine-bold}✓ Q17 · both headers for one release",
@@ -165,7 +166,7 @@
       "",
       "",
       "",
-      "{pine-bold}Mira running a tool{} {line:moving}─────────────────────────────────────────────────────────────────────────────────────────{muted} +1 worker",
+      "{pine-bold}1 other {line:moving}────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "Include the empty file case.{ink-on-pine} ",
       "{muted}INSERT  Enter send{}                                                                                              {pine-bold}MCP 1 on"
     ]

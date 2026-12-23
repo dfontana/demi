@@ -244,15 +244,11 @@ fn new_project_is_local_scoped_and_stashable_at_phone_sizes() {
         keys(&mut app, " n");
         assert_eq!(app.selected, general);
         let page = paint(&mut app, cols, rows);
-        for cue in [
-            "New project",
-            "Under director",
-            "Unsent",
-            "Enter send",
-            "INSERT",
-        ] {
+        for cue in ["New project", "Under director", "Enter send", "INSERT"] {
             assert!(page.contains(cue), "missing {cue}:\n{page}");
         }
+        assert!(!page.contains("Project details"), "{page}");
+        assert!(!page.contains("Unsent · no workspace or session"), "{page}");
         assert!(!page.contains("General draft"));
         assert!(app.pending.is_none());
         enter(&mut app); // empty does not create
@@ -724,7 +720,7 @@ fn repository_source_is_wired_to_create_and_retained_on_refusal() {
     app.paste("/tmp/new source");
     enter(&mut app);
     let page = paint(&mut app, 54, 28);
-    assert!(page.contains("Unsent · no workspace or session"), "{page}");
+    assert!(!page.contains("Unsent · no workspace or session"), "{page}");
     assert!(!page.contains("registered JJ checkout"), "{page}");
     assert_eq!(app.project_draft_repository(), Some("/tmp/new source"));
     assert_eq!(
@@ -772,7 +768,7 @@ fn repository_replace_and_clear_retire_the_attempt_without_sending() {
             assert!(app.project_draft_editor().unwrap().0.text().is_empty());
         }
         let page = paint(&mut app, 54, 28);
-        assert!(page.contains("Unsent · no workspace or session"), "{page}");
+        assert!(!page.contains("Unsent · no workspace or session"), "{page}");
         assert!(!page.contains("Director context changed"), "{page}");
         assert_eq!(app.project_draft_repository(), expected);
         assert!(app.pending.is_none());
@@ -1137,7 +1133,8 @@ fn confirmed_start_can_be_released_by_manual_open_or_done_after_removal() {
         }
         let view = paint(&mut app, 40, 22);
         assert!(
-            view.contains("Unsent") && !view.contains("Already submitted"),
+            !view.contains("Unsent · no workspace or session")
+                && !view.contains("Already submitted"),
             "{view}"
         );
         esc(&mut app);
@@ -1344,7 +1341,9 @@ fn workspace_free_lead_can_start_a_project_topic_on_either_transport() {
         app.open_project_overview(lead.clone());
         let overview = paint(&mut app, 54, 28);
         assert!(
-            overview.contains("Demo repo · lead chat") && overview.contains("No workspace"),
+            overview.contains("Demo repo")
+                && !overview.contains("lead chat")
+                && overview.contains("No workspace"),
             "{overview}"
         );
         keys(&mut app, " p");

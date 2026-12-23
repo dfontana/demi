@@ -280,14 +280,15 @@ fn persisted_topic_origin_compacts_exact_opening_and_reply_but_not_owner_exchang
     expand(&mut tui, label);
     tui.key(b"\r");
     tui.wait_for("Atlas Overview with the linked topic selected", WAIT, |t| {
+        let lines = t.screen_rows();
+        let rows = visible_desk_rows("Atlas / Overview", &lines);
         desk_page(t, "Atlas / Overview")
-            && t.shown("Atlas · lead chat")
-            && t.screen_rows()
+            && rows
                 .iter()
-                .filter_map(|line| desk_row(line, false))
-                .any(|(selected, label, status)| {
-                    selected && label == title && status.starts_with("Topic ")
-                })
+                .any(|&(selected, label, _)| !selected && label == LEAD)
+            && rows.iter().any(|&(selected, label, status)| {
+                selected && label == title && status.starts_with("Topic ")
+            })
     });
     tui.key(b"\r");
     tui.wait_for(

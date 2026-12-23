@@ -65,8 +65,7 @@ fn desk_page(tui: &TuiPty, title: &str) -> bool {
     if title == DESK {
         return rows[0].contains("Project desk ▾")
             && rows.iter().rev().take(2).any(|row| {
-                let row = row.trim_end();
-                row.contains("Updates") && (row.ends_with("Esc back") || row.ends_with("Esc"))
+                row.trim_end().ends_with("Esc back") || row.trim_end().ends_with("Esc")
             });
     }
     rows.iter().any(|row| {
@@ -470,16 +469,17 @@ fn composer_for(tui: &TuiPty, recipient: &str) {
         "wrong chat address:\n{}",
         tui.screen()
     );
-    let prefix = format!("{recipient} ");
+    let rule_rows: Vec<_> = tui
+        .screen_rows()
+        .into_iter()
+        .rev()
+        .take(5)
+        .filter(|row| row.contains("──"))
+        .collect();
     assert_eq!(
-        tui.screen_rows()
-            .iter()
-            .rev()
-            .take(5)
-            .filter(|row| { row.trim_start().starts_with(&prefix) && row.contains("──") })
-            .count(),
+        rule_rows.len(),
         1,
-        "expected one composer addressed to {recipient}:\n{}",
+        "expected one composer rule for {recipient}:\n{}",
         tui.screen()
     );
 }

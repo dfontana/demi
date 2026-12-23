@@ -90,7 +90,6 @@ pub(super) enum LeaderAction {
     ToggleActivity,
     Quit,
     Identity,
-    Active,
     Model,
     Thinking,
     Mcp,
@@ -195,7 +194,6 @@ impl LeaderMenu {
         ];
         const CHAT: &[LeaderBinding] = &[
             B::new('u', Action::Identity, "Identity & usage"),
-            B::new('a', Action::Active, "Who’s active"),
             B::new('m', Action::Model, "Model"),
             B::new('t', Action::Thinking, "Thinking"),
             B::new('p', Action::Mcp, "MCP panel"),

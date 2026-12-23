@@ -1614,9 +1614,6 @@ impl App {
         if let Some(leader) = &mut self.leader {
             leader.quiet_painted = false;
         }
-        // Invalidate the mouse target immediately, but keep the Echo phase
-        // through the resize. The next paint recalculates how many cells fit.
-        self.composer_chrome.activity_hit = Rect::default();
         self.message.invalidate_hits();
         self.outbox.invalidate_paint();
         self.artifacts.invalidate_paint();

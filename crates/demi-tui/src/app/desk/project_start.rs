@@ -1543,21 +1543,23 @@ impl App {
         let stale_choices = has_choice && !self.project_launch_options_supported();
         let stale_repository = draft.repository.is_some() && !self.project_repository_available();
         let repository_field = self.project_repository_field_active();
-        let (state, style) = if draft.repository.is_some() && !self.project_repository_available() {
-            (
+        let state = if draft.repository.is_some() && !self.project_repository_available() {
+            Some((
                 "Repository binding unavailable · draft kept",
                 theme::ATTENTION,
-            )
+            ))
         } else if stale_choices {
-            ("Launch choices unavailable · draft kept", theme::ATTENTION)
+            Some(("Launch choices unavailable · draft kept", theme::ATTENTION))
         } else if let Some((error, _)) = draft.error.as_ref() {
-            (*error, theme::ATTENTION)
+            Some((*error, theme::ATTENTION))
         } else if !current {
-            ("Offline or refreshing · draft kept", theme::MUTED)
+            Some(("Offline or refreshing · draft kept", theme::MUTED))
         } else {
-            ("Unsent · no workspace or session", theme::MUTED)
+            None
         };
-        draw_desk_note(frame, take_rows(&mut area, 1), Line::styled(state, style));
+        if let Some((state, style)) = state {
+            draw_desk_note(frame, take_rows(&mut area, 1), Line::styled(state, style));
+        }
         if !area.is_empty() && (self.project_repository_available() || draft.repository.is_some()) {
             let row = take_rows(&mut area, 1);
             let source = draft.repository.as_deref();
@@ -1795,18 +1797,19 @@ impl App {
                 };
                 let (state, button) = match &draft.attempt {
                     None if draft.error.is_some() => (
-                        draft.error.as_ref().expect("has inline error").0,
+                        Some(draft.error.as_ref().expect("has inline error").0),
                         if current { "Enter send" } else { "" },
                     ),
-                    None if !current => ("Offline or refreshing · draft kept", ""),
-                    None => ("Unsent · no workspace or session", "Enter send"),
-                    Some(Attempt::Waiting(..)) => ("Starting · waiting for a receipt", ""),
-                    Some(Attempt::Held(_, Some(_))) => ("Reading status · no resend", ""),
-                    Some(Attempt::Held(..)) => {
-                        ("Start not confirmed · no resend", "Enter check status")
-                    }
+                    None if !current => (Some("Offline or refreshing · draft kept"), ""),
+                    None => (None, "Enter send"),
+                    Some(Attempt::Waiting(..)) => (Some("Starting · waiting for a receipt"), ""),
+                    Some(Attempt::Held(_, Some(_))) => (Some("Reading status · no resend"), ""),
+                    Some(Attempt::Held(..)) => (
+                        Some("Start not confirmed · no resend"),
+                        "Enter check status",
+                    ),
                     Some(Attempt::Created(..)) => (
-                        "Created · check chat for first prompt",
+                        Some("Created · check chat for first prompt"),
                         "Enter open project",
                     ),
                 };
@@ -1823,11 +1826,11 @@ impl App {
                 let pending = self.desk.lightweight.renaming.is_some();
                 (
                     &mut self.desk.lightweight.rename,
-                    if pending {
+                    Some(if pending {
                         "Waiting for rename receipt"
                     } else {
                         "Chat and handler stay the same"
-                    },
+                    }),
                     if pending { "" } else { "Enter rename" },
                     !pending,
                     false,
@@ -1836,19 +1839,21 @@ impl App {
             }
             _ => return,
         };
-        let status = take_rows(&mut area, 1);
-        draw_desk_note(
-            frame,
-            status,
-            Line::styled(
-                state,
-                if detail.is_some() {
-                    theme::ATTENTION
-                } else {
-                    theme::MUTED
-                },
-            ),
-        );
+        if let Some(state) = state {
+            let status = take_rows(&mut area, 1);
+            draw_desk_note(
+                frame,
+                status,
+                Line::styled(
+                    state,
+                    if detail.is_some() {
+                        theme::ATTENTION
+                    } else {
+                        theme::MUTED
+                    },
+                ),
+            );
+        }
         if let Some(detail) = detail
             && area.height > 6
             && area.width > 0
