@@ -986,7 +986,10 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
             "project.updateCheckpoints" if mode == "spinner" => json!([]),
             "agents.commands" => {
                 if mode == "spinner" {
-                    json!([{"name":"name","source":"builtin","action":"name"}])
+                    json!([
+                        {"name":"name","source":"builtin","action":"name"},
+                        {"name":"copy","source":"builtin","action":"copy"}
+                    ])
                 } else if mode == "compact-input" {
                     json!([{"name":"compact","source":"builtin","action":"compact"}])
                 } else if mode == "feedback-panel-late" {
@@ -1102,7 +1105,11 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                     );
                     continue;
                 }
-                json!({"kind":"session_name","data":{"name":"Spinner journey"}})
+                if params["action"]["kind"] == "copy_assistant_text" {
+                    json!({"kind":"assistant_text","data":{"text":"response"}})
+                } else {
+                    json!({"kind":"session_name","data":{"name":"Spinner journey"}})
+                }
             }
             "agents.interrupt" => {
                 {

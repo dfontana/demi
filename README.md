@@ -33,6 +33,7 @@ demi
 Run [`demi repair doctor`](docs/guide.md#diagnose-infrastructure) at an idle prompt in the terminal you’ll use. Wait for the report before typing. It checks the install and terminal without starting the daemon. The client starts the daemon when needed. Demi installs its Pi extension for its own launches; there is no separate Pi plugin installation.
 
 **Clipboard and desktop alerts now depend on the terminal**, even locally.
+Text copies prefer OSC 5522 and otherwise use OSC 52, which can't confirm delivery.
 There’s no host clipboard or notification service fallback. Over SSH, check
 the whole route. A supporting terminal can also transfer files into drafts
 and show dashboard status. See [terminal features and limits](docs/guide.md#terminal-features)

@@ -208,7 +208,7 @@ impl TerminalPath {
     /// Returns true only when this acquisition's graphics answer preceded DA1.
     pub(crate) fn reply(&mut self, reply: &[u8], now: Instant) -> bool {
         if self.direct() {
-            self.clipboard.on_reply(reply);
+            self.clipboard.on_reply(reply, now);
         }
         if !primary_da(reply) {
             return false;

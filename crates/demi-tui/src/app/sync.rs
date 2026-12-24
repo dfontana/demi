@@ -1344,6 +1344,13 @@ impl App {
             self.reset_popup_choice();
             self.dirty = true;
         }
+        self.copies.assistant_requested = matches!(
+            &work,
+            Work::Control {
+                action: AgentControl::CopyAssistantText,
+                ..
+            }
+        );
         self.pending = Some(work);
         self.pending_epoch = epoch;
         self.dirty = true;
@@ -2801,6 +2808,12 @@ impl App {
                 )),
             },
             AgentControlResult::Exported { path } => Ok(format!("{name}: exported to {path}")),
+            AgentControlResult::AssistantText { .. }
+                if !matches!(action, AgentControl::CopyAssistantText)
+                    || !std::mem::take(&mut self.copies.assistant_requested) =>
+            {
+                Ok("Copy canceled".into())
+            }
             AgentControlResult::AssistantText { text: Some(text) } => {
                 self.copy_report(text, format!("Copied {name}'s last assistant response"));
                 return;

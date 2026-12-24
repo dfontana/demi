@@ -1,4 +1,4 @@
-//! OSC 5522 clipboard state for one attached terminal path.
+//! OSC 5522 clipboard state and OSC 52 text writes for one attached path.
 //!
 //! This module only builds protocol bytes and consumes complete OSC/CSI bodies;
 //! the caller owns terminal I/O, paste eligibility, and draft binding. A mode
@@ -43,6 +43,10 @@ pub enum ClipboardMode {
     Unverified,
     /// A DECRQM query is outstanding.
     Querying,
+    /// The mode query expired on this path (distinct from no acquisition).
+    TimedOut,
+    /// Permanently set: use OSC 5522 for writes, but don't arm paste events.
+    Permanent,
     /// Mode 5522 is supported and is currently reset.
     SupportedDisabled,
     /// Mode 5522 is supported and is currently set (or has been locally set).
@@ -215,6 +219,13 @@ impl Drop for ClipboardAction {
     }
 }
 
+/// Choose once, before sending anything. OSC 52 has no transaction or reply.
+pub enum TextWrite {
+    AwaitMode,
+    Osc52(Vec<u8>),
+    Osc5522(ClipboardAction),
+}
+
 /// A single completed event emitted by [`ClipboardEngine::on_osc_body`],
 /// [`ClipboardEngine::cancel`], [`ClipboardEngine::expire`], or `reset`.
 pub enum ClipboardEvent {
@@ -283,14 +294,17 @@ impl ClipboardEngine {
 
     /// Consume a complete raw CSI reply from the shared reader. Only a matching
     /// DECRPM reply can establish mode support; other replies return `None`.
-    pub fn on_reply(&mut self, raw_csi: &[u8]) -> Option<ClipboardMode> {
+    pub fn on_reply(&mut self, raw_csi: &[u8], now: Instant) -> Option<ClipboardMode> {
         let status = parse_mode_reply(raw_csi)?;
+        // The terminal read may straddle the last event-loop expiry tick.
+        self.expire_mode(now);
         self.mode_query_deadline?;
         self.mode_query_deadline = None;
         self.mode = match status {
             0 | 4 => ClipboardMode::Unsupported,
             1 => ClipboardMode::SupportedEnabled,
             2 => ClipboardMode::SupportedDisabled,
+            3 => ClipboardMode::Permanent,
             _ => ClipboardMode::Unknown,
         };
         self.paste_event = None;
@@ -311,7 +325,11 @@ impl ClipboardEngine {
             match self.mode {
                 ClipboardMode::SupportedDisabled | ClipboardMode::SupportedEnabled => {}
                 ClipboardMode::Unsupported => return Err(ClipboardError::Unsupported),
-                ClipboardMode::Querying | ClipboardMode::Unverified | ClipboardMode::Unknown => {
+                ClipboardMode::Querying
+                | ClipboardMode::Unverified
+                | ClipboardMode::TimedOut
+                | ClipboardMode::Permanent
+                | ClipboardMode::Unknown => {
                     return Err(ClipboardError::Unverified);
                 }
             }
@@ -391,26 +409,33 @@ impl ClipboardEngine {
         Ok(ClipboardAction { id, bytes })
     }
 
-    /// Build one `text/plain` clipboard write transaction. Every call gets a
-    /// new OSC 5522 ID; this function does not retry or write to a tty.
+    /// A missing capability reply permits a text fallback, a failed write
+    /// never does. Bound the entire UTF-8 payload even while waiting for mode.
     pub fn write_text(
         &mut self,
         text: &str,
         now: Instant,
         timeout: Duration,
-    ) -> Result<ClipboardAction, ClipboardError> {
+    ) -> Result<TextWrite, ClipboardError> {
         if self.active.is_some() {
             return Err(ClipboardError::Busy);
         }
-        match self.mode {
-            ClipboardMode::SupportedDisabled | ClipboardMode::SupportedEnabled => {}
-            ClipboardMode::Unsupported => return Err(ClipboardError::Unsupported),
-            ClipboardMode::Unverified | ClipboardMode::Querying | ClipboardMode::Unknown => {
-                return Err(ClipboardError::Unverified);
-            }
-        }
         if text.len() > MAX_WRITE_TEXT_BYTES {
             return Err(ClipboardError::TooLarge);
+        }
+        match self.mode {
+            ClipboardMode::Unverified => return Err(ClipboardError::Unverified),
+            ClipboardMode::Querying => return Ok(TextWrite::AwaitMode),
+            ClipboardMode::Unsupported | ClipboardMode::TimedOut | ClipboardMode::Unknown => {
+                // One complete frame. Never split a write into clipboard replacements.
+                let mut frame = String::from("\x1b]52;c;");
+                STANDARD.encode_string(text.as_bytes(), &mut frame);
+                frame.push('\x07');
+                return Ok(TextWrite::Osc52(frame.into_bytes()));
+            }
+            ClipboardMode::SupportedDisabled
+            | ClipboardMode::SupportedEnabled
+            | ClipboardMode::Permanent => {}
         }
         let deadline = deadline(now, timeout, MAX_TRANSACTION_TIMEOUT)?;
         let id = next_id()?;
@@ -438,7 +463,7 @@ impl ClipboardEngine {
             deadline,
             kind: ActiveKind::Write,
         });
-        Ok(ClipboardAction { id, bytes })
+        Ok(TextWrite::Osc5522(ClipboardAction { id, bytes }))
     }
 
     /// Handle one complete OSC body delivered by the shared terminal reader.
@@ -473,6 +498,11 @@ impl ClipboardEngine {
         if packet.kind != "read" {
             return self.invalid_osc(ClipboardError::Protocol);
         }
+        if self.mode == ClipboardMode::Permanent {
+            // Paste traffic can arrive even though we never armed or requested
+            // it. It is neither a grant nor a reply to an outstanding write.
+            return None;
+        }
         self.handle_paste_packet(packet, now)
     }
 
@@ -496,17 +526,21 @@ impl ClipboardEngine {
         ))
     }
 
-    /// Expire transactions and incomplete paste offers. Timeouts are bounded
-    /// at creation; a late OSC response cannot complete a later action because
-    /// request IDs are never reused within this process.
-    pub fn expire(&mut self, now: Instant) -> Vec<ClipboardEvent> {
+    fn expire_mode(&mut self, now: Instant) {
         if self
             .mode_query_deadline
             .is_some_and(|deadline| now >= deadline)
         {
             self.mode_query_deadline = None;
-            self.mode = ClipboardMode::Unverified;
+            self.mode = ClipboardMode::TimedOut;
         }
+    }
+
+    /// Expire transactions and incomplete paste offers. Timeouts are bounded
+    /// at creation; a late OSC response cannot complete a later action because
+    /// request IDs are never reused within this process.
+    pub fn expire(&mut self, now: Instant) -> Vec<ClipboardEvent> {
+        self.expire_mode(now);
         if self
             .paste_event
             .as_ref()
@@ -984,7 +1018,7 @@ mod tests {
         let query = engine.query_mode(now, Duration::from_secs(1)).unwrap();
         assert_eq!(&query, MODE_QUERY);
         assert_eq!(
-            engine.on_reply(b"\x1b[?5522;2$y"),
+            engine.on_reply(b"\x1b[?5522;2$y", now),
             Some(ClipboardMode::SupportedDisabled)
         );
         engine
@@ -1079,6 +1113,15 @@ mod tests {
         result
     }
 
+    impl TextWrite {
+        fn tracked(self) -> ClipboardAction {
+            let Self::Osc5522(action) = self else {
+                panic!("expected an OSC 5522 transaction");
+            };
+            action
+        }
+    }
+
     #[test]
     fn mode_probe_is_decrqm_only_and_requires_a_matching_reply() {
         let now = Instant::now();
@@ -1088,12 +1131,12 @@ mod tests {
         assert_eq!(&query, b"\x1b[?5522$p");
         assert_eq!(engine.mode(), ClipboardMode::Querying);
         assert_eq!(
-            engine.on_reply(b"\x1b[?5521;2$y"),
+            engine.on_reply(b"\x1b[?5521;2$y", now),
             None,
             "other DECRPM replies are not capability evidence"
         );
         assert_eq!(
-            engine.on_reply(b"\x1b[?5522;2$y"),
+            engine.on_reply(b"\x1b[?5522;2$y", now),
             Some(ClipboardMode::SupportedDisabled)
         );
         assert_eq!(engine.set_paste_events(true).unwrap(), MODE_ENABLE);
@@ -1108,27 +1151,121 @@ mod tests {
             engine.query_mode(now, Duration::from_secs(1)).unwrap();
             let response = format!("\x1b[?5522;{status}$y");
             assert_eq!(
-                engine.on_reply(response.as_bytes()),
+                engine.on_reply(response.as_bytes(), now),
                 Some(ClipboardMode::Unsupported)
             );
-            assert_eq!(
-                engine.write_text("x", now, Duration::from_secs(1)).err(),
-                Some(ClipboardError::Unsupported)
-            );
+            let Ok(TextWrite::Osc52(frame)) = engine.write_text("x", now, Duration::from_secs(1))
+            else {
+                panic!("expected the write-only fallback");
+            };
+            assert_eq!(frame, b"\x1b]52;c;eA==\x07");
         }
 
         let now = Instant::now();
         let mut engine = ClipboardEngine::new();
         engine.query_mode(now, Duration::from_secs(1)).unwrap();
         assert_eq!(
-            engine.on_reply(b"\x1b[?5522;3$y"),
+            engine.on_reply(b"\x1b[?5522;9$y", now),
             Some(ClipboardMode::Unknown)
         );
 
         let mut engine = ClipboardEngine::new();
         engine.query_mode(now, Duration::from_secs(1)).unwrap();
         assert!(engine.expire(now + Duration::from_secs(1)).is_empty());
-        assert_eq!(engine.mode(), ClipboardMode::Unverified);
+        assert_eq!(engine.mode(), ClipboardMode::TimedOut);
+    }
+
+    #[test]
+    fn missing_mode_reply_allows_only_bounded_single_frame_text_writes() {
+        let now = Instant::now();
+        let mut engine = ClipboardEngine::new();
+        let write = |engine: &mut ClipboardEngine, text| {
+            engine.write_text(text, now, Duration::from_secs(1))
+        };
+        engine.query_mode(now, MODE_QUERY_WAIT).unwrap();
+        let too_large = "é".repeat(MAX_WRITE_TEXT_BYTES / 2 + 1);
+        assert_eq!(
+            write(&mut engine, &too_large).err(),
+            Some(ClipboardError::TooLarge)
+        );
+        assert!(matches!(
+            write(&mut engine, "early"),
+            Ok(TextWrite::AwaitMode)
+        ));
+        assert_eq!(
+            engine.on_reply(b"\x1b[?5522;2$y", now + MODE_QUERY_WAIT),
+            None
+        );
+        assert_eq!(engine.mode(), ClipboardMode::TimedOut);
+        assert!(engine.set_paste_events(true).is_err());
+        assert_eq!(
+            write(&mut engine, &too_large).err(),
+            Some(ClipboardError::TooLarge)
+        );
+        let at_limit = &too_large[..MAX_WRITE_TEXT_BYTES];
+        for text in ["", "?", "😃\r\n界\x00\x07\x1b\\\x1b]52;c;?\x07", at_limit] {
+            let Ok(TextWrite::Osc52(frame)) = write(&mut engine, text) else {
+                panic!("expected one OSC 52 frame");
+            };
+            let data = frame
+                .strip_prefix(b"\x1b]52;c;")
+                .unwrap()
+                .strip_suffix(b"\x07")
+                .unwrap();
+            assert_eq!(STANDARD.decode(data).unwrap(), text.as_bytes());
+            assert!(engine.active.is_none());
+        }
+        engine.reset();
+        assert_eq!(
+            write(&mut engine, "late").err(),
+            Some(ClipboardError::Unverified)
+        );
+    }
+
+    #[test]
+    fn all_set_or_reset_modes_prefer_tracked_writes_even_after_a_refusal() {
+        let now = Instant::now();
+        for status in [1, 2, 3] {
+            let mut engine = ClipboardEngine::new();
+            engine.query_mode(now, MODE_QUERY_WAIT).unwrap();
+            engine
+                .on_reply(format!("\x1b[?5522;{status}$y").as_bytes(), now)
+                .unwrap();
+            if status == 3 {
+                assert!(engine.set_paste_events(true).is_err());
+                let action = engine
+                    .write_text("once", now, MODE_QUERY_WAIT)
+                    .unwrap()
+                    .tracked();
+                assert!(
+                    engine
+                        .on_osc_body(b"5522;type=read:status=OK:pw=dGVzdA==", now)
+                        .is_none()
+                );
+                let done = format!("5522;type=write:status=DONE:id={}", action.id);
+                assert!(matches!(
+                    engine.on_osc_body(done.as_bytes(), now),
+                    Some(ClipboardEvent::Completed {
+                        result: ClipboardResult::Copied,
+                        ..
+                    })
+                ));
+            }
+            for reason in ["EPERM", "ENOSYS", "EIO"] {
+                let action = engine
+                    .write_text("only once", now, MODE_QUERY_WAIT)
+                    .unwrap()
+                    .tracked();
+                let response = format!("5522;type=write:status={reason}:id={}", action.id);
+                assert!(matches!(
+                    engine.on_osc_body(response.as_bytes(), now),
+                    Some(ClipboardEvent::Completed {
+                        result: ClipboardResult::Failed(_),
+                        ..
+                    })
+                ));
+            }
+        }
     }
 
     #[test]
@@ -1210,7 +1347,8 @@ mod tests {
         let mut engine = enabled_engine(now);
         let preceding_write = engine
             .write_text("copy", now, Duration::from_secs(1))
-            .unwrap();
+            .unwrap()
+            .tracked();
         let write_ack = format!("5522;type=write:status=DONE:id={}", preceding_write.id);
         assert!(matches!(
             engine.on_osc_body(write_ack.as_bytes(), now),
@@ -1354,7 +1492,8 @@ mod tests {
         let text = "a".repeat(DATA_CHUNK_BYTES + 1);
         let first = engine
             .write_text(&text, now, Duration::from_secs(1))
-            .unwrap();
+            .unwrap()
+            .tracked();
         assert!(first.bytes.starts_with(b"\x1b]5522;type=write:id="));
         assert!(first.bytes.ends_with(b"\x1b]5522;type=wdata\x1b\\"));
         let payloads = write_payloads(&first.bytes);
@@ -1378,7 +1517,8 @@ mod tests {
 
         let second = engine
             .write_text("again", now, Duration::from_secs(1))
-            .unwrap();
+            .unwrap()
+            .tracked();
         assert_ne!(first.id, second.id);
     }
 
@@ -1386,7 +1526,10 @@ mod tests {
     fn empty_write_has_a_mime_packet_then_a_bare_terminator() {
         let now = Instant::now();
         let mut engine = test_engine(now);
-        let action = engine.write_text("", now, Duration::from_secs(1)).unwrap();
+        let action = engine
+            .write_text("", now, Duration::from_secs(1))
+            .unwrap()
+            .tracked();
         assert!(
             action
                 .bytes
@@ -1405,7 +1548,8 @@ mod tests {
         let mut engine = test_engine(now);
         let first = engine
             .write_text("first", now, Duration::from_secs(5))
-            .unwrap();
+            .unwrap()
+            .tracked();
         assert_eq!(
             engine
                 .write_text("second", now, Duration::from_secs(5))
@@ -1421,7 +1565,8 @@ mod tests {
         ));
         let second = engine
             .write_text("second", now, Duration::from_secs(5))
-            .unwrap();
+            .unwrap()
+            .tracked();
         assert_ne!(first.id, second.id);
         let late = format!("5522;type=write:status=DONE:id={}", first.id);
         assert!(engine.on_osc_body(late.as_bytes(), now).is_none());
@@ -1508,7 +1653,8 @@ mod tests {
         let mut engine = test_engine(now);
         let action = engine
             .write_text("once", now, Duration::from_secs(1))
-            .unwrap();
+            .unwrap()
+            .tracked();
         let done = format!("5522;type=write:status=DONE:id={}", action.id);
         assert!(matches!(
             engine.on_osc_body(done.as_bytes(), now + Duration::from_secs(2)),
@@ -1526,7 +1672,8 @@ mod tests {
         assert_eq!(engine.set_paste_events(false).unwrap(), MODE_DISABLE);
         let action = engine
             .write_text("copy", now, Duration::from_secs(2))
-            .unwrap();
+            .unwrap()
+            .tracked();
         assert!(matches!(
             engine.reset().as_slice(),
             [ClipboardEvent::Completed {
