@@ -285,6 +285,8 @@ backup. Never edit registry markers or strip ledger rows. In particular,
 after delivery. Older daemons cannot interpret outstanding file openings
 and lack the history checks described below.
 
+**Agent coordination tools.** The updated bridge adds `send_ready` and `cleanup_plan` to the reserved tool names. Remove matching `[director].exclude_tools` patterns before startup. Relaunch writers with the matching bridge after upgrading; existing processes keep their old tools and wait behavior. See [agent coordination](agent-interface.md#delivery-and-recovery).
+
 **Coming from before v0.1.6?** The
 [project report](#project-reports) fixes apply to new runs only. Updates
 keeps existing cutoffs and does not backfill earlier replies. The

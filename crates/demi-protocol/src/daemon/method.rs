@@ -89,6 +89,8 @@ methods! {
     AGENTS_RESOLVE: "agents.resolve", ResolveParams => AgentRow;
     AGENTS_SPAWN: "agents.spawn", SpawnSpec => SpawnResult;
     AGENTS_SEND: "agents.send", AuthorityParams<SendParams> => Disposition;
+    AGENTS_SEND_READY: "agents.sendReady", SendReadyParams => SendReadiness;
+    AGENTS_CLEANUP_PLAN: "agents.cleanupPlan", IdParams => CleanupPlan;
     ATTACHMENTS_BEGIN: "attachments.begin", AttachmentBeginParams => AttachmentBatch;
     ATTACHMENTS_BEGIN_PROJECT: "attachments.beginProject", ProjectAttachmentBeginParams => AttachmentBatch;
     ATTACHMENTS_RETAIN_PROJECTS: "attachments.retainProjects", Vec<AttachmentDraft> => Vec<AttachmentDraft>;

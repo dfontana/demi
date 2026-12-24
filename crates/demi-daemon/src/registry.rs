@@ -1588,14 +1588,25 @@ impl Registry {
         }
     }
 
-    /// Whether the owner's (human) steering message waits in the agent's
-    /// harness queue, i.e. arrives once its current tool call returns.
-    pub fn owner_steer_queued(&self, id: &AgentId) -> bool {
-        self.live.lock().unwrap().get(id).is_some_and(|live| {
-            live.queued
-                .iter()
-                .any(|q| !q.follow_up && q.origin == Some(Origin::Human))
-        })
+    /// A trusted steer in this agent's harness queue. Owner priority is
+    /// decided from the same snapshot as agent steers. The daemon's
+    /// compaction holds are not yet in the harness queue.
+    pub(crate) fn wait_steer_origin(&self, id: &AgentId, wake_on_steer: bool) -> Option<Origin> {
+        let live = self.live.lock().unwrap();
+        let mut agent_steer = None;
+        for q in live.get(id)?.queued.iter().filter(|q| !q.follow_up) {
+            match q.origin {
+                Some(Origin::Human) => return Some(Origin::Human),
+                Some(Origin::Agent | Origin::Director) if wake_on_steer => agent_steer = q.origin,
+                _ => {}
+            }
+        }
+        agent_steer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_steer_queued(&self, id: &AgentId) -> bool {
+        self.wait_steer_origin(id, false) == Some(Origin::Human)
     }
 
     pub(crate) fn has_queued_input(&self, id: &AgentId) -> bool {

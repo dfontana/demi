@@ -674,6 +674,7 @@ async fn ntfy_deep_work_and_unclaimed_result_block_idle_until_the_exact_owner_cl
         WaitParams {
             ids: Some(vec![delegate.id.clone()]),
             timeout_ms: Some(0),
+            ..WaitParams::default()
         },
     )
     .await

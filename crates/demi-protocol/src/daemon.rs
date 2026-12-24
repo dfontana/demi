@@ -229,6 +229,9 @@ impl RpcError {
     /// This attach.begin was refused before admission or lease changes.
     /// It says nothing about an earlier lease or an unproved writer.
     pub const ATTACH_NOT_ADMITTED: i64 = 8;
+    /// An agent's Send was refused at the live compaction/owner-drain gate.
+    /// No part of that message was submitted or queued.
+    pub const SEND_BLOCKED_BY_COMPACTION: i64 = 9;
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         RpcError {
@@ -245,7 +248,9 @@ impl RpcError {
             Self::INVALID_PARAMS | Self::METHOD_NOT_FOUND | Self::VERSION => {
                 Some(NoEffect::NotAttempted)
             }
-            Self::NOT_ELIGIBLE | Self::ATTACH_NOT_ADMITTED => Some(NoEffect::Refused),
+            Self::NOT_ELIGIBLE | Self::ATTACH_NOT_ADMITTED | Self::SEND_BLOCKED_BY_COMPACTION => {
+                Some(NoEffect::Refused)
+            }
             _ => None,
         })
     }
@@ -378,6 +383,27 @@ pub struct SendParams {
     /// value is ignored. Human clients without an agent identity are `human`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+}
+
+pub const DEFAULT_SEND_READY_MS: u64 = 5_000;
+pub const MAX_SEND_READY_MS: u64 = 10_000;
+
+/// Observe one exact identity-bound Send target. Carries no message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SendReadyParams {
+    pub id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Advisory only; not a reservation or evidence of a previous Send's outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SendReadiness {
+    Ready,
+    TimedOut,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -550,6 +576,10 @@ mod tests {
             (RpcError::VERSION, Some(NoEffect::NotAttempted)),
             (RpcError::NOT_ELIGIBLE, Some(NoEffect::Refused)),
             (RpcError::ATTACH_NOT_ADMITTED, Some(NoEffect::Refused)),
+            (
+                RpcError::SEND_BLOCKED_BY_COMPACTION,
+                Some(NoEffect::Refused),
+            ),
             (RpcError::REFUSED, None),
             (RpcError::ATTACH_NO_ACTIVE_LEASE, None),
             (RpcError::ATTACH_TOO_LATE, None),

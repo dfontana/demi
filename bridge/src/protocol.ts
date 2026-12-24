@@ -5,6 +5,11 @@
 export const PROTOCOL_VERSION = 9;
 /** Wait default and ceiling, in milliseconds. */
 export const MAX_WAIT_MS = 120000;
+/** Read-only Send readiness wait default and ceiling, in milliseconds. */
+export const DEFAULT_SEND_READY_MS = 5000;
+export const MAX_SEND_READY_MS = 10000;
+/** Definite refusal at the live agent Send compaction gate. */
+export const SEND_BLOCKED_BY_COMPACTION = 9;
 /** Result display cap, in UTF-8 bytes (not characters). */
 export const RESULT_TEXT_CAP = 16384;
 
@@ -1723,6 +1728,33 @@ export type SendMode =
   /** Steer when busy, start a turn when idle. */
   | "auto";
 
+/** Observe one exact identity-bound Send target. Carries no message. */
+export interface SendReadyParams {
+  id: AgentId;
+  timeoutMs?: number | null;
+}
+
+/** Advisory only; not a reservation or evidence of a previous Send's outcome. */
+export type SendReadiness = "ready" | "timed_out" | "unavailable";
+
+/**
+ * Read-only guidance for one exact visible descendant. This snapshot does
+ * not confirm integration, reserve authority, or promise removal will pass.
+ */
+export interface CleanupPlan {
+  agentId: AgentId;
+  workspace: CleanupWorkspace;
+  next: CleanupNext;
+}
+
+export type CleanupWorkspace = "unmanaged" | "joined" | "created" | "unknown";
+
+/**
+ * The first observed concern or the applicable removal shape if none was
+ * observed. Blockers are coarse: no unrelated agent or workspace details.
+ */
+export type CleanupNext = "projectHold" | "settleWriter" | "removeChildren" | "askLeadOrOwner" | "reviewWorkspace" | "refresh" | "removeKeep" | "preserveThenRemoveForget";
+
 /**
  * `agents.result`: the agent's last settled turn. Returns `AgentResult`, or
  * null when no turn has settled yet.
@@ -1734,8 +1766,8 @@ export interface ResultParams {
 }
 
 /**
- * `agents.wait`: block until a covered worker has a pending result, or the
- * timeout passes. A result returned here is claimed and not pushed again.
+ * `agents.wait`: block for covered results, a queued steer, or timeout.
+ * A result returned here is claimed and not pushed again.
  */
 export interface WaitParams {
   /**
@@ -1745,9 +1777,14 @@ export interface WaitParams {
   ids?: AgentId[] | null;
   /** At most [`MAX_WAIT_MS`] (120000), which is also the default. */
   timeoutMs?: number | null;
+  /**
+   * Also return for a queued steer from another Demi agent. Ignored for
+   * owner callers. Result filters do not restrict who can wake this wait.
+   */
+  wakeOnSteer?: boolean;
 }
 
-/** `agents.wait` result; empty when the timeout passed with nothing settled. */
+/** `agents.wait` result; deliveries can be empty on a steer or timeout. */
 export interface WaitResult {
   deliveries: Delivery[];
   /** The results rendered as `<agent-result>` envelopes by demi-protocol. */
@@ -1758,10 +1795,15 @@ export interface WaitResult {
    */
   ownerMessage?: boolean;
   /**
+   * A steer from another Demi agent is queued for the caller. This is not
+   * confirmation of delivery. An owner steer takes priority over this flag.
+   */
+  agentMessage?: boolean;
+  /**
    * Display-only evidence that the claim came from one live direct project
    * lead, or one exact nested child settlement on its frozen direct edge.
    * For a nested result, `rootId` is the parent worker and `leadId` the child.
-   * Absent for owner returns, mixed claims and legacy rows.
+   * Absent for steer returns, mixed claims and legacy rows.
    */
   projectResult?: ProjectResultProvenance | null;
 }
@@ -2360,6 +2402,8 @@ export const method = {
   AGENTS_RESOLVE: "agents.resolve",
   AGENTS_SPAWN: "agents.spawn",
   AGENTS_SEND: "agents.send",
+  AGENTS_SEND_READY: "agents.sendReady",
+  AGENTS_CLEANUP_PLAN: "agents.cleanupPlan",
   AGENTS_RESULT: "agents.result",
   AGENTS_WAIT: "agents.wait",
   AGENTS_STOP: "agents.stop",
@@ -2393,6 +2437,8 @@ export interface Methods {
   "agents.resolve": { params: ResolveParams; result: AgentRow };
   "agents.spawn": { params: SpawnSpec; result: SpawnResult };
   "agents.send": { params: AuthorityParams; result: Disposition };
+  "agents.sendReady": { params: SendReadyParams; result: SendReadiness };
+  "agents.cleanupPlan": { params: IdParams; result: CleanupPlan };
   "agents.result": { params: ResultParams; result: AgentResult | null };
   "agents.wait": { params: WaitParams; result: WaitResult };
   "agents.stop": { params: StopParams; result: Empty };

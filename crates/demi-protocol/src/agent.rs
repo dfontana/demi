@@ -404,6 +404,40 @@ pub struct SettledTurnSummary {
     pub report_outcome: Option<ReportOutcome>,
 }
 
+/// Read-only guidance for one exact visible descendant. This snapshot does
+/// not confirm integration, reserve authority, or promise removal will pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupPlan {
+    pub agent_id: AgentId,
+    pub workspace: CleanupWorkspace,
+    pub next: CleanupNext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum CleanupWorkspace {
+    Unmanaged,
+    Joined,
+    Created,
+    Unknown,
+}
+
+/// The first observed concern or the applicable removal shape if none was
+/// observed. Blockers are coarse: no unrelated agent or workspace details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum CleanupNext {
+    ProjectHold,
+    SettleWriter,
+    RemoveChildren,
+    AskLeadOrOwner,
+    ReviewWorkspace,
+    Refresh,
+    RemoveKeep,
+    PreserveThenRemoveForget,
+}
+
 /// One row of the agent tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

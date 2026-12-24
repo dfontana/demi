@@ -62,6 +62,22 @@ const SOURCES: &[(&str, &[u8])] = &[
         "project-report.ts",
         include_bytes!("../../../../bridge/src/project-report.ts"),
     ),
+    (
+        "cleanup.ts",
+        include_bytes!("../../../../bridge/src/cleanup.ts"),
+    ),
+    (
+        "resolve.ts",
+        include_bytes!("../../../../bridge/src/resolve.ts"),
+    ),
+    (
+        "roster.ts",
+        include_bytes!("../../../../bridge/src/roster.ts"),
+    ),
+    (
+        "send-readiness.ts",
+        include_bytes!("../../../../bridge/src/send-readiness.ts"),
+    ),
 ];
 
 /// Install the bridge and return its entry point. Existing files must already

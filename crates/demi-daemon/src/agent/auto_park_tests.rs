@@ -309,12 +309,12 @@ async fn scheduled_auto_park_uses_a_fresh_minute_after_actor_restart() {
     let control_d = daemon_at(control_dir.path());
     let (control, mut control_peer) = connect(&control_d, 1);
     let (_control_tx, control_rx) = mpsc::unbounded_channel();
-    let mut control = Box::pin(control.run(control_rx, Boot::Dormant));
+    let mut control = Box::pin(control.run(control_rx, mpsc::channel(1).1, Boot::Dormant));
     let restart_dir = tempfile::tempdir().unwrap();
     let old_d = daemon_at(restart_dir.path());
     let (old, _old_peer) = connect(&old_d, 1);
     let (_old_tx, old_rx) = mpsc::unbounded_channel();
-    let mut old = Box::pin(old.run(old_rx, Boot::Dormant));
+    let mut old = Box::pin(old.run(old_rx, mpsc::channel(1).1, Boot::Dormant));
     poll_actor(control.as_mut()).await;
     poll_actor(old.as_mut()).await;
     for _ in 0..3 {
@@ -331,7 +331,7 @@ async fn scheduled_auto_park_uses_a_fresh_minute_after_actor_restart() {
     let restarted_d = daemon_at(restart_dir.path());
     let (restarted, mut restarted_peer) = connect(&restarted_d, 2);
     let (_restarted_tx, restarted_rx) = mpsc::unbounded_channel();
-    let mut restarted = Box::pin(restarted.run(restarted_rx, Boot::Dormant));
+    let mut restarted = Box::pin(restarted.run(restarted_rx, mpsc::channel(1).1, Boot::Dormant));
     poll_actor(restarted.as_mut()).await;
     for _ in 0..10 {
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -369,6 +369,7 @@ async fn actor_waits_for_reserved_results_and_pending_request_routes_before_park
         WaitParams {
             ids: Some(vec![child.id.clone()]),
             timeout_ms: Some(0),
+            ..WaitParams::default()
         },
     )
     .await

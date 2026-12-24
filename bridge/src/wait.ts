@@ -3,7 +3,6 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   MAX_WAIT_MS,
-  method,
   type AgentId,
   type ProjectResultProvenance,
   type WaitResult,
@@ -44,7 +43,7 @@ export function registerProjectWaitWitness(pi: ExtensionAPI, director: boolean) 
   });
   return (toolCallId: string, result: WaitResult, details: object, text: string): void => {
     const projectResult = result.projectResult;
-    if (!boundedId(toolCallId, 512) || !projectResult || result.ownerMessage
+    if (!boundedId(toolCallId, 512) || !projectResult || result.ownerMessage || result.agentMessage
       || !result.renderedResults || !Array.isArray(result.deliveries) || !result.deliveries.length
       // Directories may report the established same-lead batch witness. A
       // worker can only witness one exact nested child settlement.
@@ -66,10 +65,11 @@ function boundedId(value: unknown, limit: number): value is string {
  * that consumed a result before disconnect will not be undone.
  */
 export async function waitForResults(
-  client: BridgeClient,
+  client: Pick<BridgeClient, "wait">,
   ids: AgentId[] | undefined,
   timeoutMs: number | undefined,
   signal: AbortSignal | undefined,
+  wakeOnSteer = true,
 ): Promise<WaitResult> {
   const started = Date.now();
   const serverDeadline = started + (timeoutMs ?? MAX_WAIT_MS);
@@ -93,6 +93,7 @@ export async function waitForResults(
       return await client.wait({
         ...(ids === undefined ? {} : { ids }),
         ...(wanted === undefined ? {} : { timeoutMs: wanted }),
+        wakeOnSteer,
       }, signal, transportDeadline);
     } catch (error) {
       if (error instanceof BridgeDeadlineError || error instanceof BridgeDisconnectedError) {

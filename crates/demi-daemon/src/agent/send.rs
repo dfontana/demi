@@ -14,8 +14,8 @@ use tokio::sync::oneshot;
 
 use super::stdio::{InputError, InputLine, Stdio};
 use super::{
-    AGENT_NOT_RUNNING, AGENT_STOPPING, Actor, Clearing, DELIVERY_ACK_REFUSAL, DeliverySource,
-    WriteTag, answer,
+    AGENT_NOT_RUNNING, AGENT_STOPPING, Actor, AdmissionRejection, Clearing, DELIVERY_ACK_REFUSAL,
+    DeliverySource, WriteTag, answer,
 };
 use demi_protocol::control::AgentCommand;
 
@@ -26,7 +26,41 @@ pub(super) enum InputPolicy {
     Staged,
 }
 
+#[derive(Debug)]
+pub enum SendProbe {
+    Ready,
+    Blocked,
+    Unavailable,
+}
+
 impl Actor {
+    /// Passive sample of the same gate used by Send; no native RPC or input.
+    pub(super) fn send_probe(&self, launch: u32) -> SendProbe {
+        let runtime = self.runtime();
+        if launch != self.launch
+            || self.d.closing()
+            || !self.rpc_live.load(Ordering::Relaxed)
+            || runtime.writer_in_transition()
+            || !runtime.driver_present
+            || !self.conn.as_ref().is_some_and(Stdio::accepts_input)
+        {
+            return SendProbe::Unavailable;
+        }
+        if runtime.compaction_blocks_live_send() {
+            return SendProbe::Blocked;
+        }
+        if !matches!(
+            runtime.status,
+            RunStatus::Idle | RunStatus::Thinking | RunStatus::Tool
+        ) || runtime.native_dialog
+            || !self.receipts.clearing.is_empty()
+            || self.has_staged_input()
+        {
+            return SendProbe::Unavailable;
+        }
+        SendProbe::Ready
+    }
+
     /// Cancel dialogs, clear the queue and abort. The reply is Pi's cleared
     /// texts, not the abort's outcome. Tree requires an actual queue receipt.
     pub(super) async fn interrupt(
@@ -590,6 +624,7 @@ impl Actor {
         &mut self,
         mut prompt: Prompt,
         reply: oneshot::Sender<Result<Disposition>>,
+        mut rejected: Option<oneshot::Sender<AdmissionRejection>>,
     ) {
         let mut held = Vec::new();
         let result = async {
@@ -664,6 +699,14 @@ impl Actor {
                 }
                 let runtime = self.runtime();
                 if runtime.compaction_blocks_live_send() {
+                    // Only this gate proves a coordination message was not
+                    // submitted. Native errors and later receipts cannot.
+                    if matches!(prompt.origin, Origin::Agent | Origin::Director)
+                        && let Some(rejected) = rejected.take()
+                    {
+                        let _ = rejected.send(AdmissionRejection::SendBlockedByCompaction);
+                        return Err("agent send blocked by compaction".into());
+                    }
                     self.queue_for_compaction(prompt.clone())?;
                     return Ok(Disposition::Queued);
                 }

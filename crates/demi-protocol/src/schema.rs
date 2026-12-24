@@ -22,6 +22,8 @@ pub const BRIDGE_METHODS: &[&str] = &[
     method::AGENTS_RESOLVE,
     method::AGENTS_SPAWN,
     method::AGENTS_SEND,
+    method::AGENTS_SEND_READY,
+    method::AGENTS_CLEANUP_PLAN,
     method::AGENTS_RESULT,
     method::AGENTS_WAIT,
     method::AGENTS_STOP,

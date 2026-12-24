@@ -64,8 +64,8 @@ impl std::fmt::Display for TurnStatus {
     }
 }
 
-/// `agents.wait`: block until a covered worker has a pending result, or the
-/// timeout passes. A result returned here is claimed and not pushed again.
+/// `agents.wait`: block for covered results, a queued steer, or timeout.
+/// A result returned here is claimed and not pushed again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitParams {
@@ -76,9 +76,13 @@ pub struct WaitParams {
     /// At most [`MAX_WAIT_MS`] (120000), which is also the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Also return for a queued steer from another Demi agent. Ignored for
+    /// owner callers. Result filters do not restrict who can wake this wait.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    pub wake_on_steer: bool,
 }
 
-/// `agents.wait` result; empty when the timeout passed with nothing settled.
+/// `agents.wait` result; deliveries can be empty on a steer or timeout.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitResult {
@@ -89,10 +93,14 @@ pub struct WaitResult {
     /// caller; it arrives when this call returns. Respond, then wait again.
     #[serde(default, skip_serializing_if = "crate::is_default")]
     pub owner_message: bool,
+    /// A steer from another Demi agent is queued for the caller. This is not
+    /// confirmation of delivery. An owner steer takes priority over this flag.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    pub agent_message: bool,
     /// Display-only evidence that the claim came from one live direct project
     /// lead, or one exact nested child settlement on its frozen direct edge.
     /// For a nested result, `rootId` is the parent worker and `leadId` the child.
-    /// Absent for owner returns, mixed claims and legacy rows.
+    /// Absent for steer returns, mixed claims and legacy rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_result: Option<ProjectResultProvenance>,
 }

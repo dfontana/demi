@@ -48,6 +48,6 @@ Use TypeScript 5.4 or newer, Node types for the supported Node version, and the 
 
 Run `node --experimental-strip-types --test bridge/test/pi.journeys.ts` with the Pi 1.6.0 SDK and its matching Pi AI package provisioned under `bridge/node_modules`. The journeys import those packages, not the `pi` executable on `PATH`. The SDK journeys use a scripted provider and disposable Unix peer: no credentials or live model calls. They exercise Pi's extension behavior, not the real daemon or terminal; Rust integration tests exercise those paths with scripted Pi/zmx peers.
 
-With Pi and Pi AI 1.10.0 provisioned instead, run `node --experimental-strip-types --test bridge/test/project-report.pi.ts` for the report boundary, including queued steers, extension bookkeeping and the one allowed formatting correction.
+With Pi and Pi AI 1.10.0 provisioned instead, run `node --experimental-strip-types --test bridge/test/project-report.pi.ts bridge/test/coordination.pi.ts` for the report boundary and agent coordination. The latter exercises the registered tools against a scripted Unix peer, including a steer wake, request filtering, a refused send and read-only probes.
 
 To check a workspace-free writer's ordinary tools, owner denials, and cwd-based resource discovery against a local Pi CLI, run `DEMI_TEST_PI_CLI="$(command -v pi)" node --experimental-strip-types --test bridge/test/lightweight.pi.ts`. The check uses disposable configuration and a synthetic user provider; it does not use real credentials or make model requests.

@@ -5,7 +5,6 @@ import type {
   AgentRow,
   AgentResult,
   McpSel,
-  SendMode,
   WorkspaceReq,
   WaitResult,
   InteractionRequest,
@@ -20,7 +19,10 @@ import { answerHint, answerResponse } from "./requests.ts";
 import { describe } from "./util.ts";
 import { registerProjectWaitWitness, waitForResults } from "./wait.ts";
 import { registerBoardTools } from "./boards.ts";
-
+import { registerCleanupTool } from "./cleanup.ts";
+import { EXACT_AGENT_ID, resolveAgent } from "./resolve.ts";
+import { lifecycle, oneLine, requestRoster } from "./roster.ts";
+import { registerSendTools } from "./send-readiness.ts";
 
 function registerOrdinaryLaunchTools(pi: ExtensionAPI, client: BridgeClient, director: boolean, artifactStage?: string): void {
   if (artifactStage && isAbsolute(artifactStage)) registerArtifactTool(pi, client);
@@ -107,9 +109,9 @@ function registerOrdinaryLaunchTools(pi: ExtensionAPI, client: BridgeClient, dir
   });
 }
 
-const EXACT_AGENT_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
-
-export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, director: boolean, artifactStage?: string): void {
+export function registerDemiTools(
+  pi: ExtensionAPI, client: BridgeClient, director: boolean, artifactStage?: string, callerId?: string,
+): void {
   registerOrdinaryLaunchTools(pi, client, director, artifactStage);
 
   if (director) {
@@ -127,57 +129,24 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
     });
   }
 
-  pi.registerTool({
-    name: "send",
-    label: "Send",
-    description: "Send a message to a Demi agent: your parent or one of your descendants in your own tree; never yourself. The recipient sees it as <agent-message from=\"<your name>\" id=\"<your id>\">…</agent-message>, for ordinary chat; unwrapped text alone does not establish owner origin. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
-    promptSnippet: "Send or steer a Demi agent.",
-    parameters: TypeBox.Object({
-      agent_id: TypeBox.String({ description: "Agent name or id" }),
-      message: TypeBox.String({ description: "Message to send" }),
-      mode: TypeBox.Optional(
-        TypeBox.Union([
-          TypeBox.Literal("auto"),
-          TypeBox.Literal("steer"),
-          TypeBox.Literal("follow_up"),
-        ]),
-      ),
-    }),
-    async execute(_toolCallId, params, signal) {
-      const agent = await resolveAgent(client, params.agent_id, signal);
-      const mode: SendMode = params.mode ?? "auto";
-      const disposition = await client.callWith(method.AGENTS_SEND, {
-        id: agent.id,
-        text: params.message,
-        mode,
-      }, { signal });
-      return {
-        content: [{ type: "text", text: `${agent.name}: ${disposition}` }],
-        details: { agentId: agent.id, disposition },
-      };
-    },
-  });
-
+  registerSendTools(pi, client);
+  registerCleanupTool(pi, client);
   pi.registerTool({
     name: "agents",
     label: "Agents",
-    description: "List Demi agents in your own tree as compact rows with explicit parent ids, state, usage, workspace, diffstat, activity, and open requests.",
+    description: "List visible agents, parent IDs, status, workspace, usage, activity and open requests. Use requests_only for descendants with requests. Read inbox when signaled; use cleanup_plan before removal.",
     promptSnippet: "List agents in the Demi tree.",
     parameters: TypeBox.Object({
       filter: TypeBox.Optional(TypeBox.String({ description: "Substring to match name or state" })),
+      requests_only: TypeBox.Optional(TypeBox.Boolean({ description: "Only visible descendants reporting open requests" })),
     }),
     async execute(_toolCallId, params, signal) {
-      const rows = await client.callWith(method.AGENTS_LIST, {}, { signal });
-      const filter = params.filter?.trim().toLowerCase();
-      const selected = filter
-        ? rows.filter((row) =>
-            `${row.name} ${row.status} ${lifecycle(row.lifecycle)}`.toLowerCase().includes(filter),
-          )
-        : rows;
-      return {
-        content: [{ type: "text", text: selected.length ? selected.map(formatAgentRow).join("\n") : "No agents." }],
-        details: { rows: selected },
-      };
+      const all = await client.callWith(method.AGENTS_LIST, {}, { signal });
+      const { rows, hint } = requestRoster(all, callerId, params.filter, params.requests_only ?? false);
+      const lines = rows.map(formatAgentRow);
+      if (!lines.length && !hint) lines.push(params.requests_only ? "No matching descendants reporting open requests." : "No agents.");
+      if (hint) lines.unshift(hint);
+      return { content: [{ type: "text", text: lines.join("\n") }], details: { rows } };
     },
   });
 
@@ -185,10 +154,11 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
   pi.registerTool({
     name: "wait",
     label: "Wait",
-    description: `Wait for settled results of your descendants (all of them by default; agent_ids selects some), claiming them instead of having them pushed. You cannot wait on yourself or on other trees. Returns early when the owner sends you a message: respond to it, then wait again if you still need to. At most ${MAX_WAIT_MS / 1000} seconds; a daemon restart during the wait is retried within that time.`,
+    description: `Claim settled results from all descendants or only agent_ids. Returns early on owner or agent steering addressed to you, even from outside the result selection. Read the incoming message before waiting again. At most ${MAX_WAIT_MS / 1000} seconds, including reconnects.`,
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String())),
       timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: MAX_WAIT_MS })),
+      wake_on_steer: TypeBox.Optional(TypeBox.Boolean({ description: "Wake on agent steering (default true). Owner steering always wakes." })),
     }),
     async execute(toolCallId, params, signal) {
       signal?.throwIfAborted();
@@ -200,7 +170,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
       // The wait runs on its own connection: aborting the tool closes it, so
       // demid drops the wait's coverage and any unwritten claim, and a result
       // that settles later goes to push or another wait.
-      const result = await waitForResults(client, ids, params.timeout_ms, signal);
+      const result = await waitForResults(client, ids, params.timeout_ms, signal, params.wake_on_steer);
       const { renderedResults: _renderedResults, projectResult: _projectResult, ...details } = result;
       const text = formatWait(result);
       if (!signal?.aborted) witnessWait(toolCallId, result, details, text);
@@ -230,7 +200,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
       "List open questions from agents in your Demi subtree.",
     promptSnippet: "Read open questions from your Demi subtree.",
     promptGuidelines: [
-      "Check inbox when a worker asks a question. Answer what you can; escalate unresolved questions to your parent, or to the owner if you have no parent.",
+      "Check inbox on a request notification, a descendant request count in agents, or to reconcile after interruption. Do not poll it alongside every agents or wait call. Answer what you can; escalate unresolved questions to your parent, or to the owner if you have no parent.",
     ],
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String({ description: "Optional agent names or ids within your subtree" }))),
@@ -352,7 +322,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
     name: "remove",
     label: "Remove",
     description:
-      "Remove a settled agent from your subtree and delete its Demi logs. Stop it and remove its children first. Check the cleanup lead shown by agents; it may differ from the immediate parent. Use forget_workspace only for a creator after preserving needed work; remove a joiner without forget_workspace.",
+      "Remove a stopped descendant and delete its Demi logs. Check cleanup_plan first; remove its children first. Use forget_workspace only for a creator after preserving needed work; remove a joiner without forget_workspace.",
     promptSnippet: "Remove a stopped Demi agent; check recorded project-lead workspace context, not just the immediate parent.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),
@@ -436,9 +406,11 @@ export function formatWait(result: WaitResult): string {
   const parts: string[] = [];
   if (result.ownerMessage) {
     parts.push("The owner sent you a message; it arrives as soon as this call returns. Respond to it, then call wait again if you still need to.");
+  } else if (result.agentMessage) {
+    parts.push("An agent message is queued. Read it after this call returns before waiting again.");
   }
   if (result.renderedResults) parts.push(result.renderedResults);
-  else if (!result.ownerMessage) parts.push("Nothing settled yet.");
+  if (!parts.length) parts.push("Nothing settled yet.");
   return parts.join("\n\n");
 }
 
@@ -446,11 +418,6 @@ function formatRequestsForTool(requests: InteractionRequest[]): string {
   return requests.map((request) =>
     `${request.id} · agent ${request.agentId}\n${JSON.stringify(request.body, null, 2)}\n${answerHint(request)}`,
   ).join("\n\n");
-}
-
-/** The daemon's name-or-id-prefix resolution. */
-function resolveAgent(client: BridgeClient, value: string, signal?: AbortSignal, deadline?: number): Promise<AgentRow> {
-  return client.callWith(method.AGENTS_RESOLVE, { agent: value }, { signal, deadline });
 }
 
 function parseMcpSelection(value?: string): McpSel | undefined {
@@ -514,18 +481,4 @@ function agentDetails(row: AgentRow, fields: string[]): string {
   if (row.openRequests > 0) fields.push(`?${row.openRequests}`);
   if (row.lastActivity?.summary) fields.push(oneLine(row.lastActivity.summary, 64));
   return fields.join(" · ");
-}
-
-function lifecycle(value: AgentRow["lifecycle"]): string {
-  if (value.state === "failed") return `failed: ${oneLine(value.message, 48)}`;
-  if (value.state === "interrupted" && value.reason) {
-    return `interrupted: ${oneLine(value.reason, 48)}`;
-  }
-  if (value.state === "stopped") return `stopped:${value.reason}`;
-  return value.state;
-}
-
-function oneLine(value: string, max: number): string {
-  const text = value.replace(/\s+/g, " ").trim();
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }

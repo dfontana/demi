@@ -138,6 +138,49 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
 }
 
 #[tokio::test]
+async fn agent_send_proves_refusal_only_at_the_live_compaction_gate() {
+    let mut w = ConnectedActor::new("send-compaction-gate");
+    let a = &mut w.actor;
+    let (compact, _receipt) = oneshot::channel();
+    a.receipts
+        .controls
+        .insert("compact".into(), PendingControl::Compact(compact));
+    assert!(matches!(a.send_probe(1), SendProbe::Blocked));
+    assert!(matches!(a.send_probe(2), SendProbe::Unavailable));
+
+    for origin in [Origin::Agent, Origin::Director] {
+        let (reply, _receipt) = oneshot::channel();
+        let (rejected, rejection) = oneshot::channel();
+        a.command(Cmd::Rpc {
+            command: Box::new(Cmd::Send {
+                conversation_generation: None,
+                fenced_human: false,
+                text: "not a durable prompt".into(),
+                mode: SendMode::Auto,
+                origin,
+                reply,
+            }),
+            require_eligible: false,
+            rejected,
+        })
+        .await;
+        assert_eq!(
+            rejection.await.unwrap(),
+            AdmissionRejection::SendBlockedByCompaction
+        );
+    }
+    assert!(a.d.reg.held_prompts(&a.id).unwrap().is_empty());
+    assert!(w.encoded.lock().unwrap().is_empty());
+    assert!(crate::journal::read_log(&w.journal, 0).unwrap().is_empty());
+
+    a.receipts.controls.clear();
+    a.compaction_queued = 1;
+    assert!(matches!(a.send_probe(1), SendProbe::Blocked));
+    a.compaction_queued = 0;
+    assert!(matches!(a.send_probe(1), SendProbe::Ready));
+}
+
+#[tokio::test]
 async fn runtime_distinguishes_actionable_dialogs_from_stale_wait_status() {
     let mut w = ConnectedActor::new("dialog-readiness");
     let a = &mut w.actor;

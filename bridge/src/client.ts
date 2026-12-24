@@ -465,6 +465,7 @@ class JsonRpcBridgeClient implements BridgeClient {
 // treated as safe to retry. The separate wait transport has its own policy.
 const READ_ONLY_METHODS = new Set<Method>([
   method.HELLO, method.AGENTS_LIST, method.AGENTS_GET, method.AGENTS_RESOLVE, method.AGENTS_RESULT, method.REQUESTS_LIST,
+  method.AGENTS_SEND_READY, method.AGENTS_CLEANUP_PLAN,
   method.BOARDS_THREADS, method.BOARDS_THREAD, method.BOARDS_REPOS, method.BOARDS_REPO_THREADS, method.BOARDS_REPO_THREAD,
   method.ARTIFACTS_LIST, method.DIRECTOR_PRIOR_SESSIONS,
 ]);

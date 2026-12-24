@@ -61,6 +61,7 @@ async fn poll_wait(d: &Arc<Daemon>, caller: Option<&AgentId>, id: &AgentId) -> W
         WaitParams {
             ids: Some(vec![id.clone()]),
             timeout_ms: Some(0),
+            ..WaitParams::default()
         },
     )
     .await
