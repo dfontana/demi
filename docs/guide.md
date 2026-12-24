@@ -122,11 +122,11 @@ Checks use the caller's config, cwd and `PATH`, not a running daemon or agent's.
 
 ## Terminal features
 
-In v0.1.7 the TUI asks the terminal for each feature independently, both
-locally and over SSH. Clipboard and desktop alerts replace the old local
-backends. There’s no fallback to the host clipboard or a host
-notification service. You can still type and use ordinary bracketed text
-paste without these protocols.
+The TUI checks terminal features independently, locally and over SSH.
+Starting in v0.1.8, explicit text copies can use OSC 52 without a capability
+reply on a direct route. There’s no fallback to the host clipboard or a
+host notification service. You can still type and use ordinary bracketed
+text paste without these protocols.
 
 `demi repair doctor` asks **its own foreground terminal** which features it supports. Run it from an idle prompt on the same route as the TUI, including over SSH. Wait for the report before typing: doctor briefly reads replies with echo off. It uses the TUI’s response windows in parallel (500 ms for desktop alerts, one second for drops and status, two seconds for clipboard mode). A reply later than the final deadline can reach the shell. It doesn't access clipboard contents, register a drop target, send alerts or change status. The TUI negotiates separately whenever it takes control.
 
@@ -258,11 +258,11 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 
 ## Upgrade and rollback
 
-**Upgrading to v0.1.7:** Switch the CLI/TUI, daemon and Pi writers together.
-Protocol 9 and Registry 9 are unchanged from v0.1.6. A successful connection
-does not establish support for file drafts, the unfocused-only alert feed or
-the same conversation and history checks. A surviving Pi process keeps its
-old bridge.
+**Upgrading to v0.1.8:** Switch the CLI/TUI, daemon and Pi writers together.
+Protocol 9 and Registry 9 are unchanged from v0.1.7. A successful connection
+doesn't prove the new [coordination tools](agent-interface.md#delivery-and-recovery)
+are available. A surviving Pi process keeps its old bridge: it won't wake
+from `wait` on agent steering or gain the new tools on a daemon restart.
 
 1. With the old runtime, let work settle. Check queued and held input, resolve
    uncertain operations and save local drafts you need. Quit attached Pi
@@ -273,11 +273,16 @@ old bridge.
    Never remove locks or proof files to force a start.
 3. Make a consistent [backup of state and data](#configuration-and-state),
    including sessions, workspaces and review bundles. Check the older
-   upgrade guidance below if skipping versions. Replace the binary.
-4. Verify `demi --version` prints `demi 0.1.7`. Run `demi repair doctor` on
-   the [intended terminal route](#terminal-features). Start the new daemon
-   and reopen clients. Relaunch the Pi writers you need with the matching
-   bridge. Review held input before Resume; don't repeat an uncertain send.
+   upgrade guidance below if skipping versions.
+4. Before replacing the binary, check `exclude_tools` under `[director]`.
+   Remove or narrow any entry matching `send_ready` or `cleanup_plan`,
+   including wildcards like `send_*` or `cleanup_*`. Both names are now
+   reserved; the daemon rejects matching exclusions at startup.
+5. Replace the binary. Verify `demi --version` prints `demi 0.1.8`. Run
+   `demi repair doctor` on the [intended terminal route](#terminal-features).
+   Start the new daemon and reopen clients. Relaunch the Pi writers you
+   need with the matching bridge. Review held input before Resume; don't
+   repeat an uncertain send.
 
 **Rollback:** Quiesce the runtime again and restore a separate, consistent
 pre-upgrade backup with its matching binary. Later work is not in that
@@ -286,7 +291,9 @@ backup. Never edit registry markers or strip ledger rows. In particular,
 after delivery. Older daemons cannot interpret outstanding file openings
 and lack the history checks described below.
 
-**Agent coordination tools.** The updated bridge adds `send_ready` and `cleanup_plan` to the reserved tool names. Remove matching `[director].exclude_tools` patterns before startup. Relaunch writers with the matching bridge after upgrading; existing processes keep their old tools and wait behavior. See [agent coordination](agent-interface.md#delivery-and-recovery).
+**Coming from before v0.1.7?** A matching runtime is also needed for file
+drafts, the unfocused-only alert feed and the conversation and history
+checks for [projects started with files](#owner-led-projects).
 
 **Coming from before v0.1.6?** The
 [project report](#project-reports) fixes apply to new runs only. Updates
@@ -372,8 +379,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.7 -r main@origin
-   jj git push --remote origin --tag v0.1.7
+   jj tag set v0.1.8 -r main@origin
+   jj git push --remote origin --tag v0.1.8
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -384,7 +391,7 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-apple-darwin.tar.gz`
 
    Smoke-test that public version, e.g.
-   `mise exec github:dfontana/demi@0.1.7 -- demi --version` → `demi 0.1.7`.
+   `mise exec github:dfontana/demi@0.1.8 -- demi --version` → `demi 0.1.8`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 

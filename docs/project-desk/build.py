@@ -384,7 +384,7 @@ def echo_png(cells):
     return b"".join(chunks)
 
 
-CURRENT_VERSION = "v0.1.7"
+CURRENT_VERSION = "v0.1.8"
 CURRENT_ILLUSTRATION = f"{CURRENT_VERSION} illustration"
 WORKING_ILLUSTRATION = "Current working-tree illustration · unreleased"
 

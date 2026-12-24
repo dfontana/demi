@@ -4,10 +4,11 @@
 
 ## Install and start
 
-**Upgrading to v0.1.7?** Follow [Upgrade and rollback](docs/guide.md#upgrade-and-rollback)
-before switching. Stop the old runtime, back up, then use the matching daemon,
-CLI/TUI and newly launched Pi writers. Don't downgrade a registry used to
-start projects with files.
+**Upgrading to v0.1.8?** Follow [Upgrade and rollback](docs/guide.md#upgrade-and-rollback)
+before switching. Stop the old runtime and back up. Check director tool
+exclusions for the newly reserved `send_ready` and `cleanup_plan`. Use the
+matching daemon, CLI/TUI and newly launched Pi writers. Don't downgrade a
+registry used to start projects with files.
 
 Put Pi on `PATH`, along with [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach.
 
@@ -32,8 +33,10 @@ demi
 
 Run [`demi repair doctor`](docs/guide.md#diagnose-infrastructure) at an idle prompt in the terminal you’ll use. Wait for the report before typing. It checks the install and terminal without starting the daemon. The client starts the daemon when needed. Demi installs its Pi extension for its own launches; there is no separate Pi plugin installation.
 
-**Clipboard and desktop alerts now depend on the terminal**, even locally.
-Text copies prefer OSC 5522 and otherwise use OSC 52, which can't confirm delivery.
+**Clipboard and desktop alerts depend on the terminal**, even locally.
+On a direct route, explicit text copies use OSC 52 if the terminal doesn't
+advertise OSC 5522. OSC 52 can't confirm delivery. A denied, failed or
+timed-out write is never retried.
 There’s no host clipboard or notification service fallback. Over SSH, check
 the whole route. A supporting terminal can also transfer files into drafts
 and show dashboard status. See [terminal features and limits](docs/guide.md#terminal-features)

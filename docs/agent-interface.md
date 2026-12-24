@@ -10,7 +10,7 @@ Agent in Pi ── tool call ──▶ Pi bridge ── RPC ──▶ Demi daemo
             ◀── reply ─────           ◀─────────
 ```
 
-The [role prompt](../bridge/src/director-prompt.ts) identifies you and your parent, if any. A **director** heads an independent tree. **Workers**, including project leads, can also delegate. Use full IDs for exact targets. A full agent ID always selects that identity, even if someone else has that name. Short forms resolve by name or unique ID prefix. Visibility doesn’t imply control.
+The [role prompt](../bridge/src/director-prompt.ts) identifies you and your parent, if any. A **director** heads an independent tree. **Workers**, including project leads, can also delegate. In **Pi bridge tools**, use full agent IDs for exact targets. A full ID never selects a different agent with that name. Short forms resolve by name or unique ID prefix. Visibility doesn’t imply control.
 
 ## Tools
 
