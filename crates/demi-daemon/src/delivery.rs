@@ -13,7 +13,9 @@ use demi_protocol::delivery::{
 use demi_protocol::envelope;
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::RoutedRequest;
-use demi_protocol::meta::{CoordinationNotice, CoordinationNoticeKind, ProjectResultProvenance};
+use demi_protocol::meta::{
+    CoordinationNotice, CoordinationNoticeKind, Origin, ProjectResultProvenance,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::Cmd;
@@ -262,6 +264,7 @@ pub struct WaitClaim {
     reservation: Reservation,
     /// The wait ended because the owner's message is queued for the caller.
     pub owner_message: bool,
+    agent_message: bool,
 }
 
 impl WaitClaim {
@@ -270,7 +273,7 @@ impl WaitClaim {
     }
 
     fn project_result(&self, parent: &AgentId) -> Option<ProjectResultProvenance> {
-        if self.owner_message {
+        if self.owner_message || self.agent_message {
             return None;
         }
         let d = self.reservation.d.upgrade()?;
@@ -282,6 +285,7 @@ impl WaitClaim {
             rendered_results: envelope::format_results(self.deliveries()),
             deliveries: self.deliveries().to_vec(),
             owner_message: self.owner_message,
+            agent_message: self.agent_message,
             project_result: caller.and_then(|parent| self.project_result(parent)),
         }
     }
@@ -569,14 +573,6 @@ pub(crate) async fn wait_admitted(
         WaitRegistration { d: d.clone(), id }
     };
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
-    // The owner's steering message waits in the caller's queue until this
-    // tool call returns; holding it for the whole timeout made the owner
-    // retype. Such a wait returns at once, with whatever has settled.
-    let owner_waiting = |d: &Daemon| {
-        caller
-            .as_ref()
-            .is_some_and(|caller| d.reg.owner_steer_queued(caller))
-    };
     loop {
         {
             let mut s = d.deliveries.state.lock().unwrap();
@@ -619,8 +615,13 @@ pub(crate) async fn wait_admitted(
                 }
             }
             let deliveries = d.reg.load_pending_deliveries(&ids, None)?;
-            let owner_message = owner_waiting(&d);
-            if !deliveries.is_empty() || owner_message || tokio::time::Instant::now() >= deadline {
+            // The caller's queued steer can only arrive once its tool call
+            // returns. It can wake this wait independently of the result filter.
+            let steer = caller
+                .as_ref()
+                .and_then(|caller| d.reg.wait_steer_origin(caller, p.wake_on_steer));
+            if !deliveries.is_empty() || steer.is_some() || tokio::time::Instant::now() >= deadline
+            {
                 let reservation = s.reserve(
                     &d,
                     Batch {
@@ -631,7 +632,8 @@ pub(crate) async fn wait_admitted(
                 );
                 return Ok(WaitClaim {
                     reservation,
-                    owner_message,
+                    owner_message: steer == Some(Origin::Human),
+                    agent_message: matches!(steer, Some(Origin::Agent | Origin::Director)),
                 });
             }
         }
@@ -1076,7 +1078,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn wait_evidence_does_not_change_reservation_owner_return_or_consumption() {
+    async fn wait_claims_scoped_results_without_project_evidence_when_a_steer_is_queued() {
         use demi_protocol::event::{AgentEvent, QueuedMessage};
         use demi_protocol::meta::Origin;
 
@@ -1094,23 +1096,24 @@ pub(crate) mod tests {
         let subagent = child("subagent", &lead.id);
         settle(&d.reg, &lead, 1, TurnStatus::Done, "lead settled");
         settle(&d.reg, &subagent, 1, TurnStatus::Done, "not a direct lead");
-        let poll = |ids| {
+        let poll = |ids, wake_on_steer| {
             wait(
                 d.clone(),
                 Some(root.id.clone()),
                 WaitParams {
                     ids,
                     timeout_ms: Some(0),
+                    wake_on_steer,
                 },
             )
         };
-        let mixed = poll(None).await.unwrap();
+        let mixed = poll(None, false).await.unwrap();
         assert_eq!(mixed.deliveries().len(), 2);
         assert_eq!(mixed.project_result(&root.id), None);
         drop(mixed);
 
         let lead_ids = || Some(vec![lead.id.clone()]);
-        let pure = poll(lead_ids()).await.unwrap();
+        let pure = poll(lead_ids(), false).await.unwrap();
         assert_eq!(
             pure.project_result(&root.id),
             Some(ProjectResultProvenance {
@@ -1118,28 +1121,119 @@ pub(crate) mod tests {
                 lead_id: lead.id.clone(),
             })
         );
-        let reserved = poll(lead_ids()).await.unwrap();
+        let reserved = poll(lead_ids(), false).await.unwrap();
         assert!(reserved.deliveries().is_empty());
         assert_eq!(reserved.project_result(&root.id), None);
         drop(pure);
 
+        let agent_steer = QueuedMessage {
+            text: "steer from an agent".into(),
+            follow_up: false,
+            origin: Some(Origin::Agent),
+        };
+        d.reg
+            .apply_live_event(&root.id, &AgentEvent::Queue(vec![agent_steer.clone()]));
+        let agent_return = poll(lead_ids(), true).await.unwrap();
+        let result = agent_return.result(Some(&root.id));
+        assert!(result.agent_message);
+        assert!(!result.owner_message);
+        assert_eq!(result.project_result, None);
+        assert_eq!(result.deliveries.len(), 1);
+        assert_eq!(result.deliveries[0].worker_id, lead.id);
+        drop(agent_return); // an unwritten response must not consume the result
+
         d.reg.apply_live_event(
             &root.id,
-            &AgentEvent::Queue(vec![QueuedMessage {
-                text: "owner steer".into(),
-                follow_up: false,
-                origin: Some(Origin::Human),
-            }]),
+            &AgentEvent::Queue(vec![
+                agent_steer,
+                QueuedMessage {
+                    text: "owner steer".into(),
+                    follow_up: false,
+                    origin: Some(Origin::Human),
+                },
+            ]),
         );
-        let owner_return = poll(lead_ids()).await.unwrap();
-        assert!(owner_return.owner_message);
-        assert_eq!(owner_return.deliveries().len(), 1);
-        assert_eq!(owner_return.project_result(&root.id), None);
+        let owner_return = poll(lead_ids(), true).await.unwrap();
+        let result = owner_return.result(Some(&root.id));
+        assert!(result.owner_message);
+        assert!(!result.agent_message);
+        assert_eq!(result.deliveries.len(), 1);
+        assert_eq!(result.project_result, None);
         owner_return.commit().unwrap();
-        let nested = poll(None).await.unwrap();
+        let nested = poll(None, false).await.unwrap();
         assert_eq!(nested.deliveries().len(), 1);
         assert_eq!(nested.deliveries()[0].worker_id, subagent.id);
         assert_eq!(nested.project_result(&root.id), None);
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_only_for_trusted_steers_in_the_callers_harness_queue() {
+        use demi_protocol::event::{AgentEvent, QueuedMessage};
+
+        let (_temp, d) = scratch_daemon();
+        let caller = director_record("caller".into());
+        let mut selected = record("selected".into());
+        selected.parent_id = Some(caller.id.clone());
+        selected.spec.parent_id = selected.parent_id.clone();
+        d.reg.insert_agent(&caller).unwrap();
+        d.reg.insert_agent(&selected).unwrap();
+        let queued = |origin, follow_up| QueuedMessage {
+            text: envelope::format_agent_message("agent", &"outside-selection".into(), "steer"),
+            origin,
+            follow_up,
+        };
+        let params = |wake_on_steer| WaitParams {
+            ids: Some(vec![selected.id.clone()]),
+            wake_on_steer,
+            ..WaitParams::default()
+        };
+        // A steer to the selected worker does not wake the caller. Nor does
+        // a steer to the caller still held outside the harness for compaction.
+        d.reg.apply_live_event(
+            &selected.id,
+            &AgentEvent::Queue(vec![queued(Some(Origin::Agent), false)]),
+        );
+        d.reg.set_live_compaction_queue(
+            &caller.id,
+            &[crate::admission::Prompt {
+                text: "not yet in Pi".into(),
+                mode: demi_protocol::daemon::SendMode::Steer,
+                origin: Origin::Director,
+                files: None,
+            }],
+        );
+        d.reg.apply_live_event(
+            &caller.id,
+            &AgentEvent::Queue(vec![
+                queued(None, false), // agent-looking text without attribution
+                queued(Some(Origin::Demi), false),
+                queued(Some(Origin::Harness), false),
+                queued(Some(Origin::Agent), true),
+                queued(Some(Origin::Director), true),
+                queued(Some(Origin::Human), true),
+            ]),
+        );
+        let mut waiting = Box::pin(wait(d.clone(), Some(caller.id.clone()), params(true)));
+        poll_pending(waiting.as_mut()).await;
+
+        for origin in [Origin::Agent, Origin::Director] {
+            d.reg.apply_live_event(
+                &caller.id,
+                &AgentEvent::Queue(vec![queued(Some(origin), false)]),
+            );
+            let claim = tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .expect("trusted steer did not wake the wait")
+                .unwrap();
+            assert!(claim.result(Some(&caller.id)).agent_message);
+            assert!(claim.deliveries().is_empty());
+            claim.commit().unwrap();
+            waiting = Box::pin(wait(d.clone(), Some(caller.id.clone()), params(true)));
+        }
+        let mut opted_out = Box::pin(wait(d.clone(), Some(caller.id.clone()), params(false)));
+        poll_pending(opted_out.as_mut()).await;
+        let mut owner_caller = Box::pin(wait(d.clone(), None, params(true)));
+        poll_pending(owner_caller.as_mut()).await;
     }
 
     #[tokio::test]
@@ -1186,6 +1280,7 @@ pub(crate) mod tests {
             WaitParams {
                 ids: Some(vec![first.id.clone()]),
                 timeout_ms: Some(0),
+                ..WaitParams::default()
             },
         )
         .await
@@ -1209,6 +1304,7 @@ pub(crate) mod tests {
             WaitParams {
                 ids: Some(vec![first.id.clone(), second.id.clone()]),
                 timeout_ms: Some(0),
+                ..WaitParams::default()
             },
         )
         .await
@@ -1230,6 +1326,7 @@ pub(crate) mod tests {
             WaitParams {
                 ids: Some(vec![first.id.clone(), legacy.id.clone()]),
                 timeout_ms: Some(0),
+                ..WaitParams::default()
             },
         )
         .await
@@ -1243,6 +1340,7 @@ pub(crate) mod tests {
             WaitParams {
                 ids: Some(vec![legacy.id.clone()]),
                 timeout_ms: Some(0),
+                ..WaitParams::default()
             },
         )
         .await
@@ -1402,6 +1500,7 @@ pub(crate) mod tests {
                 WaitParams {
                     ids,
                     timeout_ms: Some(0),
+                    ..WaitParams::default()
                 },
             )
         };
@@ -1456,6 +1555,7 @@ pub(crate) mod tests {
         let params = WaitParams {
             ids: Some(vec![owner_worker.id.clone()]),
             timeout_ms: Some(0),
+            ..WaitParams::default()
         };
         let claim = wait(d.clone(), None, params.clone()).await.unwrap();
         assert_eq!(claim.deliveries().len(), 1);
@@ -1626,7 +1726,7 @@ pub(crate) mod tests {
             Some(parent.id.clone()),
             WaitParams {
                 ids: Some(vec![worker.id.clone()]),
-                timeout_ms: None,
+                ..WaitParams::default()
             },
         ));
         let ids = Some(std::slice::from_ref(&worker.id));
@@ -1769,6 +1869,7 @@ pub(crate) mod tests {
             WaitParams {
                 ids: Some(vec![unrelated.id.clone()]),
                 timeout_ms: Some(0),
+                ..WaitParams::default()
             },
         )
         .await

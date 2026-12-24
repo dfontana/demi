@@ -87,6 +87,24 @@
         "$ref": "#/$defs/Disposition"
       }
     },
+    "agents.sendReady": {
+      "constant": "AGENTS_SEND_READY",
+      "params": {
+        "$ref": "#/$defs/SendReadyParams"
+      },
+      "result": {
+        "$ref": "#/$defs/SendReadiness"
+      }
+    },
+    "agents.cleanupPlan": {
+      "constant": "AGENTS_CLEANUP_PLAN",
+      "params": {
+        "$ref": "#/$defs/IdParams"
+      },
+      "result": {
+        "$ref": "#/$defs/CleanupPlan"
+      }
+    },
     "agents.result": {
       "constant": "AGENTS_RESULT",
       "params": {
@@ -4108,6 +4126,79 @@
         }
       ]
     },
+    "SendReadyParams": {
+      "description": "Observe one exact identity-bound Send target. Carries no message.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "timeoutMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "SendReadiness": {
+      "description": "Advisory only; not a reservation or evidence of a previous Send's outcome.",
+      "type": "string",
+      "enum": [
+        "ready",
+        "timed_out",
+        "unavailable"
+      ]
+    },
+    "CleanupPlan": {
+      "description": "Read-only guidance for one exact visible descendant. This snapshot does\nnot confirm integration, reserve authority, or promise removal will pass.",
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "workspace": {
+          "$ref": "#/$defs/CleanupWorkspace"
+        },
+        "next": {
+          "$ref": "#/$defs/CleanupNext"
+        }
+      },
+      "required": [
+        "agentId",
+        "workspace",
+        "next"
+      ]
+    },
+    "CleanupWorkspace": {
+      "type": "string",
+      "enum": [
+        "unmanaged",
+        "joined",
+        "created",
+        "unknown"
+      ]
+    },
+    "CleanupNext": {
+      "description": "The first observed concern or the applicable removal shape if none was\nobserved. Blockers are coarse: no unrelated agent or workspace details.",
+      "type": "string",
+      "enum": [
+        "projectHold",
+        "settleWriter",
+        "removeChildren",
+        "askLeadOrOwner",
+        "reviewWorkspace",
+        "refresh",
+        "removeKeep",
+        "preserveThenRemoveForget"
+      ]
+    },
     "ResultParams": {
       "description": "`agents.result`: the agent's last settled turn. Returns `AgentResult`, or\nnull when no turn has settled yet.",
       "type": "object",
@@ -4125,7 +4216,7 @@
       ]
     },
     "WaitParams": {
-      "description": "`agents.wait`: block until a covered worker has a pending result, or the\ntimeout passes. A result returned here is claimed and not pushed again.",
+      "description": "`agents.wait`: block for covered results, a queued steer, or timeout.\nA result returned here is claimed and not pushed again.",
       "type": "object",
       "properties": {
         "ids": {
@@ -4146,11 +4237,15 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "wakeOnSteer": {
+          "description": "Also return for a queued steer from another Demi agent. Ignored for\nowner callers. Result filters do not restrict who can wake this wait.",
+          "type": "boolean"
         }
       }
     },
     "WaitResult": {
-      "description": "`agents.wait` result; empty when the timeout passed with nothing settled.",
+      "description": "`agents.wait` result; deliveries can be empty on a steer or timeout.",
       "type": "object",
       "properties": {
         "deliveries": {
@@ -4167,8 +4262,12 @@
           "description": "The wait returned early because the owner's message is queued for the\ncaller; it arrives when this call returns. Respond, then wait again.",
           "type": "boolean"
         },
+        "agentMessage": {
+          "description": "A steer from another Demi agent is queued for the caller. This is not\nconfirmation of delivery. An owner steer takes priority over this flag.",
+          "type": "boolean"
+        },
         "projectResult": {
-          "description": "Display-only evidence that the claim came from one live direct project\nlead, or one exact nested child settlement on its frozen direct edge.\nFor a nested result, `rootId` is the parent worker and `leadId` the child.\nAbsent for owner returns, mixed claims and legacy rows.",
+          "description": "Display-only evidence that the claim came from one live direct project\nlead, or one exact nested child settlement on its frozen direct edge.\nFor a nested result, `rootId` is the parent worker and `leadId` the child.\nAbsent for steer returns, mixed claims and legacy rows.",
           "anyOf": [
             {
               "$ref": "#/$defs/ProjectResultProvenance"

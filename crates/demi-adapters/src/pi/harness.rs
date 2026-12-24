@@ -891,7 +891,7 @@ mod tests {
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
             tools_with_bridge("read, edit, dispatch", Role::Worker),
-            "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
+            "read,edit,dispatch,send,send_ready,agents,stop,cleanup_plan,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
         );
         for reserved in DIRECTOR_BRIDGE_TOOL_NAMES {
             assert!(

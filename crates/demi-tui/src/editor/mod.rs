@@ -19,7 +19,7 @@ pub(crate) use view::{
     composer_content_width, composer_desired_height, composer_mode, draw_composer, draw_inline,
 };
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use helix_core::doc_formatter::TextFormat;
 use helix_core::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
 use helix_core::history::{History, State};
@@ -1438,6 +1438,9 @@ impl Editor {
             Char('d') => self.delete_selection(SelectionEdit::Delete),
             Char('c') => self.delete_selection(SelectionEdit::Change),
             Char('y') => {
+                if key.kind != KeyEventKind::Press {
+                    return Outcome::Handled;
+                }
                 let text = self.doc.slice(..);
                 let s: Vec<String> = self
                     .sel

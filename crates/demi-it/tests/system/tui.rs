@@ -1434,6 +1434,151 @@ fn returning_from_an_editor_does_not_replay_the_previous_leases_enter() {
 }
 
 #[test]
+fn silent_ssh_terminal_gets_nothing_until_an_explicit_editor_yank() {
+    let world = World::socket_only();
+    let peer = ScriptedPeer::start(&world, "plain");
+    let mut terminal = TuiPty::spawn(
+        &world,
+        28,
+        54,
+        &[
+            ("TERM", "xterm-256color"),
+            ("SSH_CONNECTION", "192.0.2.9 49152 192.0.2.10 22"),
+        ],
+    );
+    terminal.wait_for("owner chat", WAIT, |t| addressed(t, "w1"));
+    assert!(terminal.output_contains(b"\x1b[?5522$p"));
+    terminal.send(b"i");
+    terminal.paste("café 界\nsecond".as_bytes());
+    wait_shown(&mut terminal, "second");
+    terminal.collect(Duration::from_millis(2100)); // No replies, even to DA1.
+    assert!(!terminal.output_contains(b"\x1b]52;"));
+    terminal.send(b"\x1b[27u%y");
+    wait_shown(&mut terminal, "Copy sent · unconfirmed");
+    assert!(!terminal.shown("Copied to clipboard"));
+    assert!(peer.sent().is_empty());
+    quit_case(&world, &mut terminal);
+    // The editor includes the selected final line ending.
+    assert!(terminal.output_contains(b"\x1b]52;c;Y2Fmw6kg55WMCnNlY29uZAo=\x07"));
+    assert_eq!(count_bytes(terminal.output(), b"\x1b]52;"), 1);
+    assert!(!terminal.output_contains(b"\x1b]5522;"));
+}
+
+#[test]
+fn editor_yank_accepts_fresh_presses_but_not_reported_repeats() {
+    let (world, peer, mut terminal) = adversarial_world("plain", 24, 120);
+    terminal.send(b"\x1b[?5522;0$yihello\x1b[27u");
+    for count in 1..=2 {
+        terminal.send(b"%\x1b[121;1:1u\x1b[121;1:2u\x1b[121;1:3u");
+        terminal.wait_for("editor yank delivered", WAIT, |t| {
+            count_bytes(t.output(), b"\x1b]52;c;aGVsbG8K\x07") >= count
+        });
+    }
+    assert!(peer.sent().is_empty());
+    quit_case(&world, &mut terminal);
+    assert_eq!(count_bytes(terminal.output(), b"\x1b]52;"), 2);
+}
+
+#[test]
+fn assistant_copy_is_bound_to_the_terminal_that_requested_it() {
+    for handoff in [false, true] {
+        let (world, peer, mut terminal) = adversarial_world("spinner", 24, 120);
+        terminal.send(b"\x1b[?5522;0$yi/copy");
+        wait_shown(&mut terminal, "/copy");
+        terminal.send(b"\r");
+        terminal.wait_for("assistant text requested", WAIT, |_| {
+            peer.controls().len() == 1
+        });
+        assert_eq!(peer.controls()[0]["action"]["kind"], "copy_assistant_text");
+        if handoff {
+            terminal.send(b"\x07");
+            terminal.wait_for("editor handed back the terminal", WAIT, |t| {
+                count_bytes(t.output(), b"\x1b[?5522$p") == 2
+            });
+            terminal.send(b"\x1b[?5522;0$y");
+        }
+        assert!(!terminal.output_contains(b"\x1b]52;"));
+        peer.release_control(0);
+        let expected = if handoff {
+            "Copy canceled"
+        } else {
+            "Copy sent · unconfirmed"
+        };
+        wait_shown(&mut terminal, expected);
+        assert!(peer.sent().is_empty());
+        quit_case(&world, &mut terminal);
+        assert_eq!(
+            count_bytes(terminal.output(), b"\x1b]52;"),
+            usize::from(!handoff)
+        );
+        assert_eq!(
+            terminal.output_contains(b"\x1b]52;c;cmVzcG9uc2U=\x07"),
+            !handoff
+        );
+        assert!(!terminal.output_contains(b"\x1b]5522;"));
+    }
+}
+
+#[test]
+fn early_yank_waits_for_5522_and_never_falls_back_after_a_write() {
+    let (world, peer, mut terminal) = adversarial_world("plain", 24, 120);
+    terminal.send(b"ihello\x1b[27u%y");
+    wait_shown(&mut terminal, "Copying…");
+    assert!(!terminal.output_contains(b"\x1b]5522;"));
+    terminal.send(b"\x1b[?5522;2$y");
+    terminal.wait_for("one tracked yank", WAIT, |t| {
+        clipboard_transaction(t, "write").is_some()
+    });
+    let id = clipboard_transaction(&terminal, "write").unwrap();
+    assert!(terminal.output_contains(b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGVsbG8K\x1b\\"));
+    terminal.send(format!("\x1b]5522;type=write:status=EPERM:id={id}\x1b\\").as_bytes());
+    wait_shown(&mut terminal, "clipboard access was denied");
+    terminal.key(format!("\x1b]5522;type=write:status=DONE:id={id}\x1b\\").as_bytes());
+    assert!(!terminal.shown("Copied to clipboard"));
+    // A new deliberate yank still uses 5522. Leave it unanswered.
+    terminal.send(b"%y");
+    wait_shown(&mut terminal, "Clipboard unconfirmed · timed out");
+    assert!(terminal.shown("hello") && peer.sent().is_empty());
+    quit_case(&world, &mut terminal);
+    assert_eq!(count_bytes(terminal.output(), b"type=write:"), 2);
+    assert!(!terminal.output_contains(b"\x1b]52;"));
+}
+
+#[test]
+fn pending_yank_is_retired_before_handoff_and_never_replayed() {
+    let (world, peer, mut terminal) = adversarial_world("plain", 28, 54);
+    terminal.send(b"iold draft\x1b[27u%y");
+    wait_shown(&mut terminal, "Copying…");
+    terminal.send(b"\x07");
+    terminal.wait_for("editor returned to a fresh probe", WAIT, |t| {
+        count_bytes(t.output(), b"\x1b[?5522$p") == 2 && t.shown("old draft")
+    });
+    terminal.key(b"\x1b[?5522;0$y");
+    assert!(!terminal.output_contains(b"\x1b]52;"));
+    terminal.send(b"i\x1b[200~new \x1b[201~\x1b[27u%y");
+    wait_shown(&mut terminal, "Copy sent · unconfirmed");
+    assert!(peer.sent().is_empty());
+    quit_case(&world, &mut terminal);
+    assert_eq!(count_bytes(terminal.output(), b"\x1b]52;"), 1);
+    assert!(!terminal.output_contains(b"\x1b]5522;"));
+}
+
+#[test]
+fn osc52_issue_yank_is_not_a_receipt() {
+    let (world, _peer, mut terminal) = adversarial_world("issue-triage", 22, 40);
+    terminal.send(b"\x1b[?5522;0$yiprivate draft\x1b[27u\r l");
+    wait_shown(&mut terminal, "diagnostic 1");
+    assert!(!terminal.output_contains(b"\x1b]52;"));
+    terminal.send(b"y");
+    wait_shown(&mut terminal, "Copy sent · unconfirmed");
+    assert!(!terminal.shown("Body copied"));
+    assert!(terminal.shown("diagnostic 1"));
+    quit_case(&world, &mut terminal);
+    assert_eq!(count_bytes(terminal.output(), b"\x1b]52;"), 1);
+    assert!(!terminal.output_contains(b"\x1b]5522;"));
+}
+
+#[test]
 fn ambiguous_relay_does_not_initiate_clipboard_drop_or_alerts() {
     let world = World::socket_only();
     let peer = ScriptedPeer::start(&world, "plain");
@@ -1451,6 +1596,8 @@ fn ambiguous_relay_does_not_initiate_clipboard_drop_or_alerts() {
         .as_bytes(),
     );
     wait_shown(&mut terminal, "/client/path literal");
+    terminal.send(b"\x1b[27u%y");
+    wait_shown(&mut terminal, "Clipboard unavailable: terminal route");
     for prefix in [
         &b"\x1b[?5522"[..],
         b"\x1b]5522;",

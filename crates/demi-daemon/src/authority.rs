@@ -175,6 +175,32 @@ impl Coordinator {
         })
     }
 
+    /// Observe a delegated boundary, or stay inside one exact owner-held branch.
+    /// Never observe work finishing under an older private audience, and take no
+    /// permit that could delay a transfer.
+    pub(crate) fn observe_send_authority(
+        &self,
+        reg: &Registry,
+        caller: &AgentId,
+        target: &AgentId,
+    ) -> Result<(Option<ProjectAuthority>, Option<ProjectAuthority>)> {
+        let state = self.0.lock().unwrap();
+        let from = reg.authority(caller)?;
+        let to = reg.authority(target)?;
+        if [&from, &to].into_iter().flatten().any(|a| {
+            (a.handler == ProjectHandler::Owner && from != to)
+                || state.switching.contains(&a.lead_id)
+                || state.replacing.contains(&a.director_id)
+        }) || state.replacing.contains(caller)
+            || state.replacing.contains(target)
+            || reg.protected_work(caller)?
+            || reg.protected_work(target)?
+        {
+            return Err("Send readiness unavailable".into());
+        }
+        Ok((from, to))
+    }
+
     pub(crate) fn admit(
         &self,
         reg: &Registry,

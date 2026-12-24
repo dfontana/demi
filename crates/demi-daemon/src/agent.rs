@@ -33,6 +33,7 @@ pub(crate) use fresh::{FreshError, conversation_session};
 pub(crate) use opening_tests::files::queued as queued_file_opening;
 pub use policy::AdmissionRejection;
 pub use ring::Ring;
+pub use send::SendProbe;
 use stdio::{PipeEvent, Stdio, WriteTag};
 
 use std::collections::{HashMap, HashSet};
@@ -280,6 +281,9 @@ pub enum Boot {
 #[derive(Clone)]
 pub struct Handle {
     pub tx: mpsc::UnboundedSender<Cmd>,
+    // Separate from commands: even concurrent checks must not keep the
+    // mailbox nonempty and defer the owner-input drain they are waiting for.
+    pub(crate) probes: mpsc::Sender<ReadinessProbe>,
     pub ring: Arc<Mutex<Ring>>,
     notification_busy: Arc<AtomicBool>,
     notification_restored: Arc<AtomicBool>,
@@ -287,6 +291,11 @@ pub struct Handle {
     rpc_live: Arc<AtomicBool>,
     protection: Arc<protection::Boundary>,
     done: watch::Receiver<bool>,
+}
+
+pub(crate) struct ReadinessProbe {
+    pub launch: u32,
+    pub reply: oneshot::Sender<SendProbe>,
 }
 
 impl Handle {
@@ -326,6 +335,7 @@ impl Handle {
         (
             Self {
                 tx,
+                probes: mpsc::channel(1).0,
                 ring: Arc::default(),
                 notification_busy: Arc::default(),
                 notification_restored: Arc::default(),
@@ -347,8 +357,10 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         .notification_restored
         .store(matches!(&boot, Boot::Launch(_)), Ordering::Relaxed);
     let (done_tx, done) = watch::channel(false);
+    let (probes, probe_rx) = mpsc::channel(1);
     let handle = Handle {
         tx,
+        probes,
         ring,
         notification_busy: actor.notification_busy.clone(),
         notification_restored: actor.notification_restored.clone(),
@@ -358,7 +370,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
         done,
     };
     tokio::spawn(async move {
-        actor.run(rx, boot).await;
+        actor.run(rx, probe_rx, boot).await;
         done_tx.send_replace(true);
     });
     handle
@@ -775,7 +787,12 @@ fn instant_of(t: Timestamp) -> Instant {
 }
 
 impl Actor {
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, boot: Boot) {
+    async fn run(
+        mut self,
+        mut rx: mpsc::UnboundedReceiver<Cmd>,
+        mut probes: mpsc::Receiver<ReadinessProbe>,
+        boot: Boot,
+    ) {
         let mut shutdown = self.d.shutdown_signal();
         let booted = match boot {
             Boot::Launch(intent) => {
@@ -839,6 +856,11 @@ impl Actor {
             tokio::select! {
                 _ = shutdown.changed() => {},
                 _ = protection.recheck.notified() => recheck = true,
+                Some(probe) = probes.recv(), if rx.is_empty() => {
+                    if !probe.reply.is_closed() {
+                        let _ = probe.reply.send(self.send_probe(probe.launch));
+                    }
+                },
                 cmd = rx.recv() => match cmd {
                     Some(c) => {
                         self.begin_protected_activity();
@@ -982,7 +1004,18 @@ impl Actor {
 
     // ---- commands -------------------------------------------------------
 
-    async fn run_command(&mut self, c: Cmd, guarded: bool, fenced: bool) {
+    async fn run_command(
+        &mut self,
+        c: Cmd,
+        guarded: bool,
+        fenced: bool,
+        mut rejected: Option<oneshot::Sender<AdmissionRejection>>,
+    ) {
+        // Ordinary commands have passed admission; only Send's live gate
+        // can still refuse definitively from inside its handler.
+        if !matches!(c, Cmd::Send { .. }) {
+            drop(rejected.take());
+        }
         match c {
             Cmd::Panel { target, query } => {
                 let live = self.conn.is_some()
@@ -1056,6 +1089,7 @@ impl Actor {
                         files: None,
                     },
                     reply,
+                    rejected,
                 )
                 .await
             }
@@ -1076,7 +1110,7 @@ impl Actor {
                     mode: SendMode::FollowUp,
                     origin: Origin::Human,
                 };
-                self.send(prompt, reply).await;
+                self.send(prompt, reply, None).await;
             }
             Cmd::SendTopic { params, reply } => self.send_topic(params, reply).await,
             Cmd::SendDirectorTopic { params, reply } => {

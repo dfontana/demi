@@ -1,7 +1,12 @@
 //! Timed Notices and an explicitly dismissed, session-local Recovery reader.
 
 use super::{
-    App, board::safe_inline, centered_rect, mouse::wheel_delta, plain_text, scroll_into_view,
+    App,
+    board::safe_inline,
+    centered_rect,
+    copy::{self, CopyOutcome},
+    mouse::wheel_delta,
+    plain_text, scroll_into_view,
 };
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton::Left, MouseEventKind,
@@ -626,22 +631,27 @@ impl App {
     }
 
     fn copy_diagnostic(&mut self, text: String, label: &'static str) -> (Severity, String) {
-        match self.begin_copy(
-            text,
-            super::copy::Feedback::Diagnostic(label),
-            Instant::now(),
-        ) {
-            Ok(true) => (Severity::Info, format!("{label} copied")),
-            Ok(false) => (Severity::Info, format!("Copying {label}…")),
+        match self.begin_copy(text, &copy::Feedback::Diagnostic(label), Instant::now()) {
+            Ok(None) => (Severity::Info, format!("Copying {label}…")),
+            Ok(Some(outcome)) => Self::diagnostic_note(label, Ok(outcome)),
             Err(error) => (Severity::Error, error),
         }
     }
 
-    pub(super) fn finish_diagnostic_copy(&mut self, label: &str, result: Result<(), String>) {
-        let note = match result {
-            Ok(()) => (Severity::Info, format!("{label} copied")),
+    fn diagnostic_note(label: &str, result: Result<CopyOutcome, String>) -> (Severity, String) {
+        match result {
+            Ok(CopyOutcome::Confirmed) => (Severity::Info, format!("{label} copied")),
+            Ok(CopyOutcome::Sent) => (Severity::Info, copy::SENT.into()),
             Err(error) => (Severity::Error, error),
-        };
+        }
+    }
+
+    pub(super) fn finish_diagnostic_copy(
+        &mut self,
+        label: &str,
+        result: Result<CopyOutcome, String>,
+    ) {
+        let note = Self::diagnostic_note(label, result);
         if let Some(Reader {
             view: ReaderView::Issues(view),
             ..
@@ -782,7 +792,7 @@ impl App {
         };
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
-        let copied = self.copied_until.is_some();
+        let copied = self.copied_until.map(|(_, outcome)| outcome);
         match &mut reader.view {
             ReaderView::Notice(text) => {
                 let area = if body.width < 92 || body.height < 6 {
@@ -1170,11 +1180,17 @@ impl ReaderBody {
         area: Rect,
         title: &str,
         text: &str,
-        copied: bool,
+        copied: Option<CopyOutcome>,
     ) {
         let mut block = reader_block(area, title);
-        if copied && area.width >= 3 && area.height >= 3 {
-            block = block.title_bottom(" Copied ".green().bold());
+        if let Some(outcome) = copied
+            && area.width >= 3
+            && area.height >= 3
+        {
+            block = block.title_bottom(match outcome {
+                CopyOutcome::Confirmed => Line::from(" Copied ".green().bold()),
+                CopyOutcome::Sent => Line::styled(copy::SENT, theme::FOOTER_BADGE),
+            });
         }
         let inner = block.inner(area);
         frame.render_widget(Clear, area);

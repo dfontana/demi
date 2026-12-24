@@ -18,7 +18,7 @@ const PARENT = "01M9TH53D35HVPVBX1WZAYQTH6";
 const IMPLEMENTER = "01M9TH53D35HVPVBX1WZAYQTH7";
 const PROVIDERS = Symbol.for("pi-extensions.subagent.environment-providers.v1");
 const MCP_SNAPSHOT_ENV = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
-const WORKER_TOOLS = ["agents", "answer", "artifact_publish", "board_post", "board_read", "dispatch", "inbox", "remove", "result", "send", "stop", "wait"];
+const WORKER_TOOLS = ["agents", "answer", "artifact_publish", "board_post", "board_read", "cleanup_plan", "dispatch", "inbox", "remove", "result", "send", "send_ready", "stop", "wait"];
 
 test("ordinary worker tools send to a parent and dispatch only the requested placement", async (t) => {
   const root = globalThis as Record<symbol, unknown>;
@@ -77,6 +77,40 @@ test("ordinary worker tools send to a parent and dispatch only the requested pla
     role: "worker", cwd: "/private/scratch", task, env: { [MCP_SNAPSHOT_ENV]: snapshot }, workspace: undefined,
     model: undefined, thinking: undefined, tools: undefined, mcp: undefined, name: undefined, noQueue: undefined,
   } }]);
+});
+
+test("an exact agent ID never follows a matching name, even after that ID disappears", async () => {
+  type Tool = (id: string, args: { agent_id: string; message?: string }) => Promise<unknown>;
+  const tools = new Map<string, Tool>();
+  const pi = {
+    on: () => {},
+    registerTool: ({ name, execute }: { name: string; execute: Tool }) => tools.set(name, execute),
+  } as unknown as ExtensionAPI;
+  const actions: string[] = [];
+  let present = true;
+  const client = { callWith: async (rpc: string, params: { id?: string }) => {
+    if (rpc === method.AGENTS_RESOLVE) return { name: IMPLEMENTER, id: LEAD };
+    assert.equal(params.id, IMPLEMENTER);
+    if (rpc === method.AGENTS_GET) {
+      if (!present) throw new Error("target gone");
+      return { row: { id: IMPLEMENTER, name: "intended" } };
+    }
+    actions.push(rpc);
+    if (rpc === method.AGENTS_SEND) return "sent";
+    if (rpc === method.AGENTS_SEND_READY) return "ready";
+    if (rpc === method.AGENTS_CLEANUP_PLAN) return { agentId: IMPLEMENTER, workspace: "joined", next: "removeKeep" };
+    if (rpc === method.AGENTS_REMOVE) return { workspaceForgotten: false };
+    throw new Error(`unexpected call ${rpc}`);
+  } } as unknown as BridgeClient;
+  registerDemiTools(pi, client, false);
+  const names = ["send", "send_ready", "cleanup_plan", "remove"];
+  const run = (name: string) => tools.get(name)!("tool", {
+    agent_id: IMPLEMENTER.toLowerCase(), ...(name === "send" ? { message: "hello" } : {}),
+  });
+  for (const name of names) await run(name);
+  present = false;
+  for (const name of names) await assert.rejects(run(name), /target gone/);
+  assert.deepEqual(actions, [method.AGENTS_SEND, method.AGENTS_SEND_READY, method.AGENTS_CLEANUP_PLAN, method.AGENTS_REMOVE]);
 });
 
 test("Pi uses the actual scratch cwd and ordinary tools; owner denials still work", {

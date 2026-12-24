@@ -26,8 +26,8 @@ use demi_protocol::control::{
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, EligibleParams, Empty,
     Hello, IdParams, InterruptParams, NoEffect, Notification, RequestsListParams, ResolveParams,
-    RespondParams, ResumeParams, RpcError, RpcRequest, RpcResponse, SendParams, StopMode,
-    StopParams, SubscribeParams, TuiAlertsSubscribeParams, TuiPresence,
+    RespondParams, ResumeParams, RpcError, RpcRequest, RpcResponse, SendParams, SendReadyParams,
+    StopMode, StopParams, SubscribeParams, TuiAlertsSubscribeParams, TuiPresence,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams};
@@ -67,8 +67,10 @@ type RpcResult = std::result::Result<Value, RpcError>;
 mod authority_rpc;
 #[cfg(test)]
 mod authority_tests;
+mod cleanup;
 #[cfg(test)]
 mod project_create_tests;
+mod send_ready;
 use authority_rpc::*;
 
 fn refused(e: impl Into<String>) -> RpcError {
@@ -1022,6 +1024,13 @@ async fn ask_eligible<T, E: Refusal>(
             Err(RpcError::new(RpcError::NOT_ELIGIBLE, reason))
         }
         Ok(AdmissionRejection::Refused(reason)) => Err(no_effect(NoEffect::Refused, reason)),
+        Ok(AdmissionRejection::SendBlockedByCompaction) => Err(RpcError {
+            no_effect: Some(NoEffect::Refused),
+            ..RpcError::new(
+                RpcError::SEND_BLOCKED_BY_COMPACTION,
+                "Message was not sent or queued: recipient is compacting or draining queued owner input",
+            )
+        }),
         Err(_) => receipt
             .map_err(|_| refused("agent task ended"))?
             .map_err(Refusal::into_rpc),
@@ -2032,6 +2041,14 @@ async fn call(
             })
             .await?)
         }
+        rpc_method::AGENTS_SEND_READY => {
+            ok(send_ready::check(d, caller_id.as_ref(), params::<SendReadyParams>(p)?).await?)
+        }
+        rpc_method::AGENTS_CLEANUP_PLAN => ok(cleanup::plan(
+            d,
+            caller_id.as_ref(),
+            params::<IdParams>(p)?.id,
+        )?),
         rpc_method::ATTACHMENTS_BEGIN_PROJECT => {
             require_attachment_owner(caller_kind, caller_id.as_ref())?;
             if !d.cfg.harness.supports_lightweight() {
@@ -4268,6 +4285,7 @@ mod tests {
         let wait_on = |ids| WaitParams {
             ids: Some(ids),
             timeout_ms: Some(0),
+            wake_on_steer: false,
         };
         let check = |result: std::result::Result<(), RpcError>, expected: &str| {
             let error = result.unwrap_err();

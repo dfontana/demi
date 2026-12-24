@@ -1838,6 +1838,7 @@ async fn director_wait_suppresses_only_results_it_can_claim_after_handback() {
         WaitParams {
             ids: Some(vec![t.worker.id.clone()]),
             timeout_ms: Some(5_000),
+            ..WaitParams::default()
         },
     );
     tokio::pin!(wait);
@@ -1875,6 +1876,7 @@ async fn director_wait_suppresses_only_results_it_can_claim_after_handback() {
         WaitParams {
             ids: Some(vec![t.worker.id.clone()]),
             timeout_ms: Some(0),
+            ..WaitParams::default()
         },
     )
     .await

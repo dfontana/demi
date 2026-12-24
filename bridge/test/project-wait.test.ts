@@ -84,10 +84,11 @@ test("a worker wait witnesses only one exact nested child settlement", () => {
   assert.deepEqual(mixedFixture.marks, []);
 });
 
-test("legacy, empty, inconsistent and owner-interrupted wait replies stay unmarked", () => {
+test("legacy, empty, inconsistent and steer-interrupted wait replies stay unmarked", () => {
   for (const raw of [
     { ...result, projectResult: undefined },
     { ...result, ownerMessage: true },
+    { ...result, agentMessage: true },
     { ...result, deliveries: [] },
     { ...result, renderedResults: "" },
     { ...result, deliveries: [...deliveries, { ...deliveries[0]!, workerId: "peer" }] },

@@ -131,6 +131,10 @@ impl Report {
                 desktop,
                 status,
             }) => {
+                let text_fallback = matches!(
+                    clipboard,
+                    Some(Capability::Unsupported | Capability::TimedOut | Capability::UnknownMode)
+                );
                 for (label, answer) in [
                     ("Clipboard 5522:", clipboard),
                     ("Drops 72:", drops),
@@ -140,6 +144,12 @@ impl Report {
                     if let Some(answer) = answer {
                         self.finding(label, capability(answer));
                     }
+                }
+                if text_fallback {
+                    self.finding(
+                        "Text copy:",
+                        Finding("OSC 52 fallback (not tested; no receipt)", theme::MUTED),
+                    );
                 }
                 return;
             }
@@ -164,6 +174,7 @@ struct Finding(&'static str, Style);
 fn capability(answer: Capability) -> Finding {
     match answer {
         Capability::Supported => Finding("supported", theme::OK),
+        Capability::TextWritesOnly => Finding("text writes only", theme::MUTED),
         Capability::Unsupported => Finding("unsupported", theme::ATTENTION),
         Capability::UnknownMode => Finding("unverified (unrecognized mode)", theme::MUTED),
         Capability::MissingBody => Finding("limited (no message body)", theme::ATTENTION),

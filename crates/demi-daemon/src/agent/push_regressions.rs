@@ -33,6 +33,7 @@ fn with_push(dir: &Path, extra: &str) -> (Actor, PathBuf, mpsc::UnboundedReceive
         a.id.clone(),
         Handle {
             tx,
+            probes: mpsc::channel(1).0,
             ring: a.ring.clone(),
             notification_busy: a.notification_busy.clone(),
             notification_restored: a.notification_restored.clone(),
@@ -105,6 +106,7 @@ async fn ntfy_fresh_root_attention_does_not_wait_for_an_unrelated_actor() {
             worker.id.clone(),
             Handle {
                 tx,
+                probes: mpsc::channel(1).0,
                 ring: Arc::new(Mutex::new(Ring::default())),
                 notification_busy: Arc::new(AtomicBool::new(true)),
                 notification_restored: restored.clone(),

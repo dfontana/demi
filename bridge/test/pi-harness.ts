@@ -6,11 +6,11 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { AgentSession, ExtensionAPI, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext } from "@earendil-works/pi-ai";
-import { method, PROTOCOL_VERSION, type PriorSessions, type ReportCheck, type WaitResult } from "../src/protocol.ts";
+import { method, PROTOCOL_VERSION, SEND_BLOCKED_BY_COMPACTION, type PriorSessions, type ReportCheck, type WaitResult } from "../src/protocol.ts";
 
 const PI_VERSION = "1.6.0";
 export const BRIDGE_TOOLS = [
-  "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer", "board_read", "board_post", "director_create", "prior_sessions",
+  "dispatch", "send", "send_ready", "agents", "stop", "cleanup_plan", "remove", "wait", "result", "inbox", "answer", "board_read", "board_post", "director_create", "prior_sessions",
 ] as const;
 
 interface RpcRecord { id?: number; method?: string; params?: unknown }
@@ -38,6 +38,7 @@ export class JourneyPeer {
   private dropBoardPost = false;
   private holdWaitReply = false;
   private nextWaitReply: WaitResult | undefined;
+  private refuseSend = false;
   private priorSessionsResult: PriorSessions = { paths: [] };
   private reportCheck: ReportCheck | null = null;
   private listening = false;
@@ -59,6 +60,7 @@ export class JourneyPeer {
   dropNextWaitHello(): void { this.dropWaitHello = true; }
   dropNextBoardPost(): void { this.dropBoardPost = true; }
   holdNextWaitReply(): void { this.holdWaitReply = true; }
+  blockNextSend(): void { this.refuseSend = true; }
   replyToNextWait(result: WaitResult): void { this.nextWaitReply = result; }
   setPriorSessionsResult(result: PriorSessions): void { this.priorSessionsResult = result; }
   setReportCheck(result: ReportCheck | null): void { this.reportCheck = result; }
@@ -120,7 +122,7 @@ export class JourneyPeer {
         } else this.reply(socket, request, { row: this.row(String(params.id ?? "pi-journey-director")), requests: [] });
         return;
       }
-      case "agents.list": this.reply(socket, request, [...this.workers.values()]); return;
+      case "agents.list": this.reply(socket, request, [this.row("pi-journey-director"), ...this.workers.values()]); return;
       case "director.create": this.reply(socket, request, { id: "peer-1", name: params.name }); return;
       case "director.priorSessions": this.reply(socket, request, this.priorSessionsResult); return;
       case "agents.spawn": {
@@ -135,7 +137,16 @@ export class JourneyPeer {
         return;
       }
       case "agents.result": this.reply(socket, request, null); return;
-      case "agents.send": this.reply(socket, request, "steered"); return;
+      case "agents.send":
+        if (this.refuseSend) {
+          this.refuseSend = false;
+          this.replyError(socket, request, SEND_BLOCKED_BY_COMPACTION, "Fixture: not sent");
+        } else this.reply(socket, request, "steered");
+        return;
+      case method.AGENTS_SEND_READY: this.reply(socket, request, "ready"); return;
+      case method.AGENTS_CLEANUP_PLAN:
+        this.reply(socket, request, { agentId: params.id, workspace: "joined", next: "settleWriter" });
+        return;
       case "agents.stop": this.reply(socket, request, {}); return;
       case "agents.remove": this.reply(socket, request, { workspaceForgotten: true }); return;
       case "requests.list": this.reply(socket, request, [{

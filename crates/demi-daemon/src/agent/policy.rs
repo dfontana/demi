@@ -251,6 +251,7 @@ pub(super) enum LifecycleGateError {
 pub enum AdmissionRejection {
     Skipped(&'static str),
     Refused(&'static str),
+    SendBlockedByCompaction,
 }
 
 impl Actor {
@@ -544,10 +545,7 @@ impl Actor {
                 }
                 Err(LifecycleGateError::Lookup(error)) => reply_error(reply, error),
             },
-            c => {
-                drop(rejected);
-                self.run_command(c, guarded, fenced).await;
-            }
+            c => self.run_command(c, guarded, fenced, rejected).await,
         }
     }
 

@@ -308,6 +308,7 @@ async fn send_cannot_consume_held_opening_from_failed_writer_with_output_to_drai
                 ..opening
             },
             reply,
+            None,
         )
         .await;
     assert!(

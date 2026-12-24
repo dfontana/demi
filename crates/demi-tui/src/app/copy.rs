@@ -5,12 +5,21 @@ use super::imports::ImportTarget;
 use super::message::Severity;
 use super::{App, COPY_TOAST_DURATION, clipboard_unavailable};
 use crate::terminal::clipboard::{
-    ClipboardData, ClipboardEvent, ClipboardId, ClipboardMime, ClipboardMode, ClipboardResult,
-    PasteGrant,
+    ClipboardData, ClipboardError, ClipboardEvent, ClipboardId, ClipboardMime, ClipboardMode,
+    ClipboardResult, PasteGrant, TextWrite,
 };
 use std::io;
 use std::time::{Duration, Instant};
 
+pub(super) const SENT: &str = "Copy sent · unconfirmed";
+
+#[derive(Clone, Copy)]
+pub(super) enum CopyOutcome {
+    Confirmed,
+    Sent,
+}
+
+#[derive(Clone)]
 pub(super) enum Feedback {
     Selection,
     Report(String),
@@ -32,6 +41,10 @@ enum Intent {
 
 #[derive(Default)]
 pub(super) struct Transfers {
+    // The single owner-command lane can have one /copy awaiting its text.
+    pub(super) assistant_requested: bool,
+    // At most one deliberate copy can wait for this acquisition's probe.
+    waiting: Option<(String, Feedback)>,
     pending: Option<(ClipboardId, Intent)>,
     enabled: Option<Destination>,
 }
@@ -49,48 +62,56 @@ impl App {
     }
 
     pub(super) fn request_copy(&mut self, text: String, target: Feedback, now: Instant) {
-        let confirmation = match &target {
-            Feedback::Report(message) => Some(message.clone()),
-            _ => None,
-        };
-        match self.begin_copy(text, target, now) {
-            Ok(false) => {}
-            Ok(true) => {
-                if let Some(message) = confirmation {
-                    self.notice(Severity::Info, message);
-                } else {
-                    self.copied_until = Some(now + COPY_TOAST_DURATION);
+        match self.begin_copy(text, &target, now) {
+            Ok(Some(outcome)) => self.final_copy(target, Ok(outcome), now),
+            Ok(None) => {
+                if self.copies.waiting.is_some() && matches!(target, Feedback::Report(_)) {
+                    self.notice(Severity::Info, "Copying…");
                 }
             }
-            Err(error) => self.notice(Severity::Error, clipboard_unavailable(error)),
+            Err(error) => self.final_copy(target, Err(clipboard_unavailable(error)), now),
         }
     }
 
-    /// Only the offline fixture can return an immediate positive receipt.
+    /// None means we still need either the mode report or a matching receipt.
     pub(super) fn begin_copy(
         &mut self,
         text: String,
-        target: Feedback,
+        target: &Feedback,
         now: Instant,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<CopyOutcome>, String> {
         #[cfg(any(test, feature = "integration-test-support"))]
         if let Some(sink) = &mut self.clipboard {
-            return sink.set_text(text).map(|()| true);
+            return sink.set_text(text).map(|()| Some(CopyOutcome::Confirmed));
         }
         if !self.tty.direct() {
             return Err("terminal route unverified".into());
         }
-        let action = self
+        if self.copies.waiting.is_some() {
+            return Err(ClipboardError::Busy.to_string());
+        }
+        match self
             .tty
             .clipboard
             .write_text(&text, now, Duration::from_secs(5))
-            .map_err(|e| e.to_string())?;
-        if self.tty.emit(&action.bytes).is_err() {
-            self.tty.clipboard.cancel(&action.id);
-            return Err("copy unconfirmed".into());
+            .map_err(|e| e.to_string())?
+        {
+            TextWrite::AwaitMode => self.copies.waiting = Some((text, target.clone())),
+            TextWrite::Osc52(mut frame) => {
+                let sent = self.tty.emit(&frame);
+                frame.fill(0);
+                sent.map_err(|_| "copy unconfirmed")?;
+                return Ok(Some(CopyOutcome::Sent));
+            }
+            TextWrite::Osc5522(action) => {
+                if self.tty.emit(&action.bytes).is_err() {
+                    self.tty.clipboard.cancel(&action.id);
+                    return Err("copy unconfirmed".into());
+                }
+                self.copies.pending = Some((action.id.clone(), Intent::Copy(target.clone())));
+            }
         }
-        self.copies.pending = Some((action.id.clone(), Intent::Copy(target)));
-        Ok(false)
+        Ok(None)
     }
 
     fn paste_destination(&self) -> Option<Destination> {
@@ -120,12 +141,23 @@ impl App {
             self.clipboard_event(event, now);
         }
         let mode = self.tty.clipboard.mode();
-        if !matches!(
+        if matches!(
             mode,
             ClipboardMode::SupportedDisabled | ClipboardMode::SupportedEnabled
         ) {
-            return Ok(());
+            // Arm an eligible draft before a deferred write can make the
+            // clipboard busy, including when the mode was already set.
+            self.sync_paste_events(mode)?;
         }
+        if mode != ClipboardMode::Querying
+            && let Some((text, target)) = self.copies.waiting.take()
+        {
+            self.request_copy(text, target, now);
+        }
+        Ok(())
+    }
+
+    fn sync_paste_events(&mut self, mode: ClipboardMode) -> io::Result<()> {
         let next = self.paste_destination();
         let changed = self.copies.enabled != next;
         let entering = changed && self.copies.enabled.is_none();
@@ -238,7 +270,7 @@ impl App {
                 let (_, intent) = self.copies.pending.take().unwrap();
                 match (intent, result) {
                     (Intent::Copy(target), ClipboardResult::Copied) => {
-                        self.final_copy(target, Ok(()), now)
+                        self.final_copy(target, Ok(CopyOutcome::Confirmed), now)
                     }
                     (Intent::Paste(target), ClipboardResult::Read(ClipboardData::Text(text))) => {
                         if self.paste_destination().as_ref() == Some(&target) {
@@ -253,9 +285,7 @@ impl App {
                     }
                     (intent, ClipboardResult::Failed(error)) => {
                         let reason = match error {
-                            crate::terminal::clipboard::ClipboardError::TimedOut => {
-                                "Clipboard unconfirmed · timed out".into()
-                            }
+                            ClipboardError::TimedOut => "Clipboard unconfirmed · timed out".into(),
                             _ => error.to_string(),
                         };
                         self.clipboard_failure(intent, &reason, now);
@@ -271,6 +301,9 @@ impl App {
 
     pub(super) fn cancel_copies(&mut self, reason: &str) {
         self.tty.clipboard.discard_offer();
+        if let Some((_, target)) = self.copies.waiting.take() {
+            self.final_copy(target, Err("Copy canceled".into()), Instant::now());
+        }
         if let Some((id, intent)) = self.copies.pending.take() {
             self.tty.clipboard.cancel(&id);
             self.clipboard_failure(intent, reason, Instant::now());
@@ -285,11 +318,16 @@ impl App {
         }
     }
 
-    fn final_copy(&mut self, target: Feedback, result: Result<(), String>, now: Instant) {
+    fn final_copy(&mut self, target: Feedback, result: Result<CopyOutcome, String>, now: Instant) {
         match (target, result) {
             (Feedback::Diagnostic(label), result) => self.finish_diagnostic_copy(label, result),
-            (Feedback::Report(message), Ok(())) => self.notice(Severity::Info, message),
-            (Feedback::Selection, Ok(())) => self.copied_until = Some(now + COPY_TOAST_DURATION),
+            (Feedback::Report(message), Ok(CopyOutcome::Confirmed)) => {
+                self.notice(Severity::Info, message)
+            }
+            (Feedback::Report(_), Ok(CopyOutcome::Sent)) => self.notice(Severity::Info, SENT),
+            (Feedback::Selection, Ok(outcome)) => {
+                self.copied_until = Some((now + COPY_TOAST_DURATION, outcome))
+            }
             (_, Err(message)) => self.notice(Severity::Error, message),
         }
         self.dirty = true;

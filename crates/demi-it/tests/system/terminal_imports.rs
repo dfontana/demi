@@ -377,7 +377,7 @@ fn start_drop_at(tui: &mut TuiPty, id: u32, host: &str, cols: u16, recipient: &s
 
 // The test crate needn't depend on a clipboard/terminal library to play fixture
 // bytes. OSC 72 allows unpadded standard Base64 in a data frame.
-fn base64(bytes: &[u8]) -> String {
+pub(super) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::new();
     for chunk in bytes.chunks(3) {

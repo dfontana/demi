@@ -818,7 +818,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
+        "read,edit,dispatch,send,send_ready,agents,stop,cleanup_plan,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
     );
     assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
     // Pi discovers the owner's APPEND_SYSTEM.md itself.
@@ -841,7 +841,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
+        "read,edit,dispatch,send,send_ready,agents,stop,cleanup_plan,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
     );
     assert_eq!(arg("--mcp"), "linear");
 }
@@ -4030,6 +4030,66 @@ fn agent_sends_are_attributed_and_reach_only_parent_and_subtree() {
     assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
     from_worker.ok("agents.stop", json!({"id": child, "mode": "park"}));
     c.until(&child, "parked", |r| r["lifecycle"]["state"] == "parked");
+}
+
+#[test]
+fn a_worker_steer_wakes_its_waiting_parent_without_claiming_or_draining_mail() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let parent = ensure_director(&mut owner);
+    let mut from_parent = w.agent_client(&parent);
+    let child = from_parent.id(
+        "agents.spawn",
+        json!({"role":"worker","name":"reviewer","cwd":w.path("work")}),
+    );
+    owner.idle(&child);
+    let mut reviewer = w.agent_client(&child);
+    let later = agent_msg("reviewer", &child, "later");
+    let blocker = agent_msg("reviewer", &child, "need a decision");
+    let task = held_case(
+        &w,
+        "director",
+        "supervise",
+        &[(&later, true), (&blocker, false)],
+    );
+    owner.ok("agents.send", json!({"id":parent,"text":task}));
+    owner.working(&parent);
+    reviewer.ok(
+        "agents.send",
+        json!({"id":parent,"text":"later","mode":"follow_up"}),
+    );
+    let empty = json!({"deliveries":[],"renderedResults":""});
+    assert_eq!(
+        from_parent.ok("agents.wait", json!({"wakeOnSteer":true,"timeoutMs":0})),
+        empty,
+        "follow-ups must not wake the waiting agent"
+    );
+    let started = Instant::now();
+    let waiter = std::thread::spawn(move || {
+        from_parent.ok(
+            "agents.wait",
+            json!({"ids":[child],"wakeOnSteer":true,"timeoutMs":120_000}),
+        )
+    });
+    reviewer.ok(
+        "agents.send",
+        json!({"id":parent,"text":"need a decision","mode":"steer"}),
+    );
+    assert_eq!(
+        waiter.join().unwrap(),
+        json!({"deliveries":[],"renderedResults":"","agentMessage":true})
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        w.agent_client(&parent)
+            .ok("agents.wait", json!({"timeoutMs":0})),
+        empty,
+        "legacy clients opt out"
+    );
+    assert_eq!(owner.row(&parent)["queued"].as_array().unwrap().len(), 2);
+    owner.ok("agents.interrupt", json!({"id":parent}));
+    owner.idle(&parent);
 }
 
 #[test]

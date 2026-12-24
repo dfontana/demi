@@ -1158,7 +1158,7 @@ struct App {
     panels: panel::Panels,
     transcript: TranscriptState,
     transcript_drag: Option<TranscriptDrag>,
-    copied_until: Option<Instant>,
+    copied_until: Option<(Instant, copy::CopyOutcome)>,
     copies: copy::Transfers,
     imports: imports::Imports,
     dashboard: dashboard_status::DashboardStatus,
@@ -1472,6 +1472,15 @@ impl App {
 
     /// The terminal guard handles the title; callers handle terminal errors.
     fn begin_terminal_handoff(&mut self) {
+        // /copy may still be waiting for the command catalog, not its text.
+        // Even a failed editor handoff must retire that gesture, not the draft.
+        self.popup.deferred_slash.take_if(|draft| {
+            matches!(
+                text::classify_input(&draft.text),
+                text::ComposerText::Slash("copy", "")
+            )
+        });
+        self.copies.assistant_requested = false;
         self.cancel_copies("Handoff · clipboard unconfirmed");
         self.release_imports();
         self.tty.release();
@@ -1582,7 +1591,7 @@ impl App {
     }
 
     fn expire_copy_toast(&mut self, now: Instant) -> bool {
-        if self.copied_until.is_some_and(|until| now >= until) {
+        if self.copied_until.is_some_and(|(until, _)| now >= until) {
             self.copied_until = None;
             return true;
         }
@@ -2657,14 +2666,18 @@ impl App {
                 }
             }
         }
-        let width = COPY_TOAST.len() as u16;
-        if self.copied_until.is_some() && inner.height > 0 && inner.width >= width {
+        if let Some((_, outcome)) = self.copied_until {
+            let (message, style) = match outcome {
+                copy::CopyOutcome::Confirmed => (COPY_TOAST, Style::new().green().bold()),
+                copy::CopyOutcome::Sent => (copy::SENT, theme::FOOTER_BADGE),
+            };
+            let width = message.width() as u16;
+            if inner.height == 0 || inner.width < width {
+                return;
+            }
             let toast = Rect::new(inner.right() - width, inner.y, width, 1);
             frame.render_widget(Clear, toast);
-            frame.render_widget(
-                Paragraph::new(COPY_TOAST).style(Style::new().green().bold()),
-                toast,
-            );
+            frame.render_widget(Paragraph::new(message).style(style), toast);
         }
     }
 
@@ -3340,6 +3353,25 @@ mod tests {
             SendMode::Auto,
             revision,
         ));
+    }
+
+    #[test]
+    fn failed_editor_handoff_cancels_copy_waiting_for_its_catalog() {
+        let mut app = App::default();
+        let id = AgentId::from("agent");
+        defer_slash(&mut app, &id, "/copy", 1);
+        assert!(app.popup.deferred_slash.is_some());
+        app.external_editor = |_, _| Err("Editor exited".into());
+        app.edit_externally(ExternalEditorTarget::Input);
+        app.complete(Completion::Commands {
+            id,
+            result: Ok(serde_json::from_value(json!([
+                {"name":"copy","source":"builtin","action":"copy"}
+            ]))
+            .unwrap()),
+        });
+        assert!(app.pending.is_none());
+        assert_eq!(app.editor.text(), "/copy");
     }
 
     #[test]

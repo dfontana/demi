@@ -29,6 +29,7 @@ use super::{alerts, clipboard, drop, status};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Capability {
     Supported,
+    TextWritesOnly,
     Unsupported,
     UnknownMode,
     MissingBody,
@@ -245,7 +246,7 @@ impl Checks {
                             self.status.primary_da();
                             self.drops.primary_da();
                         }
-                        self.clipboard.on_reply(&reply);
+                        self.clipboard.on_reply(&reply, now);
                     }
                     Input::Osc(body) => {
                         self.status.reply(&body, now);
@@ -273,9 +274,10 @@ impl Checks {
                 ClipboardMode::SupportedEnabled | ClipboardMode::SupportedDisabled => {
                     Some(Supported)
                 }
+                ClipboardMode::Permanent => Some(TextWritesOnly),
                 ClipboardMode::Unsupported => Some(Unsupported),
                 ClipboardMode::Unknown => Some(UnknownMode),
-                ClipboardMode::Querying => Some(TimedOut),
+                ClipboardMode::Querying | ClipboardMode::TimedOut => Some(TimedOut),
                 ClipboardMode::Unverified => None,
             },
             drops: match self.drops.support() {

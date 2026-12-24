@@ -10,7 +10,7 @@ Agent in Pi ── tool call ──▶ Pi bridge ── RPC ──▶ Demi daemo
             ◀── reply ─────           ◀─────────
 ```
 
-The [role prompt](../bridge/src/director-prompt.ts) identifies you and your parent, if any. A **director** heads an independent tree. **Workers**, including project leads, can also delegate. Use IDs for exact targets. Visibility doesn’t imply control.
+The [role prompt](../bridge/src/director-prompt.ts) identifies you and your parent, if any. A **director** heads an independent tree. **Workers**, including project leads, can also delegate. In **Pi bridge tools**, use full agent IDs for exact targets. A full ID never selects a different agent with that name. Short forms resolve by name or unique ID prefix. Visibility doesn’t imply control.
 
 ## Tools
 
@@ -19,9 +19,10 @@ The [role prompt](../bridge/src/director-prompt.ts) identifies you and your pare
 | Tool | Arguments | Effect and reply |
 |---|---|---|
 | `dispatch` | `task, name?, cwd?, workspace?, base?, model?, thinking?, no_queue?, tools?, mcp?` | Creates a child worker and returns its ID. Work may still be queued. |
-| `agents` | `filter?` | Lists your tree’s visible agents, filtered by name or state. |
+| `agents` | `filter?, requests_only?` | Lists visible agents by name or state. `requests_only: true` narrows this to descendants reporting open requests. |
 | `send` | `agent_id, message, mode?` | Messages your parent or a descendant via `auto`, `steer` or `follow_up`. Reports sent, relaunched or queued. |
-| `wait` | `agent_ids?, timeout_ms?` | Claims descendant results (default: all descendants). Returns on results, timeout (≤120 s) or owner input. |
+| `send_ready` | `agent_id, timeout_ms?` | Checks the recipient’s live send gate without sending. Default 5 s; accepts 1–10,000 ms. |
+| `wait` | `agent_ids?, timeout_ms?, wake_on_steer?` | Claims descendant results. Returns on results, timeout (≤120 s), owner steering or, by default, agent steering. |
 | `result` | `agent_id, full?` | Reads the latest settled turn if visible, without claiming it. `full` lifts the 16 KiB cap. |
 | `inbox` | `agent_ids?` | Lists descendants’ open requests with IDs and answer hints. |
 | `answer` | `request_id, answer?, content?, option_id?, action?, response?` | Answers a question, submits a form or selects a permission option. `action` can decline or cancel. First reply wins. |
@@ -29,6 +30,7 @@ The [role prompt](../bridge/src/director-prompt.ts) identifies you and your pare
 | `board_post` | `draft, parent_id?, repo_id?, client_key?` | Starts a `contract`, `question` or `handoff` thread, or replies. Returns a receipt and retry key. |
 | `artifact_publish` | `key, title, entry, files` | When configured, publishes the [selected files](guide.md#review-artifacts) to anyone with the returned link. Include the entry and all intended assets on every revision. |
 | `stop` | `agent_id, mode?` | Returns a descendant’s state after `park` (default) or `kill`. |
+| `cleanup_plan` | `agent_id` | Inspects one visible descendant’s cleanup blockers and workspace relationship. Does not stop, remove or forget anything. |
 | `remove` | `agent_id, forget_workspace?` | Removes a stopped descendant, prunes logs and unpublishes its artifacts. Remove children first. |
 | `director_create` | `name, task?` | Director only, on explicit owner request. Returns an independent director’s ID and name. |
 | `prior_sessions` | `before?` | Director only. Lists its own archived Pi session paths, not contents. |
@@ -45,7 +47,7 @@ Dispatch fixes placement and launch settings. Pass an absolute repository `cwd` 
 | `isolated` | Creates a linked JJ workspace at a pinned commit. Supplying `base` selects this mode alone. |
 | `join:<workspace_id>` | Joins a permitted workspace in your project. |
 
-Remove joiners without `forget_workspace`. To delete an unused workspace, fold its work first, then remove its creator with `forget_workspace: true` if authorized.
+Before removal, use `cleanup_plan` on the exact descendant. A finished turn does not stop the writer. Resolve remaining children, writer or workspace users as directed; the recorded cleanup lead may differ from the parent. Remove joiners without `forget_workspace`. To delete an unused workspace, fold and verify its work first, then remove its creator with `forget_workspace: true` if authorized. A plan is a snapshot, not permission or a promise. Removal checks again.
 
 [Boards](../bridge/src/boards.ts) are pull-only: posts and mentions don’t wake agents. Select either `parent_id` (parent and immediate children) or `repo_id` (eligible directors).
 
@@ -57,7 +59,11 @@ Remove joiners without `forget_workspace`. To delete an unused workspace, fold i
 | `<agent-request id agent>` | Check `inbox` and answer by request ID. |
 | `<agent-result id name turn status>` | Deduplicate by agent ID and turn. `prompted_by="owner"` flags owner intervention. |
 
-End your turn to return a result. Demi pushes settled results to the parent unless `wait` claims them. If owner input interrupts `wait`, respond before waiting again.
+End your turn to return a result. Demi pushes settled results to the parent unless `wait` claims them. `agent_ids` selects results, not whose steering can wake you. A wake means a message is queued for you, not that a worker finished. Read it when the tool returns and handle any results included in the same reply. Owner steering takes priority. Set `wake_on_steer: false` to wait through agent steers; it never suppresses owner steering. Follow-ups do not wake a wait.
+
+Check `inbox` on a request notification, a descendant’s `?N` roster signal, or when reconciling after an interruption. No need to poll it alongside `agents` or after each empty wait. The roster snapshot may already be stale; only a current request and a successful answer receipt establish what you handled.
+
+If `send` explicitly says **not sent** because the recipient is compacting or draining owner input, work on something else or use `send_ready` with the exact recipient ID. Both agents must have live headless writers; an attached session cannot use this check. A clear gate is only a snapshot. A timeout does not confirm readiness, and an unavailable writer or changed coordination calls for a fresh check. Only send again if the message is still relevant and authorized. A lost send receipt is different: a readiness check cannot establish whether the earlier message arrived.
 
 When the owner takes over a project, the director can’t steer its workers, answer their requests or read private results. Handback doesn’t replay those results.
 

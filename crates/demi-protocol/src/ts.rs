@@ -30,10 +30,18 @@ pub fn from_schema(schema: &Value) -> String {
         "export const PROTOCOL_VERSION = {};\n\
          /** Wait default and ceiling, in milliseconds. */\n\
          export const MAX_WAIT_MS = {};\n\
+         /** Read-only Send readiness wait default and ceiling, in milliseconds. */\n\
+         export const DEFAULT_SEND_READY_MS = {};\n\
+         export const MAX_SEND_READY_MS = {};\n\
+         /** Definite refusal at the live agent Send compaction gate. */\n\
+         export const SEND_BLOCKED_BY_COMPACTION = {};\n\
          /** Result display cap, in UTF-8 bytes (not characters). */\n\
          export const RESULT_TEXT_CAP = {};\n",
         crate::PROTOCOL_VERSION,
         crate::delivery::MAX_WAIT_MS,
+        crate::daemon::DEFAULT_SEND_READY_MS,
+        crate::daemon::MAX_SEND_READY_MS,
+        crate::daemon::RpcError::SEND_BLOCKED_BY_COMPACTION,
         crate::delivery::RESULT_TEXT_CAP
     ));
     let emit = Emitter(schema["$defs"].as_object().expect("schema has $defs"));

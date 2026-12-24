@@ -104,6 +104,73 @@ fn fresh_does_not_overtake_a_manual_compaction_or_its_accepted_input() {
 }
 
 #[test]
+fn agent_probes_during_compaction_neither_replay_a_send_nor_stop_the_writer() {
+    use demi_protocol::daemon::RpcError;
+
+    let mut world = World::sandbox();
+    let gate = world.pi_gate("compact before receipt");
+    scripted(
+        &world,
+        vec![json!({"expect":{"type":"compact"},"emit":[
+            compact_start("manual"),compact_end("manual",false),{"wait":gate.path()},
+            {"reply":{"success":true,"data":{"tokensBefore":12}}}
+        ]})],
+    );
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let director = common::ensure_director(&mut owner);
+    let mut lead = world.agent_client(&director);
+    let id = lead.id(
+        "agents.spawn",
+        json!({"cwd":world.path("work"), "role":"worker", "name":"w"}),
+    );
+    owner.idle(&id);
+    let compact = compact(&world, &id);
+    let release = gate.wait_for_peer();
+    // An idle-looking row and compaction_end are not the compact receipt.
+    assert!(wait(|| owner
+        .transcript(&id)
+        .to_string()
+        .contains("new summary")));
+    let refusal = lead
+        .request("agents.send", json!({"id":id,"text":"do not replay"}))
+        .unwrap_err();
+    assert_eq!(refusal["code"], RpcError::SEND_BLOCKED_BY_COMPACTION);
+    assert_eq!(refusal["noEffect"], "refused");
+    assert_eq!(
+        lead.ok("agents.sendReady", json!({"id":id,"timeoutMs":100})),
+        "timed_out"
+    );
+    release.release();
+    compact.join().unwrap().unwrap();
+    assert_eq!(
+        lead.ok("agents.sendReady", json!({"id":id,"timeoutMs":1000})),
+        "ready"
+    );
+    let plan = lead.ok("agents.cleanupPlan", json!({"id":id}));
+    assert_eq!(plan["agentId"], id);
+    assert_eq!(plan["next"], "settleWriter");
+    assert!(prompts(&world, &id, 1).is_empty());
+    assert_eq!(owner.row(&id)["lifecycle"]["state"], "running");
+    lead.ok("agents.stop", json!({"id":id,"mode":"park"}));
+    owner.until(&id, "parked writer", |r| {
+        r["lifecycle"]["state"] == "parked"
+    });
+    assert_eq!(
+        lead.ok("agents.sendReady", json!({"id":id,"timeoutMs":1000})),
+        "unavailable"
+    );
+    assert_eq!(
+        lead.ok("agents.cleanupPlan", json!({"id":id}))["next"],
+        "removeKeep"
+    );
+    assert_eq!(owner.row(&id)["lifecycle"]["state"], "parked");
+    assert!(prompts(&world, &id, 1).is_empty());
+    world.assert_script_exit(&id, 1);
+    assert!(!world.agent_dir(&id).join("events.2.log").exists());
+}
+
+#[test]
 fn manual_compaction_queues_before_start_and_after_end_in_fifo_order() {
     let mut world = World::sandbox();
     let before = world.pi_gate("before manual start");

@@ -64,11 +64,13 @@ pub const DIRECTOR_CREATE_TOOL: &str = "director_create";
 pub const DIRECTOR_BRIDGE_TOOL_NAMES: [&str; 2] = [DIRECTOR_CREATE_TOOL, "prior_sessions"];
 
 /// Native tools reserved for the embedded Demi Pi extension.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 12] = [
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 14] = [
     "dispatch",
     "send",
+    "send_ready",
     "agents",
     "stop",
+    "cleanup_plan",
     "remove",
     "wait",
     "result",

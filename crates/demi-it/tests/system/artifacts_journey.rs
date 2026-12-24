@@ -240,6 +240,69 @@ fn frame(tui: &TuiPty, state: &str, ids: &[(&str, &str)]) {
 }
 
 #[test]
+fn artifact_url_copy_over_ssh_without_5522_is_one_unconfirmed_write() {
+    let f = Fixture::new();
+    let project = f.worker(PROJECT, Some(&f.primary));
+    f.release(&project, "Atlas review");
+    let receipt = f.release(&f.primary, "General review");
+    for (rows, cols, reply) in [
+        (28, 54, ""),
+        (24, 120, "\x1b[?5522;0$y"),
+        (22, 40, "\x1b[?5522;4$y"),
+    ] {
+        let mut tui = TuiPty::spawn(
+            &f.world,
+            rows,
+            cols,
+            &[
+                ("TERM", "xterm-256color"),
+                ("SSH_CONNECTION", "192.0.2.9 49152 192.0.2.10 22"),
+            ],
+        );
+        chat(&mut tui, PRIMARY);
+        assert!(tui.output_contains(b"\x1b[?5522$p"));
+        if !reply.is_empty() {
+            tui.send(reply.as_bytes());
+        }
+        draft(&mut tui, GENERAL_DRAFT);
+        open_shelf(&mut tui, Some("General"));
+        general_scope(&mut tui, &f.primary, PRIMARY, "General review");
+        let ids = [(f.primary.as_str(), PRIMARY)];
+        frame(&tui, &format!("{cols}×{rows} · ready"), &ids);
+        assert!(!tui.output_contains(b"\x1b]52;"));
+        tui.send(b"y");
+        if reply.is_empty() {
+            show(&mut tui, "Copying…");
+            assert!(!tui.output_contains(b"\x1b]52;"));
+        }
+        show(&mut tui, "Copy sent · unconfirmed");
+        assert!(!tui.shown("Copied artifact URL"));
+        frame(&tui, &format!("{cols}×{rows} · y"), &ids);
+        tui.key(ESC);
+        chat(&mut tui, PRIMARY);
+        show(&mut tui, GENERAL_DRAFT);
+        frame(&tui, &format!("{cols}×{rows} · Esc"), &ids);
+        assert!(tui.quit().success());
+        assert!(!tui.output_contains(b"\x1b]5522;"));
+        // Include teardown in the count: no OSC 52 probe, read, or retry.
+        assert_eq!(
+            tui.output()
+                .windows(5)
+                .filter(|s| *s == b"\x1b]52;")
+                .count(),
+            1
+        );
+        let url = receipt["url"].as_str().unwrap();
+        let mut payload = crate::terminal_imports::base64(url.as_bytes());
+        while !payload.len().is_multiple_of(4) {
+            payload.push('=');
+        }
+        assert!(tui.output_contains(format!("\x1b]52;c;{payload}\x07").as_bytes()));
+        f.assert_current(&receipt);
+    }
+}
+
+#[test]
 fn artifact_scope_follows_general_chooser_desk_overview_topic_and_chat_routes() {
     let f = Fixture::new();
     let lead = f.worker(PROJECT, Some(&f.primary));
@@ -723,9 +786,8 @@ fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_editio
         draft(&mut tui, GENERAL_DRAFT);
         open_shelf(&mut tui, Some("General"));
         general_scope(&mut tui, &f.primary, PRIMARY, "General review");
-        // Real clipboard writes are not safe on the owner's macOS/Linux
-        // desktop. The TUI's fake clipboard tests assert the exact URL; the
-        // real journey checks painted selection, affordance and live URLs.
+        // This journey checks the hints and that confirmation never copies.
+        // The SSH case above captures a deliberate yank on the PTY.
         assert!(
             tui.screen_rows().iter().any(|row| {
                 (row.contains("Enter/y copy") || row.contains("↵/y copy"))

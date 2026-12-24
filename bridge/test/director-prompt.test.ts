@@ -33,6 +33,8 @@ test("director and worker share scoped owner authority without sharing roles", a
   assert.match(handoff!, /full pinned base.*full snapshotted tip/);
   assert.equal(workerCoordination, directorCoordination);
   assert.match(directorCoordination!, /worker ID and turn/);
+  assert.match(directorCoordination!, /request pushes and positive `openRequests` counts.*check `inbox` promptly/);
+  assert.match(directorCoordination!, /answer only from its current open request, not from counts or previews/);
   assert.match(projectNaming!, /short, human-readable name for the owner's intended outcome/);
   assert.match(projectNaming!, /does not identify or relink a discussion/);
   assert.match(projectNaming!, /one top-level lead per intended project.*each worker you dispatch directly is a separate top-level project/);

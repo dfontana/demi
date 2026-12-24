@@ -99,8 +99,12 @@ for features, mode in [(b'', b'1'), (b':m=0;T=1', b'2')]:
         time.sleep(.02)
         os.write(master, b'\x1b[?5522;' + mode + b'$y') # DECRPM, not fenced by DA1
     data = run(reply, env={'SSH_CONNECTION':'192.0.2.9 49152 192.0.2.10 22'})
+    assert b'OSC 52 fallback' not in data
     for label in [b'Clipboard 5522', b'Drops 72', b'Desktop 99', b'Status 7501']:
         row(data, label, b'supported')
+data = run(lambda *_: os.write(master, b'\x1b[?5522;3$y' + da))
+row(data, b'Clipboard 5522', b'text writes only')
+assert b'OSC 52 fallback' not in data
 "#,
     );
 }
@@ -116,6 +120,7 @@ def limited(alert, drop):
         osc + b'7501;?:states=idle,working' + st + da)
 data = run(limited)
 row(data, b'Clipboard 5522', b'unsupported')
+row(data, b'Text copy', b'OSC 52 fallback (not tested; no receipt)')
 row(data, b'Drops 72', b'not advertised before DA1')
 row(data, b'Desktop 99', b'limited (no message body)')
 row(data, b'Status 7501', b'limited (missing states or kinds)')
@@ -129,7 +134,7 @@ def stale(alert, drop):
     os.write(master, b'\x1b[?5523;2$y' + osc + b'99;i=stale:p=?;p=title,body:o=always' + st +
         b'\x1b[200~' + status + b'\x1b[201~' + da + status +
         osc + b'72;t=q:i=' + drop + st + osc + b'99;i=' + alert + b':p=?;p=title,body:o=unfocused' + st +
-        b'\x1b[?5522;3$y')
+        b'\x1b[?5522;9$y')
 data = run(stale)
 row(data, b'Clipboard 5522', b'unverified (unrecognized mode)')
 assert data.count(b'not advertised before DA1') == 2, data
@@ -138,6 +143,7 @@ row(data, b'Desktop 99', b'supported') # still inside the TUI's alert window
 start = time.monotonic()
 data = run(lambda *_: os.write(master, b'\x1b[>1;2c' + osc + b'7501;?')) # not DA1, incomplete OSC
 assert data.count(b'unverified (timed out)') == 4, data
+row(data, b'Text copy', b'OSC 52 fallback (not tested; no receipt)')
 assert 1.9 < time.monotonic() - start < 3, data
 "#,
     );
@@ -170,7 +176,7 @@ fn relay_only_checks_status_and_ineligible_paths_read_nothing() {
 for route in ['TMUX', 'STY', 'MOSH_CONNECTION', 'ZELLIJ_SESSION_NAME', 'ZMX_SESSION']:
     data = run(lambda: os.write(master, status + da), env={route:'mock'}, relay=True)
     row(data, b'Status 7501', b'supported')
-    assert b'possible relay' in data and not re.search(rb'Clipboard 5522|Drops 72|Desktop 99', data), data
+    assert b'possible relay' in data and not re.search(rb'Clipboard 5522|OSC 52|Drops 72|Desktop 99', data), data
 
 other_master, other_slave = pty.openpty()
 write_only = os.open(os.ttyname(slave), os.O_WRONLY)

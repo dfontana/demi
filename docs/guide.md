@@ -122,17 +122,18 @@ Checks use the caller's config, cwd and `PATH`, not a running daemon or agent's.
 
 ## Terminal features
 
-In v0.1.7 the TUI asks the terminal for each feature independently, both
-locally and over SSH. Clipboard and desktop alerts replace the old local
-backends. There’s no fallback to the host clipboard, OSC 52 or a host
-notification service. You can still type and use ordinary bracketed text
-paste without these protocols.
+The TUI checks terminal features independently, locally and over SSH.
+Starting in v0.1.8, explicit text copies can use OSC 52 without a capability
+reply on a direct route. There’s no fallback to the host clipboard or a
+host notification service. You can still type and use ordinary bracketed
+text paste without these protocols.
 
 `demi repair doctor` asks **its own foreground terminal** which features it supports. Run it from an idle prompt on the same route as the TUI, including over SSH. Wait for the report before typing: doctor briefly reads replies with echo off. It uses the TUI’s response windows in parallel (500 ms for desktop alerts, one second for drops and status, two seconds for clipboard mode). A reply later than the final deadline can reach the shell. It doesn't access clipboard contents, register a drop target, send alerts or change status. The TUI negotiates separately whenever it takes control.
 
 **Supported** means the terminal advertised the feature, not that a transfer, permission prompt or notification will succeed. **Limited** means the reply lacks something Demi needs. **Not advertised before DA1** means the terminal answered the device-attributes query without first advertising that protocol. **Timed out** means support wasn't verified. On a possible relay, doctor checks only status. If input or output is redirected, the terminal is busy or the command isn't in the foreground, it skips the queries instead of listing untested features.
 
-- **Clipboard (OSC 5522).** Demi makes one copy request for a selection, yank, diagnostic, response or artifact URL (up to 8 MiB of text). Only the terminal's matching completion confirms it. Unsupported, denied and unconfirmed are different results; a timeout doesn't retry. Use the terminal’s own Paste in Insert. An actual Paste event may grant one read of text or a PNG/JPEG image (up to 16 MiB); text takes priority. In macOS Kitty 0.51, the native Paste menu can be disabled for image-only content. Try the terminal’s direct **Ctrl+Shift+V** action in Insert. Ordinary bracketed paste remains text, even if it looks like a file path. Demi doesn't follow clipboard URIs.
+- **Copy text.** For a selection, yank, diagnostic, response or artifact URL, Demi sends one request (up to 8 MiB of UTF-8; larger copies are refused, not truncated). It prefers OSC 5522. If the terminal doesn't advertise support, including when the two-second mode check gets no reply, Demi uses OSC 52 automatically. A copy made during the check waits for it to finish. **Copy sent · unconfirmed** means the request went to the terminal, not that it reached your clipboard. OSC 52 has no receipt and doctor doesn't test it. The terminal may ignore or limit the write. Check by pasting somewhere safe. Only a matching OSC 5522 completion confirms a copy. A denied, failed or timed-out write is never retried.
+- **Paste (OSC 5522).** Use the terminal’s own Paste in Insert. An actual Paste event may grant one read of text or a PNG/JPEG image (up to 16 MiB); text takes priority. In macOS Kitty 0.51, the native Paste menu can be disabled for image-only content. Try the terminal’s direct **Ctrl+Shift+V** action in Insert. Ordinary bracketed paste remains text, even if it looks like a file path. Demi doesn't follow clipboard URIs.
 - **Drop (OSC 72).** In General, New project, or a lead or worker chat, switch to Insert. Hover a regular file over the draft text area. Check the recipient and host before releasing: a drop discloses filenames **and contents** to that host. The copy goes into the draft, not to the agent. Locally and over SSH the terminal must supply file bytes; Demi never opens the desktop path. Paths alone (including a client's own upload-and-insert-path feature) aren't transfers. Limits: eight files per draft, 16 MiB per file, 32 MiB per batch, 128 MiB per agent or pending project draft, 512 MiB overall.
 - **Desktop alerts (OSC 99).** With `desktop = true` under `[notify]` (the default), Demi sends eligible alerts to the oldest active alert subscription from an owner TUI whose terminal advertises title, body and `o=unfocused`. **The terminal decides** whether its window is unfocused at receipt. Switching chats inside Demi neither enables nor suppresses alerts. A focused terminal can discard an alert; Demi never redirects it to a second window. Expect requests, errors, rate limits and eligible worker completions without a listening parent, not every director reply. Alerts for one agent are debounced for two seconds. There is no delivery receipt, replay or alternate desktop service. Bell and [phone notifications](#phone-notifications) are independent. Alerts include the agent name. To keep names off the desktop, set `desktop = false` under `[notify]` and restart the daemon.
 - **Program status (OSC 7501).** A supporting terminal can show Needs input, Working, Failed or Done for the **whole dashboard**, regardless of the open pane. The terminal title stays `demi`; open Inbox to see actionable requests. Done requires a committed import or a newly settled direct project lead turn with a verified `Outcome: complete` report. A mixed burst with an unverified finish cannot produce Done. Going idle or receiving a chat reply isn't proof that work finished. Failed and Done last at most 30 seconds, and Demi clears only its own record. Terminal configuration controls whether a badge is displayed. If Kitty advertises status but a custom tab bar hides it, check the program-status fields supported by your version’s tab title template. Template changes are optional; they cannot add protocol support.
@@ -257,11 +258,11 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 
 ## Upgrade and rollback
 
-**Upgrading to v0.1.7:** Switch the CLI/TUI, daemon and Pi writers together.
-Protocol 9 and Registry 9 are unchanged from v0.1.6. A successful connection
-does not establish support for file drafts, the unfocused-only alert feed or
-the same conversation and history checks. A surviving Pi process keeps its
-old bridge.
+**Upgrading to v0.1.8:** Switch the CLI/TUI, daemon and Pi writers together.
+Protocol 9 and Registry 9 are unchanged from v0.1.7. A successful connection
+doesn't prove the new [coordination tools](agent-interface.md#delivery-and-recovery)
+are available. A surviving Pi process keeps its old bridge: it won't wake
+from `wait` on agent steering or gain the new tools on a daemon restart.
 
 1. With the old runtime, let work settle. Check queued and held input, resolve
    uncertain operations and save local drafts you need. Quit attached Pi
@@ -272,11 +273,16 @@ old bridge.
    Never remove locks or proof files to force a start.
 3. Make a consistent [backup of state and data](#configuration-and-state),
    including sessions, workspaces and review bundles. Check the older
-   upgrade guidance below if skipping versions. Replace the binary.
-4. Verify `demi --version` prints `demi 0.1.7`. Run `demi repair doctor` on
-   the [intended terminal route](#terminal-features). Start the new daemon
-   and reopen clients. Relaunch the Pi writers you need with the matching
-   bridge. Review held input before Resume; don't repeat an uncertain send.
+   upgrade guidance below if skipping versions.
+4. Before replacing the binary, check `exclude_tools` under `[director]`.
+   Remove or narrow any entry matching `send_ready` or `cleanup_plan`,
+   including wildcards like `send_*` or `cleanup_*`. Both names are now
+   reserved; the daemon rejects matching exclusions at startup.
+5. Replace the binary. Verify `demi --version` prints `demi 0.1.8`. Run
+   `demi repair doctor` on the [intended terminal route](#terminal-features).
+   Start the new daemon and reopen clients. Relaunch the Pi writers you
+   need with the matching bridge. Review held input before Resume; don't
+   repeat an uncertain send.
 
 **Rollback:** Quiesce the runtime again and restore a separate, consistent
 pre-upgrade backup with its matching binary. Later work is not in that
@@ -284,6 +290,10 @@ backup. Never edit registry markers or strip ledger rows. In particular,
 **do not downgrade a registry used to start projects with files**, even
 after delivery. Older daemons cannot interpret outstanding file openings
 and lack the history checks described below.
+
+**Coming from before v0.1.7?** A matching runtime is also needed for file
+drafts, the unfocused-only alert feed and the conversation and history
+checks for [projects started with files](#owner-led-projects).
 
 **Coming from before v0.1.6?** The
 [project report](#project-reports) fixes apply to new runs only. Updates
@@ -369,8 +379,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.7 -r main@origin
-   jj git push --remote origin --tag v0.1.7
+   jj tag set v0.1.8 -r main@origin
+   jj git push --remote origin --tag v0.1.8
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -381,7 +391,7 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-apple-darwin.tar.gz`
 
    Smoke-test that public version, e.g.
-   `mise exec github:dfontana/demi@0.1.7 -- demi --version` → `demi 0.1.7`.
+   `mise exec github:dfontana/demi@0.1.8 -- demi --version` → `demi 0.1.8`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 
