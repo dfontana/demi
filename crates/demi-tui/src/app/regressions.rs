@@ -2568,7 +2568,7 @@ fn intervening_text_disarms_held_resume_and_owns_the_tail() {
     screen(&mut app, 54, 28);
     app.key(key('r'));
     assert!(
-        matches!(app.pending, Some(Work::Resume { ids, repair: true }) if ids == [AgentId::from("agent-a")])
+        matches!(app.pending, Some(Work::Resume(plan)) if plan.id().0 == "agent-a" && plan.writer_review.is_none())
     );
 }
 
@@ -3415,8 +3415,9 @@ fn leader_targeted_resume_and_park_keep_the_selected_subject() {
         app.key(key(ch));
         assert!(app.quit_confirmation.is_none());
         match (ch, app.pending) {
-            ('r', Some(Work::Resume { ids, repair: true })) => {
-                assert_eq!(ids, [AgentId::from("agent-b")]);
+            ('r', Some(Work::Resume(plan))) => {
+                assert_eq!(plan.id().0, "agent-b");
+                assert!(plan.writer_review.is_none());
             }
             ('p', Some(Work::Tree(job))) => {
                 assert_eq!(job.operation, TreeOperation::Park);
@@ -5805,19 +5806,16 @@ fn failed_command_worker_releases_only_the_receipted_command() {
     .unwrap();
     let mut app = app();
     app.editor.set_text("untouched");
-    assert!(app.queue(Work::Resume {
-        ids: vec!["agent-a".into(), "agent-b".into()],
-        repair: false,
-    }));
+    app.agents[0].lifecycle = Lifecycle::Interrupted { reason: None };
+    type_text(&mut app, " ar");
+    assert!(matches!(app.pending, Some(Work::Resume(_))));
     app.pump(&worker);
     let completion = worker.replies.recv_timeout(Duration::from_secs(1)).unwrap();
-    let Completion::Resumed(results) = &completion else {
-        panic!("expected matching completion for the abandoned operation");
-    };
-    assert!(matches!(results.as_slice(), [
-        (a, Err(OperationError::Unconfirmed(_))),
-        (b, Err(OperationError::NotAttempted(_))),
-    ] if a.0 == "agent-a" && b.0 == "agent-b"));
+    assert!(matches!(
+        &completion,
+        Completion::Resumed(plan, Err(OperationError::Unconfirmed(_)))
+            if plan.id().0 == "agent-a"
+    ));
     assert!(matches!(
         worker.commands.try_send(Work::Snapshot),
         Err(mpsc::TrySendError::Disconnected(_))

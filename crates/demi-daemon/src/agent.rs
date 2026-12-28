@@ -53,7 +53,8 @@ use demi_protocol::control::{
 };
 use demi_protocol::conversation::{FreshParams, FreshResult};
 use demi_protocol::daemon::{
-    Disposition, IdParams, InterruptResult, Notification, SendMode, StopMode, UnparkResult,
+    Disposition, IdParams, InterruptResult, Notification, ResumeResult, SendMode, StopMode,
+    UnparkResult, WriterReview,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp};
@@ -235,7 +236,8 @@ pub enum Cmd {
         /// Socket identity, independent of whether this action requests repair.
         owner: bool,
         repair: bool,
-        reply: oneshot::Sender<Result<()>>,
+        confirm: Option<WriterReview>,
+        reply: oneshot::Sender<std::result::Result<ResumeResult, crate::recovery::ResumeError>>,
     },
     Transcript {
         before: Option<TranscriptPosition>,
@@ -1183,9 +1185,10 @@ impl Actor {
             Cmd::Resume {
                 owner,
                 repair,
+                confirm,
                 reply,
             } => {
-                let _ = reply.send(self.resume(owner, repair).await);
+                let _ = reply.send(self.resume(owner, repair, confirm.as_ref()).await);
             }
             Cmd::Transcript {
                 before,

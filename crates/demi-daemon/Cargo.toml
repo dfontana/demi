@@ -17,6 +17,7 @@ etcetera.workspace = true
 nix = { workspace = true, features = ["time", "net"] }
 # Already locked through the TUI's clipboard stack.
 gethostname = "=1.1.0"
+machine-uid = "=0.5.4"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

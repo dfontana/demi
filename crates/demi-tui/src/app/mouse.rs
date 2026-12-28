@@ -25,17 +25,7 @@ impl App {
             self.transcript_drag = None;
         }
         match owner {
-            InputOwner::Confirmation => {
-                if self.artifact_review_open()
-                    && let Some(confirm) = &mut self.quit_confirmation
-                {
-                    confirm.disarmed.get_or_insert(super::ReviewDisarmed::Input);
-                    confirm.clear_hits();
-                    self.dirty = true;
-                } else if let Some(confirm) = &mut self.quit_confirmation {
-                    confirm.pressed_accept = false;
-                }
-            }
+            InputOwner::Confirmation => self.disarm_review_for_paste(),
             InputOwner::DirectorCreate => {
                 if let Some(dialog) = &mut self.director_create
                     && !dialog.repo_focused

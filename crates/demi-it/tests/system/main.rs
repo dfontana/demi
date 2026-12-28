@@ -29,6 +29,7 @@ mod jj;
 mod lightweight;
 mod panels;
 mod project_conversations;
+mod reboot_recovery;
 mod terminal_doctor;
 mod terminal_imports;
 mod test_support;

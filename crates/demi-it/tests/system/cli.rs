@@ -872,11 +872,18 @@ fn targeted_resume_refuses_live_orphan_then_proves_group_gone() {
     w.start_daemon(&[]);
     assert_eq!(w.row("w1")["lifecycle"]["state"], "interrupted");
     assert!(common::process_alive(child.as_raw()));
-    let refused = w.demi(&["agent", "resume", "w1"]);
-    assert!(!refused.status.success());
-    let reason = String::from_utf8_lossy(&refused.stderr);
-    assert!(reason.contains("PID or group is live"), "{reason}");
-    assert!(!dir.join("writer.headless-1.proof").exists());
+    for args in [
+        vec!["agent", "resume", "w1"],
+        vec!["agent", "resume", "w1", "--confirm-writer-stopped"],
+    ] {
+        let refused = w.demi(&args);
+        assert!(!refused.status.success());
+        let reason = String::from_utf8_lossy(&refused.stderr);
+        assert!(reason.contains("PID or group is live"), "{reason}");
+        assert!(common::process_alive(child.as_raw()));
+        assert!(!dir.join("writer.headless-1.proof").exists());
+        assert!(!dir.join("launch.2.json").exists());
+    }
     release.release();
     wait_for_child_exit(child.as_raw());
     // Do not interpret even vanished PIDs in a missing process domain.

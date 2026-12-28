@@ -19,6 +19,7 @@ use demi_protocol::cache::{CacheEntry, CacheListResult, CachePruneParams};
 use demi_protocol::control::ModelInfo;
 use demi_protocol::daemon::{
     DirectorCreateParams, Disposition, RequestsListParams, SendMode, StopMode,
+    WRITER_REVIEW_CAPABILITY,
 };
 use demi_protocol::history::RemoveWorkspace;
 use demi_protocol::ids::{AgentId, WorkspaceId};
@@ -94,7 +95,11 @@ fn agents(c: &mut Client, action: AgentAction) -> Result<()> {
         AgentAction::Stop { agents, kill } => {
             each_agent(c, agents, "stopped", |c, a| stop(c, a, kill))
         }
-        AgentAction::Resume { agents, all } => resume(c, agents, all),
+        AgentAction::Resume {
+            agents,
+            all,
+            confirm_writer_stopped,
+        } => resume(c, agents, all, confirm_writer_stopped),
         AgentAction::Remove {
             agents,
             keep_workspace,
@@ -524,9 +529,23 @@ fn stop(c: &mut Client, a: &AgentRow, kill: bool) -> Result<()> {
     Ok(())
 }
 
-fn resume(c: &mut Client, agents: Vec<String>, all: bool) -> Result<()> {
+fn resume(
+    c: &mut Client,
+    agents: Vec<String>,
+    all: bool,
+    confirm_writer_stopped: bool,
+) -> Result<()> {
+    if confirm_writer_stopped {
+        validate_writer_confirmation(
+            all,
+            agents.len(),
+            c.has_capability(WRITER_REVIEW_CAPABILITY),
+        )?;
+    }
     if !all {
-        return each_agent(c, agents, "resumed", |c, a| resume_one(c, a, true));
+        return each_agent(c, agents, "resumed", |c, a| {
+            resume_one(c, a, true, confirm_writer_stopped)
+        });
     }
     let rows = c.agents()?;
     let targets = demi_tui::resume_all_order(&rows)
@@ -543,22 +562,70 @@ fn resume(c: &mut Client, agents: Vec<String>, all: bool) -> Result<()> {
     if targets.is_empty() {
         outln!("no interrupted or rate-limited agents");
     }
-    each_target(c, targets, "resumed", |c, a| resume_one(c, a, false))
+    each_target(c, targets, "resumed", |c, a| resume_one(c, a, false, false))
 }
 
-fn resume_one(c: &mut Client, a: &AgentRow, repair: bool) -> Result<()> {
-    c.resume(&a.id, repair)?;
-    let now = c.agent(&a.id)?.row;
-    outln!(
-        "{}: {}",
-        a.name,
-        if now.lifecycle == Lifecycle::Queued {
-            "queued"
-        } else {
-            "resumed"
-        }
-    );
+fn validate_writer_confirmation(
+    all: bool,
+    named_agents: usize,
+    has_capability: bool,
+) -> Result<()> {
+    if all || named_agents != 1 {
+        return Err("--confirm-writer-stopped requires exactly one named agent and cannot be used with --all".into());
+    }
+    if !has_capability {
+        return Err(format!(
+            "daemon does not advertise {WRITER_REVIEW_CAPABILITY}; refusing writer-stopped confirmation"
+        ));
+    }
     Ok(())
+}
+
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+fn resume_one(
+    c: &mut Client,
+    a: &AgentRow,
+    repair: bool,
+    confirm_writer_stopped: bool,
+) -> Result<()> {
+    let first = c.resume(&a.id, repair, None)?;
+    let result = match first.writer_review.clone() {
+        Some(review) if confirm_writer_stopped => c.resume(&a.id, repair, Some(review))?,
+        Some(review) => {
+            return Err(format!(
+                "{}: prior-boot writer launch {} needs owner confirmation. Verify it has stopped; a concurrent writer can damage the session. Then run `demi agent resume --confirm-writer-stopped -- {}`",
+                a.name,
+                review.launch,
+                shell_quote(&a.name)
+            ));
+        }
+        None => first,
+    };
+    if result.writer_review.is_some() {
+        return Err(format!(
+            "{}: writer review remained pending after confirmation; agent was not resumed",
+            a.name
+        ));
+    }
+    let now = c.agent(&a.id)?.row;
+    let status = resume_status(
+        result.recovered_after_reboot,
+        now.lifecycle == Lifecycle::Queued,
+    );
+    outln!("{}: {status}", a.name);
+    Ok(())
+}
+
+fn resume_status(recovered_after_reboot: bool, queued: bool) -> &'static str {
+    match (recovered_after_reboot, queued) {
+        (true, true) => "queued after reboot (previous writer verified stopped)",
+        (true, false) => "resumed after reboot (previous writer verified stopped)",
+        (false, true) => "queued",
+        (false, false) => "resumed",
+    }
 }
 
 fn creator_workspace(a: &AgentRow) -> Option<&WorkspaceId> {
@@ -940,6 +1007,39 @@ mod tests {
             "lifecycle": {"state": "running"}, "status": "idle", "openRequests": 0
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn resume_receipts_keep_queued_semantics_and_mark_reboot_recovery() {
+        assert_eq!(
+            resume_status(true, true),
+            "queued after reboot (previous writer verified stopped)"
+        );
+        assert_eq!(
+            resume_status(true, false),
+            "resumed after reboot (previous writer verified stopped)"
+        );
+        assert_eq!(resume_status(false, true), "queued");
+        assert_eq!(resume_status(false, false), "resumed");
+    }
+
+    #[test]
+    fn writer_confirmation_command_shell_quotes_the_unique_exact_name() {
+        assert_eq!(shell_quote("My Director"), "'My Director'");
+        assert_eq!(
+            shell_quote("Director's work; echo unsafe"),
+            "'Director'\\''s work; echo unsafe'"
+        );
+    }
+
+    #[test]
+    fn writer_confirmation_is_one_target_and_requires_the_capability() {
+        assert!(validate_writer_confirmation(false, 1, true).is_ok());
+        assert!(validate_writer_confirmation(false, 0, true).is_err());
+        assert!(validate_writer_confirmation(false, 2, true).is_err());
+        assert!(validate_writer_confirmation(true, 0, true).is_err());
+        let error = validate_writer_confirmation(false, 1, false).unwrap_err();
+        assert!(error.contains(WRITER_REVIEW_CAPABILITY));
     }
 
     #[test]

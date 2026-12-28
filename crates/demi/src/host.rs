@@ -30,9 +30,9 @@ use demi_protocol::conversation::{FRESH_CAPABILITY, FreshParams, FreshResult};
 use demi_protocol::daemon::{
     DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptParams,
     InterruptResult, NoEffect, Notification, RequestsListParams, RespondParams, ResumeParams,
-    RpcError, SendMode, SendParams, SpawnResult, StopMode, SubscribeParams,
+    ResumeResult, RpcError, SendMode, SendParams, SpawnResult, StopMode, SubscribeParams,
     TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY, TUI_SETTLED_INPUT_CAPABILITY, UnparkResult,
-    method,
+    WriterReview, method,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -513,9 +513,14 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
         }
         let reply = match operation {
             TreeOperation::Resume => client
-                .request::<_, Empty>(
+                .request::<_, ResumeResult>(
                     method::AGENTS_RESUME,
-                    &guarded(ResumeParams { id, repair: false }),
+                    &guarded(ResumeParams {
+                        id,
+                        repair: false,
+                        review_writer: false,
+                        confirm_writer_stopped: None,
+                    }),
                     "decode resume",
                 )
                 .map(|_| TreeReceipt::Applied),
@@ -984,8 +989,13 @@ impl demi_tui::Host for TuiHost {
             })
     }
 
-    fn resume(&mut self, id: &AgentId, repair: bool) -> OperationResult<()> {
-        self.operation(|c| c.resume(id, repair)).map(drop)
+    fn resume(
+        &mut self,
+        id: &AgentId,
+        repair: bool,
+        confirm_writer_stopped: Option<WriterReview>,
+    ) -> OperationResult<ResumeResult> {
+        self.operation(|c| c.resume(id, repair, confirm_writer_stopped))
     }
 
     fn remove(

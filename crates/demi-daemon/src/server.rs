@@ -915,6 +915,15 @@ impl Refusal for TxError {
     }
 }
 
+impl Refusal for crate::recovery::ResumeError {
+    fn into_rpc(self) -> RpcError {
+        match self {
+            Self::Refused(reason) => no_effect(NoEffect::Refused, reason),
+            Self::Unconfirmed(reason) => refused(reason),
+        }
+    }
+}
+
 impl Refusal for crate::agent::FreshError {
     fn into_rpc(self) -> RpcError {
         match self {
@@ -1114,6 +1123,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
                 d.attachments.generation
             ));
         }
+        capabilities.push(demi_protocol::daemon::WRITER_REVIEW_CAPABILITY.into());
         capabilities.push(chat::CAPABILITY.into());
         capabilities.push(authority::AUTHORITY_CAPABILITY.into());
         capabilities.push(authority::QUIET_TAKE_CAPABILITY.into());
@@ -2291,13 +2301,30 @@ async fn call(
             require_tree_owner(require_eligible, caller_kind, caller_id.as_ref())?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "resume")?;
             let repair = !require_eligible && p.repair && owner;
-            ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Resume {
+            if (p.review_writer && !repair)
+                || (p.confirm_writer_stopped.is_some() && !p.review_writer)
+            {
+                return Err(no_effect(
+                    NoEffect::Refused,
+                    "writer review requires a targeted owner Resume",
+                ));
+            }
+            let result = ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Resume {
                 owner,
                 repair,
+                confirm: p.confirm_writer_stopped,
                 reply,
             })
             .await?;
-            ok(json!({}))
+            // An older client decodes {} as success. Never let it mistake a
+            // review (no launch) for an accepted Resume.
+            if !p.review_writer && result.writer_review.is_some() {
+                return Err(no_effect(
+                    NoEffect::Refused,
+                    "previous boot needs owner confirmation; update Demi and use targeted Resume",
+                ));
+            }
+            ok(result)
         }
         rpc_method::WORKSPACES_DIFF => {
             let p: IdParams = params(p)?;

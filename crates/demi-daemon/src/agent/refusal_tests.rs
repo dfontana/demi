@@ -335,6 +335,7 @@ async fn direct_resume_with_a_live_writer_refuses_before_trying_to_relaunch() {
             Cmd::Resume {
                 owner: false,
                 repair: false,
+                confirm: None,
                 reply,
             },
             false,
@@ -379,6 +380,7 @@ async fn repair_may_cross_the_panel_gate_only_for_its_dormant_generation() {
             Cmd::Resume {
                 owner: true,
                 repair: true,
+                confirm: None,
                 reply,
             },
             false,
@@ -388,10 +390,11 @@ async fn repair_may_cross_the_panel_gate_only_for_its_dormant_generation() {
             // Passing the gate isn't proof that the writer can be repaired.
             // This fixture supplies no proof, so the handler still won't launch.
             assert!(rejected.await.is_err());
-            assert_eq!(
+            assert!(matches!(
                 receipt.await.unwrap().unwrap_err(),
-                "panel job lacks settlement or exact writer proof"
-            );
+                crate::recovery::ResumeError::Unconfirmed(reason)
+                    if reason == "panel job lacks settlement or exact writer proof"
+            ));
         } else {
             assert_eq!(
                 rejected.await.unwrap(),

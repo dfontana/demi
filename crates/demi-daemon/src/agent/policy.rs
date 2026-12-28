@@ -223,8 +223,10 @@ impl Cmd {
             Self::Deliver { reply, .. }
             | Self::RetireDirector { reply }
             | Self::Respond { reply, .. }
-            | Self::Resume { reply, .. }
             | Self::Stop { reply, .. } => reply_error(reply, reason),
+            Self::Resume { reply, .. } => {
+                let _ = reply.send(Err(crate::recovery::ResumeError::Refused(reason.into())));
+            }
             Self::Remove { reply, .. } => reply_error(reply, reason),
             Self::Unpark { reply } => reply_error(reply, reason),
             Self::Compact { reply, .. } => reply_error(reply, reason),
@@ -529,21 +531,28 @@ impl Actor {
             Cmd::Resume {
                 owner,
                 repair,
+                confirm,
                 reply,
             } if !guarded => match self.resume_target(owner) {
                 Ok(record) => {
                     drop(rejected);
-                    let _ = reply.send(self.resume_admitted(&record, repair).await);
+                    let _ = reply.send(
+                        self.resume_admitted(&record, repair, confirm.as_ref())
+                            .await,
+                    );
                 }
                 Err(LifecycleGateError::Refused(reason)) => {
                     Cmd::Resume {
                         owner,
                         repair,
+                        confirm,
                         reply,
                     }
                     .reject(reason, &mut rejected);
                 }
-                Err(LifecycleGateError::Lookup(error)) => reply_error(reply, error),
+                Err(LifecycleGateError::Lookup(error)) => {
+                    let _ = reply.send(Err(crate::recovery::ResumeError::Refused(error)));
+                }
             },
             c => self.run_command(c, guarded, fenced, rejected).await,
         }

@@ -5,7 +5,8 @@ use super::*;
 use crate::app::host::{DeskRead, DeskReadResult};
 use crate::app::test_support::row;
 use crate::app::{Link, sync::CommandLane};
-use crate::worker::Receipt;
+use crate::worker::{Completion, Receipt};
+use demi_protocol::daemon::{ResumeResult, WriterReview};
 use demi_protocol::project::{
     ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectLaunchOptions,
     ProjectRenamed,
@@ -69,6 +70,220 @@ fn add_lead(app: &mut App, root: &AgentId, handler: ProjectHandler) {
         handler,
     });
     app.agents.push(lead);
+}
+
+fn interrupted(app: &mut App, id: &str) {
+    app.agents
+        .iter_mut()
+        .find(|row| row.id.0 == id)
+        .unwrap()
+        .lifecycle = Lifecycle::Interrupted { reason: None };
+}
+
+fn writer_review(app: &mut App, launch: u32, token: &str) {
+    let Some(Work::Resume(plan)) = app.pending.take() else {
+        panic!("expected exact Resume");
+    };
+    assert!(plan.writer_review.is_none());
+    app.complete(Completion::Resumed(
+        plan,
+        Ok(ResumeResult {
+            writer_review: Some(WriterReview {
+                launch,
+                token: token.into(),
+            }),
+            recovered_after_reboot: false,
+        }),
+    ));
+}
+
+#[test]
+fn desk_resume_uses_general_not_the_suspended_chat_and_has_a_painted_review() {
+    let mut app = app();
+    let root = AgentId::from("director");
+    let lead = AgentId::from("lead-a");
+    interrupted(&mut app, "director");
+    interrupted(&mut app, "lead-a");
+    app.selected = Some(lead.clone());
+    app.sync_editor_agent();
+    app.editor.set_text("unsent lead draft");
+    keys(&mut app, " w");
+    assert_eq!(app.desk.selected(), Some(&RowId::Lead(lead.clone())));
+    keys(&mut app, " ar");
+    assert!(app.pending.is_none(), "Desk lead is not an addressed chat");
+    if app.leader.is_some() {
+        esc(&mut app);
+    }
+    keys(&mut app, "k");
+    assert_eq!(app.desk.selected(), Some(&RowId::General(root.clone())));
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Interrupted") && view.contains("Space a r resume director"),
+        "{view}"
+    );
+    keys(&mut app, " a");
+    let menu = paint(&mut app, 40, 22);
+    assert!(
+        menu.contains("director · one agent") && menu.contains("Resume director"),
+        "{menu}"
+    );
+    assert!(!menu.contains("Attach to Pi"), "{menu}");
+    keys(&mut app, "r");
+    assert!(matches!(&app.pending, Some(Work::Resume(plan)) if plan.id() == &root));
+    writer_review(&mut app, 7, "opaque-review");
+    keys(&mut app, "y");
+    assert!(
+        app.pending.is_none(),
+        "the initial key cannot confirm an unpainted review"
+    );
+    for (cols, rows) in [(40, 22), (54, 28), (120, 24)] {
+        let view = paint(&mut app, cols, rows);
+        let words = view.split_whitespace().collect::<Vec<_>>().join(" ");
+        for meaning in [
+            "Confirm old writer stopped",
+            "Agent ID: director",
+            "Prior writer launch: 7",
+            "same machine could not be verified",
+            "Two writers can damage this session",
+            "y Confirm & resume",
+            "Esc Cancel",
+        ] {
+            assert!(
+                words.contains(meaning),
+                "missing {meaning:?} at {cols}×{rows}: {view}"
+            );
+        }
+        assert!(
+            !view.contains("opaque-review"),
+            "the protocol token is not UI"
+        );
+    }
+    keys(&mut app, "y");
+    let Some(Work::Resume(plan)) = app.pending.take() else {
+        panic!("painted confirmation should queue one exact Resume");
+    };
+    assert_eq!(plan.id(), &root);
+    assert_eq!(plan.writer_review.as_ref().unwrap().token, "opaque-review");
+    app.complete(Completion::Resumed(plan, Ok(ResumeResult::default())));
+    assert!(app.notice_text().contains("old writer confirmed stopped"));
+    assert_eq!(app.selected, Some(lead));
+    assert_eq!(app.editor.text(), "unsent lead draft");
+}
+
+#[test]
+fn serial_resume_reviews_do_not_carry_tokens_between_targets_or_retry_a_stale_review() {
+    let mut app = app();
+    interrupted(&mut app, "director");
+    interrupted(&mut app, "lead-a");
+    keys(&mut app, " ar"); // General chat, without opening Desk.
+    writer_review(&mut app, 3, "director-review");
+    paint(&mut app, 40, 22);
+    esc(&mut app);
+    assert!(app.pending.is_none());
+    assert!(matches!(
+        app.agents[0].lifecycle,
+        Lifecycle::Interrupted { .. }
+    ));
+
+    app.selected = Some("lead-a".into());
+    app.sync_editor_agent();
+    keys(&mut app, " ar");
+    writer_review(&mut app, 4, "lead-review");
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Agent ID: lead-a") && view.contains("Prior writer launch: 4"),
+        "{view}"
+    );
+    app.agents[1].held = 1;
+    keys(&mut app, "y");
+    assert!(app.pending.is_none());
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Writer review expired") && !view.contains("Confirm & resume"),
+        "{view}"
+    );
+    esc(&mut app);
+    app.agents[1].held = 0;
+
+    keys(&mut app, " ar");
+    writer_review(&mut app, 4, "current-lead-review");
+    paint(&mut app, 40, 22);
+    app.paste("y");
+    keys(&mut app, "y");
+    assert!(
+        app.pending.is_none(),
+        "paste cannot accept or leave an armed review"
+    );
+    esc(&mut app);
+
+    keys(&mut app, " ar");
+    writer_review(&mut app, 4, "current-lead-review");
+    paint(&mut app, 40, 22);
+    keys(&mut app, "y");
+    let Some(Work::Resume(plan)) = app.pending.take() else {
+        panic!("expected lead confirmation");
+    };
+    assert_eq!(plan.id().0, "lead-a");
+    assert_eq!(
+        plan.writer_review.as_ref().unwrap().token,
+        "current-lead-review"
+    );
+    app.complete(Completion::Resumed(
+        plan,
+        Err(OperationError::Refused(
+            "writer review expired; use Resume again".into(),
+        )),
+    ));
+    assert!(app.notice_text().contains("writer review expired"));
+    assert!(app.pending.is_none() && app.quit_confirmation.is_none());
+    assert!(matches!(
+        app.agents[0].lifecycle,
+        Lifecycle::Interrupted { .. }
+    ));
+    assert!(matches!(
+        app.agents[1].lifecycle,
+        Lifecycle::Interrupted { .. }
+    ));
+}
+
+#[test]
+fn a_late_writer_review_does_not_replace_the_new_chat() {
+    let mut app = app();
+    interrupted(&mut app, "director");
+    keys(&mut app, " ar");
+    app.selected = Some("lead-b".into());
+    app.sync_editor_agent();
+    app.editor.set_text("second target draft");
+    writer_review(&mut app, 7, "director-review");
+    assert!(
+        app.notice_text()
+            .contains("Writer review for director not opened")
+    );
+    assert!(app.pending.is_none() && app.quit_confirmation.is_none());
+    assert_eq!(app.selected, Some("lead-b".into()));
+    assert_eq!(app.editor.text(), "second target draft");
+}
+
+#[test]
+fn verified_reboot_resume_returns_a_receipt_without_a_review() {
+    let mut app = app();
+    interrupted(&mut app, "director");
+    keys(&mut app, " ar");
+    let Some(Work::Resume(plan)) = app.pending.take() else {
+        panic!("expected exact Resume");
+    };
+    app.complete(Completion::Resumed(
+        plan,
+        Ok(ResumeResult {
+            recovered_after_reboot: true,
+            writer_review: None,
+        }),
+    ));
+    assert_eq!(
+        app.notice_text(),
+        "Resume requested for director after reboot"
+    );
+    assert!(app.pending.is_none() && app.quit_confirmation.is_none());
 }
 
 #[test]
@@ -1685,7 +1900,7 @@ fn file_recovery_is_read_only_even_with_held_enter_in_insert() {
         app.link.lists_due = false;
         esc(&mut app);
         keys(&mut app, " ar");
-        assert!(matches!(app.pending, Some(Work::Resume { ids, .. }) if ids == [lead]));
+        assert!(matches!(app.pending, Some(Work::Resume(plan)) if plan.id() == &lead));
         assert_eq!(app.editor.text(), draft);
     }
 }

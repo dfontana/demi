@@ -234,6 +234,22 @@ Keep screen-specific feedback scoped to that screen.
 > then clear it. The field confirms each result while the prompt stays put.
 > A rejected source leaves the draft intact and says what needs correcting.
 
+> **Prefer** making targeted Resume the way out of interrupted sessions.
+> Recover a verified reboot directly; when only the owner can establish
+> that the previous session is closed, offer that decision in place.
+>
+> **Where this applies** An explicit owner Resume after a crash, not
+> startup, batch recovery, an agent request or an active writer.
+>
+> **Why** A person who just rebooted the machine usually knows what
+> happened. They shouldn't need to edit evidence files. A CLI caller
+> needs an explicit opt-in before taking responsibility for that decision.
+>
+> **How to check it** Resume the director from General. A verified reboot
+> needs no second step. For an unverified previous boot, check the target,
+> risk and way back, cancel, then confirm separately. Plain CLI Resume
+> should explain how to make the same decision for that one agent.
+
 ### For agents maintaining this guide
 
 Leave unanswered prompts blank. Keep the owner's wording intact in the form.

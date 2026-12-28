@@ -109,11 +109,16 @@ fn visible_desk_rows<'a>(page: &str, lines: &'a [String]) -> Vec<(bool, &'a str,
         return rows;
     }
     // The compact Desk prints handler and draft/held badges inline, not
-    // as part of the title. The General row supplies this exact root name.
+    // as part of the title. When General shows interruption instead of
+    // the director name, the heading still identifies the same root.
     let director = rows
         .iter()
         .find(|(_, label, _)| *label == "General")
-        .map(|(_, _, director)| format!(" · {director}"));
+        .and_then(|(_, _, status)| match *status {
+            "Interrupted" => lines.first()?.split_once(" ▾").map(|(name, _)| name.trim()),
+            name => Some(name),
+        })
+        .map(|name| format!(" · {name}"));
     for (_, label, _) in &mut rows {
         for badge in [" ⏸", " ✎"] {
             *label = label.strip_suffix(badge).unwrap_or(label);

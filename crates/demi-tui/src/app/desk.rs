@@ -453,6 +453,22 @@ impl App {
         self.desk_context_target()
     }
 
+    /// Lifecycle commands in Desk address the highlighted General row, not
+    /// the hidden chat recipient that supplied the Desk's director root.
+    pub(super) fn desk_resume_target(&self) -> Option<&AgentRow> {
+        if !self.desk_is_open() || self.desk.page() != Some(&Page::Projects) {
+            return None;
+        }
+        let RowId::General(id) = self.desk.selected()? else {
+            return None;
+        };
+        let row = self.desk_row_agent(id)?;
+        (self.desk.root.as_ref() == Some(id)
+            && row.role == Role::Director
+            && row.parent_id.is_none())
+        .then_some(row)
+    }
+
     pub(super) fn desk_general_command_target(&self) -> Option<AgentId> {
         let Some(CommandTarget::General(root)) = &self.desk.chosen_for_command else {
             return None;
@@ -717,13 +733,23 @@ impl App {
             };
         };
         let choose = *page == Page::ChooseCommand;
-        // General is a target in the chooser as well as a chat in Desk.
-        let mut rows = vec![Row::new(
+        // Keep a stopped director visibly unresolved even after a review
+        // is dismissed. The Desk heading already identifies its director.
+        let general_status = (!choose)
+            .then(|| self.desk_row_agent(root))
+            .flatten()
+            .filter(|row| matches!(row.lifecycle, Lifecycle::Interrupted { .. }));
+        let general = Row::new(
             RowId::General(root.clone()),
             "General",
-            self.agent_name(root),
+            general_status.map_or_else(|| self.agent_name(root), |_| "Interrupted".into()),
             "Owner and director conversation",
-        )];
+        );
+        let mut rows = vec![if general_status.is_some() {
+            general.with_badge_style(theme::ATTENTION)
+        } else {
+            general
+        }];
         // chat_rows is parent-first in natural sibling order. Record the last
         // child on each *registered parent edge*, not the last row in a shared
         // workspace, so guides continue across intervening subtrees.
@@ -1492,6 +1518,20 @@ impl App {
                     action: Action::Back,
                 });
                 area.width = area.width.saturating_sub(width + 2);
+            }
+        }
+        if self.desk.selection_visible
+            && self.desk_resume_target().is_some()
+            && self
+                .agent_plan(super::operations::AgentOperation::Resume, false)
+                .is_ok()
+        {
+            let hint = surface::action("Space a r", "resume director", theme::ACCENT);
+            if hint.width() <= usize::from(area.width) {
+                let used = area.width.min(hint.width() as u16 + 2);
+                surface::draw_row(frame, area, hint);
+                area.x += used;
+                area.width -= used;
             }
         }
         if let Some(root) = self

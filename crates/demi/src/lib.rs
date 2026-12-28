@@ -123,8 +123,9 @@ enum AgentAction {
     /// Relaunch stopped agents; one cut off mid-turn is told to re-check
     /// its state and continue.
     #[command(
+        long_about = "Relaunch stopped agents; one cut off mid-turn is told to re-check its state and continue. For a prior-boot writer review, use --confirm-writer-stopped with exactly one agent, and only after verifying that writer stopped. A mistaken confirmation can start a concurrent writer and damage the session.",
         group = clap::ArgGroup::new("which").required(true).args(["agents", "all"]),
-        override_usage = "demi agent resume <AGENT>...\n       demi agent resume --all"
+        override_usage = "demi agent resume <AGENT>...\n       demi agent resume --confirm-writer-stopped <AGENT>\n       demi agent resume --all"
     )]
     Resume {
         #[arg(value_name = "AGENT")]
@@ -132,6 +133,9 @@ enum AgentAction {
         /// Resume every interrupted or rate-limited agent (directors first).
         #[arg(long)]
         all: bool,
+        /// Confirm the reviewed writer only after verifying it stopped; a concurrent writer can damage the session.
+        #[arg(long, requires = "agents", conflicts_with = "all")]
+        confirm_writer_stopped: bool,
     },
     /// Remove stopped agents and their logs; also delete workspaces they created.
     #[command(
@@ -583,6 +587,7 @@ mod tests {
             ("agent ls", "--json"),
             ("agent stop", "--kill worker"),
             ("agent resume", "--all"),
+            ("agent resume", "--confirm-writer-stopped worker"),
             ("agent remove", "--keep-workspace worker"),
             ("message send", "worker --follow-up hello there"),
             ("message interrupt", "worker"),
@@ -687,6 +692,14 @@ mod tests {
             parse(["--tree"]).err().unwrap().kind(),
             ErrorKind::UnknownArgument
         );
+    }
+
+    #[test]
+    fn writer_confirmation_requires_a_named_target_and_never_accepts_all() {
+        assert!(parse(["agent", "resume", "--confirm-writer-stopped", "worker"]).is_ok());
+        assert!(parse(["agent", "resume", "--confirm-writer-stopped", "--", "--all"]).is_ok());
+        assert!(parse(["agent", "resume", "--confirm-writer-stopped", "--all"]).is_err());
+        assert!(parse(["agent", "resume", "--confirm-writer-stopped"]).is_err());
     }
 
     #[test]

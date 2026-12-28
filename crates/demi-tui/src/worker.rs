@@ -19,7 +19,7 @@ use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::conversation::{FreshParams, FreshResult};
-use demi_protocol::daemon::{InterruptResult, Notification, SpawnResult, StopMode};
+use demi_protocol::daemon::{InterruptResult, Notification, ResumeResult, SpawnResult, StopMode};
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -31,8 +31,8 @@ use crate::app::UnpublishPlan;
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, DeskRead, DeskReadResult, DeskWrite,
     DeskWriteResult, ForegroundAction, Host, HostAction, OperationError, OperationResult,
-    PickerKind, PreparedAction, ReadAuthority, ReceiptTransport, RemoveChoice, Snapshot,
-    Submission, Subscription, TransferCommand, TreeJob, TreeOperation, TreeReceipt,
+    PickerKind, PreparedAction, ReadAuthority, ReceiptTransport, RemoveChoice, ResumePlan,
+    Snapshot, Submission, Subscription, TransferCommand, TreeJob, TreeOperation, TreeReceipt,
 };
 use crate::files::{self, Entry, Source};
 
@@ -96,11 +96,8 @@ pub(crate) enum Work {
         before: Option<Lifecycle>,
         conversation_generation: u32,
     },
-    /// Resume each agent in order; a refusal does not stop the rest.
-    Resume {
-        ids: Vec<AgentId>,
-        repair: bool,
-    },
+    /// Exact owner Resume; tree operations use their own unrepaired lane.
+    Resume(Box<ResumePlan>),
     /// Remove a stopped agent, doing `choice` with its workspace.
     Remove {
         id: AgentId,
@@ -223,7 +220,7 @@ pub(crate) enum Completion {
         before: Option<Lifecycle>,
         result: OperationResult<Lifecycle>,
     },
-    Resumed(Vec<(AgentId, OperationResult<()>)>),
+    Resumed(Box<ResumePlan>, OperationResult<ResumeResult>),
     Removed {
         id: AgentId,
         choice: RemoveChoice,
@@ -457,15 +454,12 @@ impl Worker {
                         mode,
                         before,
                     },
-                    Work::Resume { ids, repair } => Completion::Resumed(
-                        ids.into_iter()
-                            .map(|id| {
-                                let result =
-                                    run_operation(&mut failed, || host.resume(&id, repair));
-                                (id, result)
-                            })
-                            .collect(),
-                    ),
+                    Work::Resume(plan) => {
+                        let result = run_operation(&mut failed, || {
+                            host.resume(plan.id(), true, plan.writer_review.clone())
+                        });
+                        Completion::Resumed(plan, result)
+                    }
                     Work::Remove { id, choice } => Completion::Removed {
                         result: run_operation(&mut failed, || host.remove(&id, choice.workspace())),
                         id,

@@ -3,7 +3,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle};
-use demi_protocol::daemon::StopMode;
+use demi_protocol::daemon::{StopMode, WriterReview};
 use demi_protocol::ids::{AgentId, RequestId};
 use demi_render::{theme, wrap};
 use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
@@ -76,6 +76,7 @@ pub(super) struct AgentPlan {
     lifecycle: Lifecycle,
     project: Vec<AgentId>,
     held: u32,
+    resume_from_desk: bool,
     interrupt: Option<Box<InterruptScope>>,
     text: Vec<Line<'static>>,
 }
@@ -109,11 +110,55 @@ impl AgentPlan {
                     ..
                 },
             ) => self.id == *id,
-            (AgentOperation::Resume, Work::Resume { ids, repair: true }) => {
-                ids.as_slice() == std::slice::from_ref(&self.id)
-            }
             _ => false,
         }
+    }
+}
+
+/// Keep the exact owner target and the facts shown before Resume with the
+/// command and its receipt. A review token cannot be applied to another plan.
+pub(crate) struct ResumePlan {
+    agent: AgentPlan,
+    pub(crate) writer_review: Option<WriterReview>,
+}
+
+impl ResumePlan {
+    pub(crate) fn id(&self) -> &AgentId {
+        &self.agent.id
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.agent.name
+    }
+
+    pub(super) fn is_current(&self, app: &App) -> bool {
+        app.agent_plan(AgentOperation::Resume, true).as_ref() == Ok(&self.agent)
+    }
+
+    fn review_lines(&self) -> Vec<Line<'static>> {
+        let review = self.writer_review.as_ref().expect("writer review present");
+        let mut lines = vec![
+            surface::title("Confirm old writer stopped", theme::ACCENT),
+            surface::field("Agent", self.name()),
+            surface::field("Agent ID", &self.id().0),
+            surface::field("Prior writer launch", &review.launch.to_string()),
+            "A different boot was recorded, but the same machine could not be verified.".into(),
+            Line::styled(
+                "Confirm only if the old writer has stopped. Two writers can damage this session.",
+                surface::CONSEQUENCE,
+            ),
+            "Confirmation lets Demi start a new writer for this agent.".into(),
+        ];
+        if self.agent.held > 0 {
+            lines.push(Line::styled(
+                format!(
+                    "Resume may release held input. Held by Demi: {}.",
+                    self.agent.held
+                ),
+                surface::CONSEQUENCE,
+            ));
+        }
+        lines
     }
 }
 
@@ -312,6 +357,7 @@ impl ConfirmationKind {
         match self {
             Self::Quit(_) => ReviewAccept::Letter('q', "quit TUI"),
             Self::Agent(plan) => plan.accept_action(),
+            Self::Writer(_) => ReviewAccept::Letter('y', "Confirm & resume"),
             Self::Tree(job) => job.accept_action(),
             Self::Artifact(_) => ReviewAccept::Enter("unpublish"),
         }
@@ -362,10 +408,13 @@ impl App {
                 self.action.is_some()
             }
             AgentOperation::Interrupt => self.queue_interrupt(id, plan.generation),
-            AgentOperation::Resume => self.queue(Work::Resume {
-                ids: vec![id],
-                repair: true,
-            }),
+            AgentOperation::Resume => {
+                self.queue(Work::Resume(Box::new(ResumePlan {
+                    agent: plan,
+                    writer_review: None,
+                })));
+                return;
+            }
             AgentOperation::Kill => self.queue(Work::Stop {
                 id,
                 mode: StopMode::Kill,
@@ -396,7 +445,16 @@ impl App {
         dispatching: bool,
     ) -> Result<AgentPlan, String> {
         self.session_snapshot_ready()?;
-        let row = self.reviewed_row().ok_or(NO_AGENT_SELECTED)?;
+        let resume_from_desk = operation == AgentOperation::Resume && self.desk_is_open();
+        let row = if resume_from_desk {
+            self.desk_resume_target()
+                .ok_or("Select General to resume its director")?
+        } else {
+            if operation == AgentOperation::Resume && !self.has_addressed_chat() {
+                return Err("Open an addressed chat or select General in the Desk".into());
+            }
+            self.reviewed_row().ok_or(NO_AGENT_SELECTED)?
+        };
         if !self.conversation_row_current(&row.id) {
             return Err("Conversation is refreshing; no action taken".into());
         }
@@ -540,6 +598,7 @@ impl App {
             generation: self.conversation_generation(&row.id),
             lifecycle: row.lifecycle.clone(),
             project,
+            resume_from_desk,
             interrupt: (operation == AgentOperation::Interrupt).then(|| {
                 Box::new(InterruptScope {
                     anchor: self.leader_anchor(),
@@ -634,6 +693,21 @@ impl App {
             .is_some_and(|confirm| matches!(confirm.kind, ConfirmationKind::Artifact(_)))
     }
 
+    pub(super) fn disarm_review_for_paste(&mut self) {
+        if let Some(confirm) = &mut self.quit_confirmation {
+            if matches!(
+                confirm.kind,
+                ConfirmationKind::Artifact(_) | ConfirmationKind::Writer(_)
+            ) {
+                confirm.disarmed.get_or_insert(ReviewDisarmed::Input);
+                confirm.clear_hits();
+                self.dirty = true;
+            } else {
+                confirm.pressed_accept = false;
+            }
+        }
+    }
+
     pub(super) fn refresh_confirmation(&mut self) {
         let Some(confirm) = &self.quit_confirmation else {
             return;
@@ -658,6 +732,7 @@ impl App {
             ConfirmationKind::Agent(plan) => {
                 self.agent_plan(plan.operation, false).as_ref() == Ok(plan)
             }
+            ConfirmationKind::Writer(plan) => plan.is_current(self),
             ConfirmationKind::Tree(job) => self.tree_job_is_current(job),
             ConfirmationKind::Artifact(plan) => self.unpublish_current(plan),
         };
@@ -725,6 +800,9 @@ impl App {
             ConfirmationKind::Quit(_) => self.quit = true,
             ConfirmationKind::Tree(job) => self.queue_tree(job),
             ConfirmationKind::Agent(plan) => self.queue_agent_plan(plan),
+            ConfirmationKind::Writer(plan) => {
+                self.queue(Work::Resume(plan));
+            }
             ConfirmationKind::Artifact(plan) => {
                 if self.queue(Work::ArtifactUnpublish(plan)) {
                     self.artifacts.fence_enter_after_unpublish = true;
@@ -774,6 +852,16 @@ impl App {
             );
             return false;
         }
+        if let Work::Resume(plan) = work
+            && (!self.drain_feed() || !plan.is_current(self))
+        {
+            self.clear_mutation_progress();
+            self.notice(
+                Severity::Warning,
+                "Resume target changed before dispatch. Nothing was sent.",
+            );
+            return false;
+        }
         if let Work::ArtifactUnpublish(plan) = work
             && (!self.drain_feed() || !self.unpublish_current(plan))
         {
@@ -793,6 +881,7 @@ impl App {
         let mut text = match &confirm.kind {
             ConfirmationKind::Quit(plan) => plan.lines(width),
             ConfirmationKind::Agent(plan) => plan.text.clone(),
+            ConfirmationKind::Writer(plan) => plan.review_lines(),
             ConfirmationKind::Tree(job) => job.review_lines(),
             ConfirmationKind::Artifact(plan) => plan.review_lines(width),
         };
@@ -804,7 +893,14 @@ impl App {
             } else {
                 "Review"
             };
-            text.push(Line::styled(reason.label(name), surface::CONSEQUENCE));
+            let message = if matches!(confirm.kind, ConfirmationKind::Writer(_))
+                && reason == ReviewDisarmed::State
+            {
+                "Writer review expired. Esc, then use Resume again.".into()
+            } else {
+                reason.label(name)
+            };
+            text.push(Line::styled(message, surface::CONSEQUENCE));
         } else if confirm.held_enter_hint {
             text.push(Line::styled(
                 "Release Enter, then press it again.",
@@ -836,6 +932,7 @@ impl App {
                 ("One agent · keep logs and workspace", 2)
             }
             ConfirmationKind::Agent(_) => ("Review held input", 2),
+            ConfirmationKind::Writer(_) => ("Writer recovery · one agent", 3),
             ConfirmationKind::Tree(_) => ("One branch · eligible agents only", 2),
             ConfirmationKind::Artifact(_) => ("One publication · cannot be undone", 5),
         };

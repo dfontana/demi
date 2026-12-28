@@ -28,6 +28,10 @@ impl Peer {
         let caps = result["capabilities"].as_array().unwrap();
         let owner = agent.is_none() && matches!(kind, "tui" | "cli");
         assert_eq!(
+            caps.contains(&json!(demi_protocol::daemon::WRITER_REVIEW_CAPABILITY)),
+            owner
+        );
+        assert_eq!(
             caps.contains(&json!(authority::AUTHORITY_CAPABILITY)),
             owner
         );
@@ -296,6 +300,78 @@ fn fill_capacity(d: &Daemon) {
         let mut blocker = record(AgentId(format!("blocker-{n}")));
         blocker.lifecycle = Lifecycle::Starting;
         d.reg.insert_agent(&blocker).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn writer_review_is_opt_in_and_only_for_targeted_owner_resume() {
+    use demi_protocol::daemon::{ResumeResult, WriterReview};
+    let (_tmp, d) = scratch_daemon();
+    let mut target = record("review".into());
+    target.lifecycle = Lifecycle::Interrupted { reason: None };
+    d.reg.insert_agent(&target).unwrap();
+    let id = &target.id;
+    let (handle, mut commands) = crate::agent::Handle::stub_live_writer();
+    install_handle(&d, id.clone(), handle);
+    let mut owner = Peer::new(&d, "tui", None).await;
+    let mut agent = Peer::new(&d, "cli", Some(id)).await;
+    let review = WriterReview {
+        launch: 5,
+        token: "opaque".into(),
+    };
+    let method = rpc_method::AGENTS_RESUME;
+    for confirm in [None, Some(&review)] {
+        let params =
+            json!({"id":id,"repair":true,"reviewWriter":true,"confirmWriterStopped":confirm});
+        agent.refusal(method, params.clone()).await;
+        let mut tree = params;
+        tree["requireEligible"] = json!(true);
+        owner.refusal(method, tree).await;
+    }
+    owner
+        .refusal(
+            method,
+            json!({"id":id,"repair":true,"confirmWriterStopped":review}),
+        )
+        .await;
+    assert!(commands.try_recv().is_err());
+    for opted_in in [false, true] {
+        owner
+            .write(
+                method,
+                json!({"id":id,"repair":true,"reviewWriter":opted_in}),
+            )
+            .await;
+        let Cmd::Rpc {
+            command, rejected, ..
+        } = tokio::time::timeout(std::time::Duration::from_secs(5), commands.recv())
+            .await
+            .expect("resume never reached the actor")
+            .unwrap()
+        else {
+            panic!("expected actor RPC")
+        };
+        drop(rejected);
+        let Cmd::Resume {
+            confirm: None,
+            repair: true,
+            reply,
+            ..
+        } = *command
+        else {
+            panic!("expected targeted resume")
+        };
+        let receipt = ResumeResult {
+            writer_review: Some(review.clone()),
+            ..Default::default()
+        };
+        reply.send(Ok(receipt.clone())).unwrap();
+        let response: RpcResponse = owner.read().await;
+        if opted_in {
+            assert_eq!(response.result, Some(json!(receipt)));
+        } else {
+            assert_eq!(response.error.unwrap().no_effect(), Some(NoEffect::Refused));
+        }
     }
 }
 

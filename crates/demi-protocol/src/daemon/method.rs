@@ -112,7 +112,7 @@ methods! {
     AGENTS_PARK_IDLE: "agents.parkIdle", IdParams => Empty;
     AGENTS_UNPARK: "agents.unpark", IdParams => UnparkResult;
     AGENTS_REMOVE: "agents.remove", RemoveParams => RemoveResult;
-    AGENTS_RESUME: "agents.resume", ResumeParams => Empty;
+    AGENTS_RESUME: "agents.resume", ResumeParams => ResumeResult;
     WORKSPACES_DIFF: "workspaces.diff", IdParams => String;
     WORKSPACES_UNLANDED_REVIEW_TARGET: "workspaces.unlandedReviewTarget", ReviewTargetParams => Option<ReviewTarget>;
     WORKSPACES_FORGET: "workspaces.forget", ForgetWorkspaceParams => ForgetWorkspaceResult;

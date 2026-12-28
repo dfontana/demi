@@ -16,7 +16,9 @@ use crate::worker::{
 use demi_protocol::agent::{Lifecycle, Role, RunStatus};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::control::{AgentControl, AgentControlResult, ModelsResult};
-use demi_protocol::daemon::{Disposition, InterruptResult, Notification, SendMode, StopMode};
+use demi_protocol::daemon::{
+    Disposition, InterruptResult, Notification, ResumeResult, SendMode, StopMode,
+};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId, WorkspaceId};
@@ -209,12 +211,9 @@ impl App {
                     name(id)
                 ),
             ),
-            Work::Resume { ids, .. } => (
+            Work::Resume(plan) => (
                 ProgressOwner::Pane,
-                match ids.as_slice() {
-                    [id] => format!("Resuming {}…", name(id)),
-                    _ => format!("Resuming {} agents…", ids.len()),
-                },
+                format!("Resuming {}…", name(plan.id())),
             ),
             Work::Compact { id, .. } => (ProgressOwner::Pane, format!("Compacting {}…", name(id))),
             Work::Configure { id, .. } => {
@@ -671,7 +670,7 @@ impl App {
             | Work::OpenPanel { id, .. }
             | Work::Hydrate { id, .. } => id,
             Work::Panel { call, .. } => &call.agent_id,
-            Work::Resume { ids, .. } if ids.len() == 1 => &ids[0],
+            Work::Resume(plan) => plan.id(),
             Work::Tree(job) => &job.root,
             Work::SetChatBlockSeen(params) => &params.id,
             Work::SetChatPresentation(params) => &params.id,
@@ -1358,7 +1357,7 @@ impl App {
     }
 
     pub(super) fn queue_lifecycle(&mut self, work: Work, status: String) {
-        let use_status = !matches!(&work, Work::Control { .. } | Work::Resume { .. });
+        let use_status = !matches!(&work, Work::Control { .. } | Work::Resume(_));
         if self.queue(work)
             && use_status
             && let Some(progress) = self.mutation_progress.as_mut()
@@ -2158,7 +2157,11 @@ impl App {
         // This channel has one producer and at most one admitted command.
         let previous_lane = std::mem::replace(&mut self.command_lane, CommandLane::Idle);
         self.dirty = true;
-        if let Some(epoch) = self.command_epoch.take() {
+        if let Some(epoch) = self.command_epoch.take()
+            // Resume can itself advance the conversation epoch. Its receipt
+            // names the original target; opening a review has its own check.
+            && !matches!(reply, Completion::Resumed(..))
+        {
             self.drain_feed();
             if !self.epoch_current(&epoch) {
                 // A typed refusal proves no effect. Report it without
@@ -2380,7 +2383,7 @@ impl App {
                 }
             }
             Completion::Removed { id, choice, result } => self.removed(&id, choice, result),
-            Completion::Resumed(results) => self.on_resumed(results),
+            Completion::Resumed(plan, result) => self.on_resumed(plan, result),
             Completion::Panel {
                 generation,
                 disconnect,
@@ -2650,86 +2653,54 @@ impl App {
         }
     }
 
-    fn on_resumed(&mut self, results: Vec<(AgentId, OperationResult<()>)>) {
+    fn on_resumed(
+        &mut self,
+        mut plan: Box<super::ResumePlan>,
+        result: OperationResult<ResumeResult>,
+    ) {
         self.clear_mutation_progress();
-        let succeeded = results.iter().filter(|(_, result)| result.is_ok()).count();
-        let mut failed = Vec::new();
-        let mut uncertain = Vec::new();
-        let mut not_attempted = false;
-        for (id, result) in &results {
-            let name = self.agent_name(id);
-            match result {
-                Ok(()) => {}
-                Err(OperationError::NotAttempted(error)) => {
-                    not_attempted = true;
-                    failed.push(format!("{name}: not attempted: {error}"));
-                }
-                Err(OperationError::Refused(error)) => failed.push(format!("{name}: {error}")),
-                Err(OperationError::Unconfirmed(error)) => {
-                    failed.push(format!("{name}: not confirmed"));
-                    uncertain.push((id.clone(), error.clone()));
-                }
-            }
-        }
-        let label = match (not_attempted, uncertain.is_empty()) {
-            (true, _) => "incomplete",
-            (false, true) => "refused",
-            (false, false) => "not confirmed or refused",
-        };
-        match results.as_slice() {
-            [(id, Ok(()))] => {
-                self.notice(Severity::Info, format!("Resumed {}", self.agent_name(id)))
-            }
-            [(id, Err(OperationError::NotAttempted(error)))] => {
-                self.notice(
-                    Severity::Error,
-                    format!("Resume {} not attempted: {error}", self.agent_name(id)),
-                );
-            }
-            [(id, Err(OperationError::Refused(error)))] => {
-                self.notice(
-                    Severity::Error,
-                    format!("Resume {} refused: {error}", self.agent_name(id)),
-                );
-            }
-            [(_, Err(OperationError::Unconfirmed(_)))] => {}
-            _ if failed.is_empty() => self.notice(
-                Severity::Info,
-                format!("Resumed all {} agents", results.len()),
-            ),
-            _ => {
-                let severity = if succeeded == 0 {
-                    Severity::Error
-                } else {
-                    Severity::Warning
-                };
-                self.notice(
-                    severity,
-                    format!(
-                        "Resumed {succeeded} of {} agents; {label}: {}",
-                        results.len(),
-                        failed.join("; ")
-                    ),
-                );
-            }
-        }
-        for (id, error) in uncertain {
-            let name = self.agent_name(&id);
-            let batch_detail = if results.len() > 1 {
-                format!(
-                    " Resumed {succeeded} of {} agents; {label}: {}.",
-                    results.len(),
-                    failed.join("; ")
+        match result {
+            Ok(ResumeResult {
+                writer_review: Some(review),
+                recovered_after_reboot: false,
+            }) if plan.writer_review.is_none()
+                && self.drain_feed()
+                && matches!(
+                    self.input_owner(),
+                    super::InputOwner::Desk | super::InputOwner::Pane
                 )
-            } else {
-                String::new()
-            };
-            self.recovery(
-                RecoveryOrigin::Mutation("resume", id),
-                Severity::Error,
-                format!("Resume {name} not confirmed{batch_detail}"),
-                format!("Resume {name} was not confirmed: {error}. Check this agent’s current lifecycle before retrying. Demi did not retry.{batch_detail}"),
-            );
+                && plan.is_current(self) =>
+            {
+                plan.writer_review = Some(review);
+                self.open_operation_review(super::ConfirmationKind::Writer(plan));
+            }
+            Ok(ResumeResult {
+                writer_review: Some(_),
+                ..
+            }) => self.notice(
+                Severity::Warning,
+                format!(
+                    "Writer review for {} not opened. Use Resume again to review.",
+                    plan.name()
+                ),
+            ),
+            Ok(receipt) => {
+                let name = plan.name();
+                let text = if plan.writer_review.is_some() {
+                    format!("Resume requested for {name} · old writer confirmed stopped")
+                } else if receipt.recovered_after_reboot {
+                    format!("Resume requested for {name} after reboot")
+                } else {
+                    format!("Resumed {name}")
+                };
+                self.notice(Severity::Info, text);
+            }
+            Err(error) => self.mutation_error(
+                "resume",
+                plan.id().clone(),
+                error,
+                "Check the agent’s current lifecycle before retrying.",
+            ),
         }
     }
 

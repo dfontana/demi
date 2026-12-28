@@ -19,6 +19,7 @@ pub enum Proof {
     NoSpawn,
     Reaped,
     GroupGone,
+    Rebooted,
     OwnerVerifiedStopped,
 }
 
@@ -28,8 +29,16 @@ impl Proof {
             Self::NoSpawn => "no-spawn",
             Self::Reaped => "reaped",
             Self::GroupGone => "group-gone",
+            Self::Rebooted => "rebooted",
             Self::OwnerVerifiedStopped => "owner-verified-stopped",
         }
+    }
+
+    fn valid_for(self, generation: &str) -> bool {
+        !matches!(
+            self,
+            Self::GroupGone | Self::Rebooted | Self::OwnerVerifiedStopped
+        ) || generation.starts_with("headless-")
     }
 }
 
@@ -196,14 +205,10 @@ pub fn proof(agent_dir: &Path, generation: &str) -> io::Result<Option<Proof>> {
         Proof::NoSpawn,
         Proof::Reaped,
         Proof::GroupGone,
+        Proof::Rebooted,
         Proof::OwnerVerifiedStopped,
     ] {
-        if matches!(kind, Proof::GroupGone | Proof::OwnerVerifiedStopped)
-            && !generation.starts_with("headless-")
-        {
-            continue;
-        }
-        if text == format!("{generation} {}\n", kind.as_str()) {
+        if kind.valid_for(generation) && text == format!("{generation} {}\n", kind.as_str()) {
             return Ok(Some(kind));
         }
     }
@@ -230,11 +235,18 @@ pub fn arm(lock: &File, agent_dir: &Path, generation: &str) -> io::Result<()> {
     )
 }
 
-/// Publish proof before releasing the lock. Only call when the writer is known
-/// never to have started, or has been cleaned up and reaped.
+/// Publish proof before releasing the lock. Only call when the exact writer
+/// never started, has been cleaned up and reaped, or cessation was established
+/// by targeted headless recovery.
 pub fn resolve(lock: &File, agent_dir: &Path, generation: &str, kind: Proof) -> io::Result<()> {
     validate_generation(generation)?;
     validate_lock(lock, agent_dir)?;
+    if !kind.valid_for(generation) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "writer proof kind is not valid for this generation",
+        ));
+    }
     if active_generation(agent_dir)?.as_deref() != Some(generation) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -320,6 +332,32 @@ mod tests {
         write_atomic(&proof_path(path, "headless-2"), b"headless-1 reaped\n").unwrap();
         assert_eq!(
             acquire(path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn reboot_proof_is_durable_and_only_valid_for_the_exact_headless_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let lock = acquire(path).unwrap();
+        arm(&lock, path, "headless-7").unwrap();
+        assert!(resolve(&lock, path, "headless-6", Proof::Rebooted).is_err());
+        resolve(&lock, path, "headless-7", Proof::Rebooted).unwrap();
+        assert_eq!(
+            fs::read_to_string(proof_path(path, "headless-7")).unwrap(),
+            "headless-7 rebooted\n"
+        );
+        assert!(resolve(&lock, path, "headless-7", Proof::OwnerVerifiedStopped).is_err());
+        // Re-read the on-disk evidence under the same lock. A concurrent
+        // fork in the test process can retain a dropped descriptor until exec.
+        check(&lock, path).unwrap();
+        assert_eq!(proof(path, "headless-7").unwrap(), Some(Proof::Rebooted));
+        arm(&lock, path, "attach-a").unwrap();
+        assert!(resolve(&lock, path, "attach-a", Proof::Rebooted).is_err());
+        write_atomic(&proof_path(path, "attach-a"), b"attach-a rebooted\n").unwrap();
+        assert_eq!(
+            proof(path, "attach-a").unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }

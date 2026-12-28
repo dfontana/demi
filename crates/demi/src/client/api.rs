@@ -14,8 +14,9 @@ use demi_protocol::control::{
 };
 use demi_protocol::daemon::{
     AgentDetail, DaemonStatus, DirectorCreateParams, Disposition, Empty, IdParams, InterruptParams,
-    InterruptResult, RequestsListParams, ResolveParams, RespondParams, SendMode, SendParams,
-    SpawnResult, StopMode, StopParams, SubscribeParams, method,
+    InterruptResult, RequestsListParams, ResolveParams, RespondParams, ResumeResult, SendMode,
+    SendParams, SpawnResult, StopMode, StopParams, SubscribeParams, WRITER_REVIEW_CAPABILITY,
+    WriterReview, method,
 };
 use demi_protocol::history::{
     RemoveParams, RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptParams,
@@ -141,12 +142,30 @@ impl Client {
         self.by_id(method::AGENTS_DEQUEUE, id, "decode dequeue")
     }
 
-    pub(crate) fn resume(&mut self, id: &AgentId, repair: bool) -> CallResult<Empty> {
+    pub(crate) fn resume(
+        &mut self,
+        id: &AgentId,
+        repair: bool,
+        confirm_writer_stopped: Option<WriterReview>,
+    ) -> CallResult<ResumeResult> {
+        if confirm_writer_stopped.is_some() && !repair {
+            return Err(CallError::not_attempted(
+                "writer confirmation requires a targeted repair Resume",
+            ));
+        }
+        if confirm_writer_stopped.is_some() && !self.has_capability(WRITER_REVIEW_CAPABILITY) {
+            return Err(CallError::not_attempted(format!(
+                "daemon does not advertise {WRITER_REVIEW_CAPABILITY}; refusing writer-stopped confirmation"
+            )));
+        }
+        let review_writer = repair && self.has_capability(WRITER_REVIEW_CAPABILITY);
         self.request(
             method::AGENTS_RESUME,
             &demi_protocol::daemon::ResumeParams {
                 id: id.clone(),
                 repair,
+                review_writer,
+                confirm_writer_stopped,
             },
             "decode resume",
         )
@@ -525,6 +544,87 @@ mod tests {
             request["params"]["authority"],
             json!({"leadId":"lead-1", "revision":12})
         );
+    }
+
+    #[test]
+    fn resume_review_round_trip_keeps_the_exact_writer_confirmation() {
+        let (client_socket, mut server_socket) = UnixStream::pair().unwrap();
+        let server_reader = server_socket.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            let mut reader = BufReader::new(server_reader);
+            let mut requests = Vec::new();
+            for result in [
+                json!({"writerReview":{"launch":7, "token":"opaque-review-token"}}),
+                json!({}),
+            ] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let reply = json!({
+                    "jsonrpc":"2.0", "id":request["id"], "result":result
+                });
+                server_socket
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        let mut client = Client::from_stream(client_socket, super::super::RpcTimeouts::default());
+        client.capabilities.push(WRITER_REVIEW_CAPABILITY.into());
+
+        let review = client
+            .resume(&AgentId::from("worker-1"), true, None)
+            .unwrap()
+            .writer_review
+            .unwrap();
+        assert_eq!(review.launch, 7);
+        assert_eq!(review.token, "opaque-review-token");
+        let result = client
+            .resume(&AgentId::from("worker-1"), true, Some(review.clone()))
+            .unwrap();
+        assert!(result.writer_review.is_none());
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], method::AGENTS_RESUME);
+        assert_eq!(requests[0]["params"]["id"], "worker-1");
+        assert_eq!(requests[0]["params"]["repair"], true);
+        assert_eq!(requests[0]["params"]["reviewWriter"], true);
+        assert!(requests[0]["params"].get("confirmWriterStopped").is_none());
+        assert_eq!(requests[1]["method"], method::AGENTS_RESUME);
+        assert_eq!(requests[1]["params"]["reviewWriter"], true);
+        assert_eq!(
+            requests[1]["params"]["confirmWriterStopped"],
+            json!({"launch":7, "token":"opaque-review-token"})
+        );
+    }
+
+    #[test]
+    fn legacy_daemon_keeps_normal_resume_but_never_accepts_writer_confirmation() {
+        let (mut client, server) = fake_client(Ok(json!({})), false);
+        client
+            .resume(&AgentId::from("worker-1"), true, None)
+            .unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["method"], method::AGENTS_RESUME);
+        assert_eq!(request["params"], json!({"id":"worker-1", "repair":true}));
+
+        let (client_socket, server_socket) = UnixStream::pair().unwrap();
+        let mut client = Client::from_stream(client_socket, super::super::RpcTimeouts::default());
+        let error = client
+            .resume(
+                &AgentId::from("worker-1"),
+                true,
+                Some(WriterReview {
+                    launch: 7,
+                    token: "opaque-review-token".into(),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(client.next, 0, "confirmation must be refused before RPC");
+        assert!(error.to_string().contains(WRITER_REVIEW_CAPABILITY));
+        drop(server_socket);
     }
 
     #[test]

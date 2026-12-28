@@ -348,6 +348,33 @@ pub struct ResumeParams {
     /// Opt-in from a targeted owner CLI/TUI action, never resume-all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repair: bool,
+    /// Caller can display a review instead of treating every receipt as a launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_writer: bool,
+    /// Explicit owner decision for the exact writer returned by a previous review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_writer_stopped: Option<WriterReview>,
+}
+
+/// Only owner clients can request or submit an exact prior-boot review.
+pub const WRITER_REVIEW_CAPABILITY: &str = "writerReview.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WriterReview {
+    pub launch: u32,
+    /// Opaque correlation value, not authority to resume.
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeResult {
+    /// No writer has been launched or repaired when a review is returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_review: Option<WriterReview>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered_after_reboot: bool,
 }
 
 /// Owner-only opt-in on the existing resume, interrupt and compact RPCs.

@@ -1067,6 +1067,13 @@ impl App {
                     | A::Repository
             );
         }
+        if self.key_desk_is_open() && matches!(action, A::Open(LeaderMenu::Agent) | A::Agent(_)) {
+            return self.desk_resume_target().is_some()
+                && matches!(
+                    action,
+                    A::Open(LeaderMenu::Agent) | A::Agent(super::help::AgentAction::Resume)
+                );
+        }
         // A read-only discussion can sit behind a different project's
         // Overview. Route the visible page's commands to its own exact lead.
         if self.topic_read_only()
@@ -1120,6 +1127,9 @@ impl App {
             && !self.link.snapshot_inflight
             && (!self.authoritative_snapshot_received || self.link.state == super::Link::Up);
         match action {
+            A::Open(LeaderMenu::Agent) if self.key_desk_is_open() => {
+                self.desk_resume_target().is_some()
+            }
             A::Open(LeaderMenu::Agent | LeaderMenu::Tree) | A::Latest => addressed,
             A::Board => self.key_board_target().is_some(),
             A::Open(LeaderMenu::Project) => {
@@ -1153,6 +1163,12 @@ impl App {
                 self.key_integrated_action_available(action)
             }
             A::Artifacts | A::Review => self.key_project_reader_available(action),
+            A::Agent(super::help::AgentAction::Resume) if self.key_desk_is_open() => {
+                current
+                    && self
+                        .agent_plan(super::operations::AgentOperation::Resume, false)
+                        .is_ok()
+            }
             A::Agent(operation) => {
                 addressed && current && self.key_agent_action_available(operation)
             }

@@ -85,6 +85,17 @@ fn invalid_attach_command_payload_still_notifies_end_with_the_saved_lease() {
 type Step = (&'static str, Value, Result<Value, &'static str>);
 
 fn script(world: &World, args: &[&str], steps: Vec<Step>, identity: bool) -> Output {
+    script_with_capabilities(world, args, steps, identity, &["boards.v1"])
+}
+
+fn script_with_capabilities(
+    world: &World,
+    args: &[&str],
+    steps: Vec<Step>,
+    identity: bool,
+    capabilities: &[&str],
+) -> Output {
+    let capabilities = json!(capabilities);
     std::fs::create_dir_all(world.runtime()).unwrap();
     let socket = world.runtime().join("demid.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -117,7 +128,7 @@ fn script(world: &World, args: &[&str], steps: Vec<Step>, identity: bool) -> Out
             "{}",
             json!({"jsonrpc":"2.0", "id":hello["id"], "result":{
                 "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION,
-                "capabilities":["boards.v1"],
+                "capabilities":capabilities,
                 "notificationSettings":{"desktop":true,"bell":true}
             }})
         )
@@ -282,6 +293,55 @@ fn remove_binds_aliases_once_and_removes_the_joiner_before_the_creator() {
         false,
     );
     assert_eq!(stdout(&out), "review: removed\nlead: removed\n");
+}
+
+#[test]
+fn cli_writer_confirmation_requires_capability_before_any_mutation() {
+    let world = World::socket_only();
+    let out = script_with_capabilities(
+        &world,
+        &["agent", "resume", "one", "--confirm-writer-stopped"],
+        vec![],
+        false,
+        &[],
+    );
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let reason = String::from_utf8(out.stderr).unwrap();
+    assert!(reason.contains("writerReview.v1"), "{reason}");
+}
+
+#[test]
+fn cli_echoes_the_exact_review_and_reports_queued_not_resumed() {
+    let world = World::socket_only();
+    let review = json!({"launch":1,"token":"opaque from daemon"});
+    let out = script_with_capabilities(
+        &world,
+        &["agent", "resume", "one", "--confirm-writer-stopped"],
+        vec![
+            resolved("one", row("one", "AAA", "interrupted")),
+            (
+                "agents.resume",
+                json!({"id":"AAA","repair":true,"reviewWriter":true}),
+                Ok(json!({"writerReview":review})),
+            ),
+            (
+                "agents.resume",
+                json!({"id":"AAA","repair":true,"reviewWriter":true,"confirmWriterStopped":review}),
+                Ok(json!({"recoveredAfterReboot":true})),
+            ),
+            (
+                "agents.get",
+                json!({"id":"AAA"}),
+                Ok(json!({"row":row("one", "AAA", "queued"),"requests":[]})),
+            ),
+        ],
+        false,
+        &[demi_protocol::daemon::WRITER_REVIEW_CAPABILITY],
+    );
+    assert_eq!(
+        stdout(&out),
+        "one: queued after reboot (previous writer verified stopped)\n"
+    );
 }
 
 #[test]

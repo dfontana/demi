@@ -3,7 +3,7 @@ use super::*;
 use demi_protocol::{
     agent::Lifecycle,
     control::{AgentControl, AgentControlResult, ConfigureResult},
-    daemon::{Disposition, InterruptResult, SpawnResult, StopMode},
+    daemon::{Disposition, InterruptResult, ResumeResult, SpawnResult, StopMode, WriterReview},
     event::AgentEvent,
     history::TranscriptPage,
     interaction::InteractionResponse,
@@ -225,12 +225,17 @@ impl Host for FakeHost {
             StopMode::Kill => Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
         })
     }
-    fn resume(&mut self, id: &AgentId, _repair: bool) -> OperationResult<()> {
+    fn resume(
+        &mut self,
+        id: &AgentId,
+        _repair: bool,
+        _confirm: Option<WriterReview>,
+    ) -> OperationResult<ResumeResult> {
         self.events.send("resume").unwrap();
         if id.0 == "agent-b" {
             Err(OperationError::Refused("the agent is running".into()))
         } else {
-            Ok(())
+            Ok(ResumeResult::default())
         }
     }
     fn remove(

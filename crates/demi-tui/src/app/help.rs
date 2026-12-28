@@ -287,10 +287,12 @@ impl App {
             LeaderMenu::Agent => " · one agent".len(),
             _ => "To ".len(),
         };
-        let name = self
-            .selected
-            .as_ref()
-            .map(|id| self.key_agent_label(id, width.saturating_sub(reserve)));
+        let target = if menu == LeaderMenu::Agent && self.key_desk_is_open() {
+            self.desk_resume_target().map(|row| &row.id)
+        } else {
+            self.selected.as_ref()
+        };
+        let name = target.map(|id| self.key_agent_label(id, width.saturating_sub(reserve)));
         if self.focus == Focus::Inbox {
             return "Inbox".into();
         }
@@ -504,6 +506,7 @@ impl App {
                     |id| format!("{} · {}", binding.label, self.agent_label(&id, 20)),
                 )
             }
+            A::Agent(AgentAction::Resume) if self.key_desk_is_open() => "Resume director".into(),
             A::Agent(AgentAction::Attach)
                 if self.selected.as_ref().is_some_and(|id| {
                     self.agents

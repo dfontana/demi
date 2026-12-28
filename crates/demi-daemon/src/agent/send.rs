@@ -2,12 +2,13 @@ use super::control::PendingControl;
 use super::launch::LaunchPrompts;
 use crate::admission::{LaunchIntent, Prompt};
 use crate::daemon::RESUME_MESSAGE;
+use crate::recovery::ResumeError;
 use crate::registry::AgentRecord;
 use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
 use demi_protocol::agent::{Lifecycle, RunStatus, StopReason};
 use demi_protocol::control::{CommandAction, CommandSource};
-use demi_protocol::daemon::{Disposition, InterruptResult, SendMode};
+use demi_protocol::daemon::{Disposition, InterruptResult, ResumeResult, SendMode, WriterReview};
 use demi_protocol::meta::Origin;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
@@ -896,19 +897,47 @@ impl Actor {
     }
 
     /// Guarded Tree Resume still checks its target on the receipt path.
-    pub(super) async fn resume(&mut self, owner: bool, repair: bool) -> Result<()> {
+    pub(super) async fn resume(
+        &mut self,
+        owner: bool,
+        repair: bool,
+        confirm: Option<&WriterReview>,
+    ) -> std::result::Result<ResumeResult, ResumeError> {
         let rec = self
             .resume_target(owner)
-            .map_err(|error| error.to_string())?;
-        self.resume_admitted(&rec, repair).await
+            .map_err(|error| ResumeError::Refused(error.to_string()))?;
+        self.resume_admitted(&rec, repair, confirm).await
     }
 
     /// Relaunches a stopped agent. An agent cut off mid-turn gets the resume
     /// message; nothing is replayed.
-    pub(super) async fn resume_admitted(&mut self, rec: &AgentRecord, repair: bool) -> Result<()> {
-        if repair && matches!(rec.lifecycle, Lifecycle::Interrupted { .. }) {
-            crate::recovery::targeted(&self.d, rec, self.launch)?;
+    pub(super) async fn resume_admitted(
+        &mut self,
+        rec: &AgentRecord,
+        repair: bool,
+        confirm: Option<&WriterReview>,
+    ) -> std::result::Result<ResumeResult, ResumeError> {
+        let receipt = if repair && matches!(rec.lifecycle, Lifecycle::Interrupted { .. }) {
+            crate::recovery::targeted(&self.d, rec, self.launch, confirm)?
+        } else if confirm.is_some() {
+            return Err(ResumeError::Refused(
+                "writer review expired; use Resume again".into(),
+            ));
+        } else {
+            Default::default()
+        };
+        if receipt.writer_review.is_some() {
+            return Ok(receipt);
         }
+        // Writer proof may already be durable. Never claim no effect for
+        // a failure beyond this point, even if no new process was started.
+        self.relaunch_for_resume(rec)
+            .await
+            .map_err(ResumeError::Unconfirmed)?;
+        Ok(receipt)
+    }
+
+    async fn relaunch_for_resume(&mut self, rec: &AgentRecord) -> Result<()> {
         if crate::panel::fenced(&self.d, &self.id)? {
             return Err("panel job lacks settlement or exact writer proof".into());
         }

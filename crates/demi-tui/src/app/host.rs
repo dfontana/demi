@@ -22,8 +22,8 @@ use demi_protocol::control::{
 };
 use demi_protocol::conversation::{FreshParams, FreshResult};
 use demi_protocol::daemon::{
-    DirectorRepo, Disposition, InterruptResult, Notification, NotificationSettings, SendMode,
-    SpawnResult, StopMode,
+    DirectorRepo, Disposition, InterruptResult, Notification, NotificationSettings, ResumeResult,
+    SendMode, SpawnResult, StopMode, WriterReview,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -320,7 +320,12 @@ pub trait Host {
         mode: StopMode,
         conversation_generation: u32,
     ) -> OperationResult<Lifecycle>;
-    fn resume(&mut self, id: &AgentId, repair: bool) -> OperationResult<()>;
+    fn resume(
+        &mut self,
+        id: &AgentId,
+        repair: bool,
+        confirm: Option<WriterReview>,
+    ) -> OperationResult<ResumeResult>;
     /// `agents.remove`: demid enforces every removal rule.
     fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace)
     -> OperationResult<RemoveResult>;

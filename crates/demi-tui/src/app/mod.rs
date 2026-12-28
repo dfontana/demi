@@ -48,6 +48,7 @@ pub use host::{
     OperationError, OperationResult, PreparedAction, ReceiptTransport, ReviewNotes, Snapshot,
     Subscription, TreeOperation, TreeReceipt,
 };
+pub(crate) use operations::ResumePlan;
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
 pub(crate) use tree_ops::TreeJob;
@@ -1082,6 +1083,7 @@ fn selection_endpoint(rect: Rect, rows: usize, x: u16, y: u16) -> (usize, usize)
 enum ConfirmationKind {
     Quit(Box<operations::ExitPlan>),
     Agent(operations::AgentPlan),
+    Writer(Box<ResumePlan>),
     Tree(tree_ops::TreeJob),
     Artifact(Box<artifacts::UnpublishPlan>),
 }
