@@ -1222,6 +1222,67 @@ mod tests {
     }
 
     #[test]
+    fn moved_selection_still_requires_the_exact_new_edition_node_and_browser_range() {
+        let (_tmp, _root, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let publish = |body: &str| {
+            let bundle = crate::artifacts::preview::prepare(
+                "review.md",
+                vec![("review.md".into(), body.as_bytes().to_vec())],
+            )
+            .unwrap();
+            store
+                .publish(&creator, "report", "Review", bundle)
+                .unwrap()
+                .0
+                .id
+        };
+        let id = publish("🌱 abc abc");
+        let first = store.review(&id, |_| true).unwrap().unwrap();
+        assert_eq!(id, publish("🌱 abc xyz\n\n🌱 abc abc"));
+        let second = store.review(&id, |_| true).unwrap().unwrap();
+        assert_eq!(first.notebook, second.notebook);
+        assert_eq!((first.edition, second.edition), (1, 2));
+
+        let submit = |edition, anchor: &serde_json::Value| {
+            let body = serde_json::json!({"notes": [{
+                "number": 4, "anchor": anchor, "request": "Clarify the second abc."
+            }]});
+            store
+                .submit_feedback(
+                    &id,
+                    edition,
+                    body.to_string().as_bytes(),
+                    FeedbackRequest::Submit,
+                )
+                .unwrap()
+        };
+        let current = serde_json::json!({
+            "page":"review.md", "edition":"2", "node":2, "kind":"selection",
+            "label":"Selection in Paragraph 2", "source":"rendered",
+            "context":"🌱 abc abc", "quote":"abc", "start":7, "end":10
+        });
+        assert!(submit(1, &current).is_none());
+        for (key, value) in [
+            ("edition", "1".into()),
+            ("node", 1.into()),
+            ("start", 6.into()),
+            ("page", "other.md".into()),
+            ("context", "🌱 abc xyz".into()),
+            ("proof", "local only".into()),
+        ] {
+            let mut wrong = current.clone();
+            wrong[key] = value;
+            assert!(submit(2, &wrong).is_none(), "{key}");
+        }
+        let accepted = submit(2, &current).unwrap();
+        assert_eq!(accepted.prompt.unwrap().0, creator);
+        let duplicate = submit(2, &current).unwrap();
+        assert_eq!(duplicate.receipt, accepted.receipt);
+        assert!(duplicate.prompt.is_none());
+    }
+
+    #[test]
     fn legacy_held_feedback_can_only_be_claimed_for_current_edition() {
         let (_tmp, root, store) = fixture();
         let creator = AgentId::from(OWNER);

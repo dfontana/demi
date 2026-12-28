@@ -631,6 +631,58 @@ mod tests {
     }
 
     #[test]
+    fn carry_evidence_covers_the_prepared_target_but_not_its_siblings_or_number() {
+        for (page, first, second) in [
+            (
+                "review.md",
+                "# Scope\n\nOther\n\nKeep *this*.\n",
+                "# Scope\n\nNew\n\nChanged\n\nKeep *this*.\n",
+            ),
+            (
+                "review.html",
+                "<section><h1>Scope</h1><p>Other</p><p>Keep <em>this</em>.</p></section>",
+                "<section><h1>Scope</h1><p>New</p><p>Changed</p><p>Keep <em>this</em>.</p></section>",
+            ),
+        ] {
+            let before = targets(&publish(page, &[(page, first)]));
+            let after = targets(&publish(page, &[(page, second)]));
+            let old = before.last().unwrap();
+            let new = after.last().unwrap();
+            assert_eq!(old["text"], "Keep this.");
+            assert_ne!(old["id"], new["id"]);
+            assert_eq!(old["shape"].as_str().unwrap().len(), 43);
+            assert_eq!(old["shape"], new["shape"]);
+            // A comment on the section itself is a different case.
+            assert_eq!(before[0]["text"], after[0]["text"]);
+            assert_ne!(before[0]["shape"], after[0]["shape"]);
+        }
+
+        let shape = |body: &str| {
+            let rows = targets(&publish("page.html", &[("page.html", body)]));
+            let last = rows.last().unwrap();
+            assert_eq!(last["text"], "Keep this.");
+            last["shape"].clone()
+        };
+        let original = shape(r##"<h2>Scope</h2><p><a href="#a">Keep this.</a></p>"##);
+        for changed in [
+            r##"<h2>Scope</h2><p><a href="#b">Keep this.</a></p>"##,
+            r##"<h2>Scope</h2><p><a href="#a">Keep <em>this</em>.</a></p>"##,
+            r##"<h2>Other</h2><p><a href="#a">Keep this.</a></p>"##,
+            r##"<h2>Scope</h2><p style="display:none"><a href="#a">Keep this.</a></p>"##,
+        ] {
+            assert_ne!(original, shape(changed), "{changed}");
+        }
+    }
+
+    #[test]
+    fn carry_evidence_yields_to_the_existing_comment_index_budget() {
+        let source = format!("<p>{}</p>", "x".repeat(150)).repeat(950);
+        let rows = targets(&publish("report.html", &[("report.html", &source)]));
+        assert_eq!(rows.len(), 950);
+        assert!(rows.iter().all(|row| row.get("shape").is_none()));
+    }
+
+    #[test]
     fn markdown_review_sections_close_at_peers_and_higher_headings() {
         let bundle = publish(
             "report.md",

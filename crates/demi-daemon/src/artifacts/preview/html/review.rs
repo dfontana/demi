@@ -3,8 +3,10 @@
 //! over budget is unavailable as a whole; it cannot silently omit records.
 use std::{cell::RefCell, collections::HashMap, fmt::Write};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use html5ever::{QualName, local_name, ns};
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{Handle, Node, NodeOrText, Tree, TreeSink, attr};
@@ -136,7 +138,71 @@ pub(super) fn build(
         table: Table::new(),
     };
     builder.visit(body, None, &mut None, false, 0)?;
-    Some((builder.markers, builder.table.finish()))
+    // Evidence is optional: a full index must not lose comment mode because
+    // the additional fingerprints would take it over the existing budget.
+    let index = builder.table.finish();
+    let index = with_shapes(tree, body, &builder.markers, &index).unwrap_or(index);
+    Some((builder.markers, index))
+}
+
+// Fingerprint the prepared subtree, not just its flattened quote (a section, for
+// example, quotes only its heading). Include the path of enclosing elements
+// and heading/figure context, but never sibling content, IDs we assigned,
+// or ordinals. The shell still checks the exact quote and uniqueness itself.
+fn with_shapes(
+    tree: &[Node],
+    body: usize,
+    markers: &HashMap<usize, usize>,
+    index: &str,
+) -> Option<String> {
+    fn visit(
+        tree: &[Node],
+        node: usize,
+        markers: &HashMap<usize, usize>,
+        records: &mut [Value],
+        parent: &[u8; 32],
+        depth: usize,
+    ) -> Option<[u8; 32]> {
+        if depth > 128 {
+            return None;
+        }
+        let n = &tree[node];
+        if let Some(text) = &n.text {
+            return Some(
+                Sha256::new()
+                    .chain_update(b"text")
+                    .chain_update(text.as_bytes())
+                    .finalize()
+                    .into(),
+            );
+        }
+        let attrs: Vec<(&str, &str)> = n
+            .attrs
+            .iter()
+            .map(|a| (a.name.local.as_ref(), a.value.as_ref()))
+            .collect();
+        let record = markers.get(&node).map(|id| &records[id - 1]);
+        let context = record.map(|r| (&r["heading"], &r["digest"]));
+        let mut path = Sha256::new();
+        path.update(parent);
+        path.update(serde_json::to_vec(&(tag(tree, node), attrs, context)).ok()?);
+        let path = path.finalize().into();
+        let mut content = Sha256::new().chain_update(b"element");
+        content.update(path);
+        for child in children(tree, node) {
+            content.update(visit(tree, child, markers, records, &path, depth + 1)?);
+        }
+        let shape: [u8; 32] = content.finalize().into();
+        if let Some(id) = markers.get(&node) {
+            records[id - 1]["shape"] = URL_SAFE_NO_PAD.encode(shape).into();
+        }
+        Some(shape)
+    }
+
+    let mut records: Vec<Value> = serde_json::from_str(index).ok()?;
+    visit(tree, body, markers, &mut records, &[0; 32], 0)?;
+    let extended = serde_json::to_string(&records).ok()?;
+    (extended.len() <= MAX_INDEX_BYTES).then_some(extended)
 }
 
 struct Index<'a> {

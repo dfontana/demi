@@ -11,18 +11,22 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const [chrome, directory, phase, readHref, adapterPort, expectedCreator] = process.argv.slice(2);
 const downstream = new URL(readHref);
 assert.match(downstream.href, /^http:\/\/127\.0\.0\.1:\d+\/r\/[A-Za-z0-9_-]{32}\/$/);
-assert(['desktop', 'current-phone', 'phone', 'native', 'markdown', 'feedback-held', 'feedback-retry'].includes(phase));
-const feedbackRoute = phase === 'feedback-held' ? `/feedback/${downstream.pathname.split('/')[2]}/1` :
-  phase === 'feedback-retry' ? `/feedback/${downstream.pathname.split('/')[2]}/1/retry` : null;
-const shellTitle = phase === 'markdown' ? 'Large Markdown review' :
+const reloadEntry = { 'reload-md': 'review.md', 'reload-html': 'review.html' }[phase];
+assert(reloadEntry || ['desktop', 'current-phone', 'phone', 'native', 'markdown', 'feedback-held', 'feedback-retry'].includes(phase));
+const bearer = downstream.pathname.split('/')[2];
+const feedbackPath = `/feedback/${bearer}`;
+const feedbackRoute = phase === 'feedback-held' ? `${feedbackPath}/1` :
+  phase === 'feedback-retry' ? `${feedbackPath}/1/retry` : null;
+const feedbackRoutes = reloadEntry ? [`${feedbackPath}/1`, `${feedbackPath}/2`] : [feedbackRoute];
+const shellTitle = phase === 'markdown' ? 'Large Markdown review' : reloadEntry ? 'Reload review' :
   phase.startsWith('feedback-') ? 'Browser feedback review' : 'Deployment review';
 const currentPhone = phase === 'current-phone';
 const phone = currentPhone || phase === 'phone', secure = phase === 'native';
 const hostname = secure ? downstream.hostname : 'review.example.test';
-const bearer = downstream.pathname.split('/')[2];
 const read = new URL(downstream);
 const requestProblems = [];
 const feedbackRequests = [];
+const feedbackBodies = [];
 const failedStylesheets = new Set();
 let blocked = [];
 let stylesheetGate;
@@ -35,7 +39,7 @@ let checkpoint = 'browser launch';
 async function originAdapter(req, res) {
   const readRequest = req.method === 'GET' &&
     new RegExp(`^/(?:r|a|b|v)/${bearer}/[A-Za-z0-9/_.-]*$`).test(req.url);
-  const feedbackRequest = feedbackRoute && req.method === 'POST' && req.url === feedbackRoute;
+  const feedbackRequest = req.method === 'POST' && feedbackRoutes.includes(req.url);
   if (req.headers.host !== read.host || (!readRequest && !feedbackRequest)) {
     res.writeHead(404).end();
     return;
@@ -147,11 +151,14 @@ function connect(child) {
       clicks.set(token, { trusted, matched, hit });
     } else if (method === 'Network.requestWillBeSent') {
       const { url, method } = params.request;
-      const expectedFeedbackPost = method === 'POST' && feedbackRoute && new URL(url).pathname === feedbackRoute;
+      const expectedFeedbackPost = method === 'POST' && feedbackRoutes.includes(new URL(url).pathname);
       if (!url.startsWith(read.origin + '/') || (method !== 'GET' && !expectedFeedbackPost)) {
         requestProblems.push(`${method} ${url}`);
       }
-      if (expectedFeedbackPost) feedbackRequests.push(url);
+      if (expectedFeedbackPost) {
+        feedbackRequests.push(url);
+        feedbackBodies.push(params.request.postData);
+      }
       if (blocked.includes(url)) stylesheetRequests.add(key(sessionId, params.requestId));
     } else if (method === 'Network.loadingFailed' && params.blockedReason === 'inspector' &&
       stylesheetRequests.has(key(sessionId, params.requestId))) {
@@ -191,7 +198,7 @@ async function exercise(cdp) {
   await call('Target.setAutoAttach', autoAttach);
   await call('Runtime.enable');
   await call('Runtime.addBinding', { name: '__demiItClick' });
-  await call('Network.enable');
+  await call('Network.enable', { maxPostDataSize: 64 * 1024 });
   const { frameTree: { frame: { id: rootFrame } } } = await call('Page.getFrameTree');
   const viewport = width => call('Emulation.setDeviceMetricsOverride', {
     width, height: phone ? 844 : 900, deviceScaleFactor: 1, mobile: phone,
@@ -648,6 +655,182 @@ async function exercise(cdp) {
     });
   }
 
+  if (reloadEntry) {
+    const context = '🧪 same snippet or same snippet?';
+    const quote = 'same snippet', offset = '🧪 same snippet or '.length;
+    const whole = 'Keep this whole block.', ambiguous = 'This exact block is ambiguous.';
+    const beforeEdit = 'The threshold was ten.', afterEdit = 'The threshold is twenty.';
+    const heldQuote = 'A previously submitted block.';
+    const requests = ['Previously held.', 'Clarify the second snippet.', 'Check the whole block.',
+      'Keep this ambiguous comment.', 'Keep this edited comment.'];
+    const paragraph = n => `p[data-demi-node]:nth-of-type(${n})`;
+    const metaEdition = () => shell(`JSON.parse(document.querySelector('#review-data')?.value ?? '{}').edition`);
+    const post = n => `${read.origin}${feedbackPath}/${n}`;
+    const snapshot = async () => {
+      const records = await readNotebook();
+      assert.equal(records.length, 1);
+      return records[0].notes;
+    };
+    const startMode = async (edition, n) => {
+      await clickControl(mode, 'Comment mode');
+      await until(`bound rendition of ${reloadEntry}, edition ${edition}`, inFrame('/v/',
+        `location.pathname === '/v/${bearer}/${edition}/${reloadEntry}' &&
+         document.querySelector('${paragraph(n)}')?.tabIndex === 0`));
+    };
+    async function pickBlock(n) {
+      const selector = paragraph(n), point = await framePoint(center(selector));
+      await activate(point);
+      await until(`whole paragraph ${n} chosen`, inFrame('/v/',
+        `getComputedStyle(document.querySelector('${selector}')).outlineStyle === 'solid'`));
+      await activate(point);
+    }
+    async function save(quoted, request) {
+      await anchored(quoted);
+      await replaceField(editor, request);
+      await click('Save');
+      await closed();
+    }
+    const paragraphNodes = () => inFrame('/v/', `[...document.querySelectorAll('p[data-demi-node]')]
+      .map(p => Number(p.dataset.demiNode))`)();
+    const anchor = (edition, nodes, n, text, selection = false) => ({
+      page: reloadEntry, edition, node: nodes[n - 1], kind: selection ? 'selection' : 'paragraph',
+      label: `${selection ? 'Selection in ' : ''}Threshold review › Paragraph ${n}`,
+      quote: text, source: 'rendered', ...(selection && { context, start: offset, end: offset + quote.length }),
+    });
+    const wire = (number, anchor) => ({ number, anchor, request: requests[number - 1] });
+
+    assert.equal(await metaEdition(), '1');
+    await startMode(1, 1);
+    const firstNodes = await paragraphNodes();
+    await pickBlock(1);
+    await save(heldQuote, requests[0]);
+    await click('Comments');
+    await notes(requests.slice(0, 1));
+    assert.deepEqual(feedbackRequests, []);
+    await click('Send to creating agent');
+    await waitText('Delivery held. Check Demi before retrying.');
+    assert.deepEqual(feedbackRequests, [post(1)]);
+    assert.deepEqual(JSON.parse(feedbackBodies[0]), { notes: [wire(1, anchor('1', firstNodes, 1, heldQuote))] });
+    await key('Escape', 27);
+    await closed();
+
+    // Paragraph 2 also contains the repeated snippet at the same offsets,
+    // but its full context differs. Drag the second occurrence in paragraph 3.
+    await dragWord(paragraph(3), offset, offset + quote.length, quote);
+    await save(quote, requests[1]);
+    for (const [n, text] of [[4, whole], [5, ambiguous], [6, beforeEdit]]) {
+      await pickBlock(n);
+      await save(text, requests[n - 2]);
+    }
+    const before = await snapshot();
+    assert.deepEqual(before.map(n => n.request), requests);
+    assert.equal(before[0].submitted.status, 'held');
+    assert.deepEqual(before.slice(1).map(n => n.anchor), [anchor('1', firstNodes, 3, quote, true),
+      anchor('1', firstNodes, 4, whole), anchor('1', firstNodes, 5, ambiguous), anchor('1', firstNodes, 6, beforeEdit)]);
+    assert.deepEqual(feedbackRequests, [post(1)], 'saving never submits comments');
+
+    // Rust commits edition 2 through the real fake-publisher bridge while
+    // this tab is still on edition 1.
+    checkpoint = 'committing fixture replacement';
+    console.log('ready to republish');
+    let reply = '';
+    for await (const chunk of process.stdin) reply += chunk;
+    assert.equal(reply, 'reload\n');
+    assert.equal(await metaEdition(), '1', 'the open document must not silently switch editions');
+    const expectedPosts = [post(1)];
+    if (phase === 'reload-html') {
+      // Discover the replacement by trying Send from the old edition.
+      await click('Comments');
+      await notes(requests);
+      await click('Send to creating agent');
+      await waitText('Save or copy drafts before reloading.');
+      assert(!await shell(`Boolean(${control('Send to creating agent')})`));
+      assert.deepEqual(await snapshot(), before, 'refused send must release only its own pending intent');
+      expectedPosts.push(post(1));
+      assert.deepEqual(feedbackRequests, expectedPosts);
+
+      // The same link opens in a second tab while an edit is still in the
+      // first. Its newer notebook must win; recover the edit without closing.
+      const draft = 'Still typing on the old edition.';
+      await clickEdit(2);
+      await replaceField(editor, draft);
+      const other = await send('Target.createTarget', {url: 'about:blank', background: true});
+      const tab = await send('Target.attachToTarget', {...other, flatten: true});
+      await send('Network.enable', {}, tab.sessionId);
+      await send('Page.navigate', {url: read.href}, tab.sessionId);
+      await until('newer tab committed the automatic move', async () => (await snapshot())[1].anchor.edition === '2');
+      const advanced = await snapshot();
+      await send('Target.closeTarget', other);
+      await call('Page.bringToFront');
+      await click('Save');
+      await waitText('Comments changed in another tab.');
+      assert.equal(await shell(`document.querySelector('${editor}').value`), draft);
+      await click('Copy all');
+      await waitText('Copied.');
+      hasNote(await paste(), quote, draft);
+      assert.deepEqual(await snapshot(), advanced, 'old tab did not overwrite the reattached comments');
+      console.log('reload-html: stale Send refused; second tab carried; old editor retained the draft and Copy all recovered it');
+      await click('Cancel');
+      await key('Escape', 27);
+      await closed();
+    }
+    await reload();
+    assert.equal(await shell('location.href'), read.href);
+    await until('republished edition in the same tab', async () => await metaEdition() === '2');
+    await click('Comments');
+    await notes(requests);
+    await waitText('Cannot retry #1.');
+    if (phase === 'reload-md') await waitText('Reattached 2 unsent comments to unchanged targets.');
+    await waitText('Send #2, #3 as external feedback');
+    assert(!await shell(`Boolean(${control('Retry delivery')})`));
+    assert(!await shell(`Boolean(${control('Reattach #1…')})`), 'held note cannot be reassigned');
+    for (const number of [1, 4, 5]) {
+      assert(!await shell(`Boolean(${anchorButton(number)})`));
+      assert(await shell(`document.querySelector('.notebook-list li:nth-child(${number})')
+        ?.innerText.includes('From an earlier version')`));
+    }
+    for (const number of [4, 5]) assert(await shell(`Boolean(${control(`Reattach #${number}…`)})`));
+    for (const number of [2, 3]) {
+      assert(await shell(`Boolean(${anchorButton(number)})`));
+      assert(!await shell(`Boolean(${control(`Reattach #${number}…`)})`));
+    }
+    const after = await snapshot();
+    assert.deepEqual(after[0], before[0], 'held receipt and target remain untouched');
+    for (const i of [3, 4]) {
+      const { proof, ...earlier } = before[i];
+      assert(proof, 'the original target was unique in edition 1');
+      assert.deepEqual(after[i], earlier, 'ambiguous and edited notes retain their original anchor and text, but lose carry proof');
+    }
+    await clickControl(anchorButton(2), 'carried selection reference');
+    await closed();
+    await until('carried range highlights the second occurrence in the shifted paragraph', inFrame('/v/', `(() => {
+      const p = document.querySelector('${paragraph(4)}');
+      const [range] = CSS.highlights.get('demi-reference') ?? [];
+      return document.activeElement === p && getSelection().isCollapsed &&
+        range?.startContainer === p.firstChild && range.endContainer === p.firstChild &&
+        range.startOffset === ${offset} && range.endOffset === ${offset + quote.length};
+    })()`));
+    const currentNodes = await paragraphNodes();
+    const currentSelection = anchor('2', currentNodes, 4, quote, true);
+    const currentBlock = anchor('2', currentNodes, 5, whole);
+    for (const [i, target] of [[1, currentSelection], [2, currentBlock]]) {
+      assert.notEqual(target.node, before[i].anchor.node);
+      assert.notEqual(target.label, before[i].anchor.label);
+      assert.deepEqual(after[i].anchor, target);
+      assert.deepEqual(after[i].original, before[i].anchor, 'preserve the exact original target and quote');
+    }
+    await click('Comments');
+    assert.deepEqual(feedbackRequests, expectedPosts, 'republish, reload and reveal do not submit or retry');
+    assert.deepEqual(requestProblems, []);
+    await click('Send to creating agent');
+    await waitText('Delivery held for #2, #3.');
+    assert.deepEqual(feedbackRequests, [...expectedPosts, post(2)]);
+    assert.deepEqual(JSON.parse(feedbackBodies.at(-1)), { notes: [wire(2, currentSelection), wire(3, currentBlock)] });
+    assert.deepEqual(requestProblems, []);
+    console.log(`${phase}: real republish/reload, exact current anchors and UTF-16 reveal, untouched held and manual notes, explicit current-only feedback`);
+    return;
+  }
+
   if (phase === 'markdown') {
     // Probe the actual rendition response as a top-level opaque document first.
     // Its fixed frame controller returns immediately when there is no parent,
@@ -1061,8 +1244,8 @@ async function exercise(cdp) {
     assert.equal(await paste(), clipboardSentinel, 'revealing a reference does not touch the clipboard');
     console.log('current-phone: trusted 320px touch reveals exact range from Comment mode with no edit or clipboard mutation');
   } else if (phone) {
-    // The fixture republishes identical opening and chart targets at the same
-    // URL; their old notes must remain visible but cannot mark the new edition.
+    // The fixture republishes unique opening and chart targets and repeats
+    // the entire range context under different headings. Only #1 and #2 move.
     await until('phone rendition is the new edition', inFrame('/v/',
       `location.pathname === '/v/${bearer}/2/pages/review.html' &&
         document.querySelector('#later + p')?.textContent === 'The updated acceptance criteria belong here.'`));
@@ -1080,18 +1263,19 @@ async function exercise(cdp) {
     await call('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await until('rendition touch pan finished, including fling', inFrame('/v/', `window.__demiItPanEnded && scrollY > ${before.y}`));
     assert(await shell(noPopover), 'touch pan must not open a dialog');
-    assert.deepEqual(await readMarks(), { opening: noMark, chart: noMark, heading: noMark });
+    const carried = await marksWhen('pan preserves the carried marks without choosing a target', m =>
+      isStored(m.opening) && isStored(m.chart) && m.heading === noMark);
     await click('Comments');
     await notes(savedDesktop);
     assert.equal(await shell(`[...document.querySelectorAll('#demi-notebook .notebook-list li')]
-      .filter(e => e.innerText.includes('From an earlier version')).length`), 3);
-    assert.equal(await shell(`document.querySelectorAll('.notebook-list .notebook-reference').length`), 0,
-      'an identical reference in a new edition is not a verified destination');
-    const stale = await copyAll();
-    hasNote(stale, selected, edit);
-    hasNote(stale, 'Deployment chart', figureComment);
-    hasNote(stale, exactQuote, rangeComment);
-    assert.equal(stale.split(' · From an earlier version\n').length, 4);
+      .filter(e => e.innerText.includes('From an earlier version')).length`), 1);
+    for (const number of [1, 2]) assert(await shell(`Boolean(${anchorButton(number)})`));
+    assert(!await shell(`Boolean(${anchorButton(3)})`), 'duplicated full context has no verified destination');
+    const mixed = await copyAll();
+    hasNote(mixed, selected, edit);
+    hasNote(mixed, 'Deployment chart', figureComment);
+    hasNote(mixed, exactQuote, rangeComment);
+    assert.equal(mixed.split(' · From an earlier version\n').length, 2);
     await key('Escape', 27);
     await closed();
     await leaveMode();
@@ -1108,11 +1292,11 @@ async function exercise(cdp) {
     await replaceField(editor, tapComment);
     await click('Save');
     await closed();
-    const touchSaved = await marksWhen('saving by touch only marks the current opening paragraph', m =>
-      isStored(m.opening) && m.chart === noMark);
+    const touchSaved = await marksWhen('saving by touch preserves both current marks', m =>
+      m.opening === carried.opening && m.chart === carried.chart);
     await leaveMode();
     await click('Comments');
-    await click('Reattach #1…');
+    await click('Reattach #3…');
     await closed();
     await until('reattach enters Comment mode again', () => shell(`(${rendition})${vis}`));
     await firstChoice('chart');
@@ -1120,18 +1304,18 @@ async function exercise(cdp) {
     await waitText('Saved target');
     await waitText('New target');
     assert.deepEqual(await shell(`Array.from(document.querySelectorAll('#demi-notebook blockquote'), e => e.textContent)`),
-      [selected, 'Deployment chart']);
-    await click('Reattach #1');
+      [exactQuote, 'Deployment chart']);
+    await click('Reattach #3');
     await waitText('Comment reattached.');
     const current = [...savedDesktop, tapComment];
     await notes(current);
     const reattached = await copyAll();
-    hasNote(reattached, 'Deployment chart', edit);
+    hasNote(reattached, selected, edit);
     hasNote(reattached, 'Deployment chart', figureComment);
-    hasNote(reattached, exactQuote, rangeComment);
+    hasNote(reattached, 'Deployment chart', rangeComment);
     hasNote(reattached, 'A plain sample sentence for selecting words.', tapComment);
-    assert(!reattached.includes(`\nQuote:\n${selected}\n`));
-    assert.equal(reattached.split(' · From an earlier version\n').length, 3, '#2 and #3 remain stale after reattaching #1');
+    assert(!reattached.includes(`\nQuote:\n${exactQuote}\n`));
+    assert(!reattached.includes('From an earlier version'), 'reattaching #3 leaves no stale notes');
     await key('Escape', 27);
     await closed();
     await firstChoice('opening', touchSaved.opening);
@@ -1161,11 +1345,12 @@ async function exercise(cdp) {
     await click('Delete');
     await click('Yes');
     await notes(savedDesktop);
-    await marksWhen('deleting a current note removes only its mark', m => m.opening === noMark && m.chart === newMark.chart);
+    await marksWhen('deleting the new opening note preserves the carried opening mark', m =>
+      m.opening === touchSaved.opening && m.chart === newMark.chart);
     await reload();
     await enterMode();
-    await marksWhen('reload restores the surviving current mark, not the deleted one', m =>
-      m.opening === noMark && m.chart === newMark.chart);
+    await marksWhen('reload restores the surviving marks', m =>
+      m.opening === touchSaved.opening && m.chart === newMark.chart);
     await click('Comments');
     await notes(savedDesktop);
     await click('Clear comments');
@@ -1192,7 +1377,7 @@ async function exercise(cdp) {
     await click('Comments');
     await waitText('No comments yet.');
     assert.deepEqual(await readMarks(), { opening: noMark, chart: noMark, heading: noMark });
-    console.log('phone: an identical earlier-edition reference has no reveal action; touch pan, reattach, save, delete, clear and copy remain intact');
+    console.log('phone: two exact notes carry forward; the duplicated reference stays manual; touch pan, reattach, save, delete, clear and copy remain intact');
 
     await key('Escape', 27);
     await closed();

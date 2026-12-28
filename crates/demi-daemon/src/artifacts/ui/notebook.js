@@ -5,7 +5,7 @@
   const DB_NAME = 'Demi artifact notebooks';
   const STORE = 'notebooks';
   const OMITTED = '[private link omitted]';
-  const TAB_ONLY = 'Copy your draft before closing this tab.';
+  const TAB_ONLY = 'Copy your draft before closing this tab or reloading.';
   const MAX_NOTES = 128;
   const MAX_RECORD = 256 * 1024;
   const MAX_REQUEST = 4096;
@@ -105,14 +105,18 @@
 
   function readRecord(value, id) {
     if (value === undefined) return empty(id);
-    if (!hasKeys(value, ['v', 'notebook', 'creator', 'key', 'revision', 'next', 'notes'], ['lastSubmission']) ||
+    if (!hasKeys(value, ['v', 'notebook', 'creator', 'key', 'revision', 'next', 'notes'], ['lastSubmission', 'lastIntent', 'latest']) ||
+        ('latest' in value && !edition(value.latest)) ||
+        ('lastIntent' in value && (!value.lastSubmission || !positive(value.lastIntent) || value.lastIntent > value.revision)) ||
         ('lastSubmission' in value && !validReceipt(value.lastSubmission)) ||
         value.v !== VERSION || !Object.keys(id).every(k => id[k] === value[k]) ||
         !positive(value.revision) || !positive(value.next) || !Array.isArray(value.notes) ||
         value.notes.length > MAX_NOTES) throw unreadable();
     let previous = 0;
     for (const n of value.notes) {
-      if (!hasKeys(n, ['number', 'anchor', 'request'], ['original', 'submitted', 'batchSize', 'delivery']) ||
+      if (!hasKeys(n, ['number', 'anchor', 'request'], ['original', 'submitted', 'batchSize', 'delivery', 'proof']) ||
+          ('proof' in n && (!hasKeys(n.proof, ['kind', 'binding']) || !KINDS.has(n.proof.kind) ||
+            !bounded(n.proof.binding, 2048))) ||
           !positive(n.number) || !validDelivery(n) ||
           n.number <= previous || n.number >= value.next || !validAnchor(n.anchor) ||
           ('original' in n && !validAnchor(n.original)) ||
@@ -123,9 +127,55 @@
     return value;
   }
 
-  function revise(current, edit) {
+  // Leave room for in-flight results, including while another tab is
+  // carrying notes. A maximal held receipt adds at most 113 characters to
+  // its note and 132 to the notebook (including the intent revision).
+  function remaining(record) {
+    const pending = record.notes.filter(n => n.delivery === 'unconfirmed' || n.delivery === 'checking');
+    return MAX_RECORD - JSON.stringify(record).length - 256 * pending.length;
+  }
+
+  const unsent = n => !n.submitted && !n.delivery;
+  const newer = (record, meta) => BigInt(record.latest ?? 0) > BigInt(meta.edition) ||
+    record.notes.some(n => BigInt(n.anchor.edition) > BigInt(meta.edition));
+
+  // One serialized read/modify/write, including the edition fence. Opening
+  // an old document late must not migrate a notebook backwards, even when
+  // the newer edition had no matches. Never create a notebook just to look.
+  function advance(current, meta, uniqueTarget) {
+    if (!current.revision || !uniqueTarget || newer(current, meta)) return current;
+    const next = {...current, latest: meta.edition, revision: current.revision + 1};
+    let room = remaining(next);
+    if (room < 0 || !positive(next.revision)) return current;
+    let changed = current.latest !== meta.edition;
+    next.notes = current.notes.map(n => {
+      if (!unsent(n)) return n;
+      const same = n.anchor.edition === meta.edition;
+      // A legacy note may gain evidence while its own edition is still
+      // available. Never infer source uniqueness from a replacement.
+      if ((same && n.proof) || (!same && !n.proof)) return n;
+      const match = uniqueTarget(n.anchor, n.proof);
+      if (!match) {
+        if (!n.proof) return n;
+        // Don't resurrect a target after observing a gap or ambiguity.
+        const copy = {...n};
+        delete copy.proof;
+        changed = true;
+        return copy;
+      }
+      const moved = {...n, ...match, ...(!same && {original: n.original ?? n.anchor})};
+      const cost = JSON.stringify(moved).length - JSON.stringify(n).length;
+      if (cost > room) return n; // keep the original readable and copyable
+      room -= cost;
+      changed = true;
+      return moved;
+    });
+    return changed ? next : current;
+  }
+
+  function revise(current, edit, meta, uniqueTarget) {
     const {type, number, anchor, request} = edit;
-    const result = {...current, revision: current.revision + 1, notes: current.notes.slice()};
+    const result = {...current, latest: meta.edition, revision: current.revision + 1, notes: current.notes.slice()};
     const at = result.notes.findIndex(n => n.number === number);
     if (type === 'clear') result.notes = [];
     else if (type === 'add') {
@@ -135,18 +185,28 @@
       const n = result.notes[at];
       if (type === 'edit') result.notes[at] = {...n, request};
       else if (type === 'delete') result.notes.splice(at, 1);
-      else if (type === 'reattach') result.notes[at] = {...n, anchor, original: n.original ?? n.anchor};
-      else throw new Error('Could not update comments.');
+      else if (type === 'reattach' && unsent(n)) {
+        result.notes[at] = {...n, anchor, original: n.original ?? n.anchor};
+        delete result.notes[at].proof;
+      } else throw new Error('Could not update comments.');
       // Never turn an edited submission into another send. Retain the local
       // edit, but it can no longer represent the batch on its receipt.
-      if (type === 'reattach' || type === 'delete' || (type === 'edit' && request !== n.request)) {
+      if (type === 'delete' || (type === 'edit' && request !== n.request)) {
         const receipt = n.submitted?.receipt;
         result.notes = result.notes.map(note => (receipt && note.submitted?.receipt === receipt) ||
             (note.number === n.number && n.delivery) ? {...note, delivery: 'changed'} : note);
       }
     }
+    if (anchor && uniqueTarget) {
+      const note = type === 'add' ? result.notes.at(-1) : result.notes[at];
+      const match = uniqueTarget(anchor);
+      if (match) {
+        note.proof = match.proof;
+        if (remaining(result) < 0) delete note.proof;
+      }
+    }
     if (!positive(result.next) || !positive(result.revision) || result.notes.length > MAX_NOTES ||
-        JSON.stringify(result).length > MAX_RECORD) {
+        remaining(result) < 0) {
       throw new RangeError('Comment limit reached. Copy your comments before clearing them.');
     }
     return result;
@@ -187,8 +247,9 @@
         try {
           value = readRecord(req.result, id);
           if (update) {
-            value = update(value);
-            if (value !== req.result) store.put(value);
+            const current = value;
+            value = update(current);
+            if (value !== current) store.put(value);
           }
         } catch (e) {
           error = e;
@@ -202,7 +263,9 @@
   }
 
   function status(anchor, meta, validateTarget) {
-    if (anchor.edition !== meta.edition) return 'From an earlier version';
+    if (anchor.edition !== meta.edition) {
+      return BigInt(anchor.edition) > BigInt(meta.edition) ? 'From a newer version' : 'From an earlier version';
+    }
     if (anchor.page !== meta.page || anchor.node === null || !validateTarget(anchor)) return 'No verified target';
     return '';
   }
@@ -227,7 +290,7 @@
     return el;
   }
 
-  function mount(meta, {validateTarget, requestPick, markTarget, clearTarget, savedChanged,
+  function mount(meta, {validateTarget, uniqueTarget, requestPick, markTarget, clearTarget, savedChanged,
       canShowTarget, showTarget, submit}) {
     const id = identity(meta);
     const button = element('button', 'Comments');
@@ -247,7 +310,10 @@
       editorMarked = false;
       clearTarget();
     }
-    const withDraftHelp = text => draft ? `${text} ${TAB_ONLY}` : text;
+    const withDraftHelp = text => {
+      if (!draft) return text;
+      return `${text === conflict().message ? 'Comments changed in another tab.' : text} ${TAB_ONLY}`;
+    };
     const unload = event => { event.preventDefault(); event.returnValue = true; };
     function warnOnClose() {
       const needed = busy || changed();
@@ -402,7 +468,22 @@
     const ready = (async () => {
       try {
         db = await connect(window.indexedDB, false);
-        snapshot = await transaction(db, id);
+        try {
+          let carried = 0;
+          snapshot = await transaction(db, id, current => {
+            const next = advance(current, meta, uniqueTarget);
+            carried = next.notes.filter((n, i) => n.anchor.edition !== current.notes[i].anchor.edition).length;
+            return next;
+          });
+          if (carried) {
+            submissionMessage = `Reattached ${carried} unsent ${carried === 1 ? 'comment' : 'comments'} to unchanged targets.`;
+          }
+        } catch {
+          // A failed automatic write must not hide the previous notebook.
+          snapshot = await transaction(db, id);
+          submissionMessage = 'Could not update saved targets. Use Copy all before reloading.';
+        }
+        if (newer(snapshot, meta)) failure = conflict().message;
       } catch { failure = 'Saved comments could not be opened. Existing data was not overwritten.'; }
       loading = false;
       notifySaved();
@@ -418,8 +499,8 @@
         if (failure) throw new Error(failure);
         if (!db) db = await connect(window.indexedDB, true);
         snapshot = await transaction(db, id, current => {
-          if (current.revision !== snapshot.revision) throw conflict();
-          return revise(current, edit);
+          if (newer(current, meta) || JSON.stringify(current) !== JSON.stringify(snapshot)) throw conflict();
+          return revise(current, edit, meta, uniqueTarget);
         });
       } catch (e) {
         const limit = e instanceof RangeError;
@@ -550,7 +631,10 @@
       return control;
     }
 
-    async function reconcileBatch(sent, receipt) {
+    async function reconcileBatch(sent, receipt, kind) {
+      // Snapshot was committed before the request. Order receipts by that
+      // intent, not response arrival or the edition open in another tab.
+      const intent = snapshot.revision;
       const exact = new Map(sent.map(n => [n.number, JSON.stringify(n)]));
       let matched = false;
       snapshot = await transaction(db, id, current => {
@@ -570,10 +654,24 @@
           return [next];
         });
         if (!matched) return current;
-        return readRecord({...current, notes, revision: current.revision + 1,
-          ...(receipt && {lastSubmission: receipt})}, id);
+        // A late reply may settle only its exact intent, never replace a
+        // more recent receipt or grant an old tab the new revision to edit.
+        const result = {...current, notes, revision: current.revision + 1};
+        if (kind === 'check') {
+          // Looking up an older batch isn't a new delivery intent.
+          if (receipt.receipt === current.lastSubmission?.receipt) result.lastSubmission = receipt;
+          // Enriching a legacy batch with its count must not spend room
+          // reserved for a send that is still in flight in another tab.
+          if (remaining(result) < Math.min(0, remaining(current))) throw new RangeError('Notebook full.');
+        } else if (receipt && intent > (current.lastIntent ?? 0)) {
+          result.lastSubmission = receipt;
+          result.lastIntent = intent;
+        }
+        return readRecord(result, id);
       });
+      if (newer(snapshot, meta)) failure = conflict().message;
       if (receipt && !matched) submissionMessage = `${receiptText(receipt)} Local comments were changed in another tab.`;
+      else if (receipt && snapshot.lastSubmission?.receipt !== receipt.receipt) submissionMessage = receiptText(receipt);
       notifySaved();
     }
 
@@ -582,7 +680,15 @@
       const attempt = known?.attempt ?? 0;
       const body = JSON.stringify({notes: batch.map(({number, anchor, request}) => ({number, anchor, request}))});
       if (new TextEncoder().encode(body).length > 64 * 1024) {
-        popup.append(feedback('Review exceeds 64 KiB. Use Copy all.'));
+        popup.append(feedback('Review exceeds 64 KiB. Use Copy all before shortening or deleting comments.'));
+        return;
+      }
+      const numbers = new Set(batch.map(n => n.number));
+      const intent = kind !== 'check' && {...listed, revision: listed.revision + 1,
+        notes: listed.notes.map(n => !numbers.has(n.number) ? n :
+          {...n, delivery: kind === 'retry' ? 'checking' : 'unconfirmed'})};
+      if (intent && remaining(intent) < 0) {
+        popup.append(feedback('Not enough room to save a receipt. Use Copy all before shortening or deleting comments.'));
         return;
       }
       const result = feedback();
@@ -604,12 +710,9 @@
             else {
               // Record intent before the request. Losing the response or closing
               // the tab must not make the batch eligible for another send.
-              const numbers = new Set(batch.map(n => n.number));
               snapshot = await transaction(db, id, current => {
                 exactList(current);
-                const notes = current.notes.map(n => !numbers.has(n.number) ? n :
-                  {...n, delivery: kind === 'retry' ? 'checking' : 'unconfirmed'});
-                return readRecord({...current, notes, revision: current.revision + 1}, id);
+                return readRecord(intent, id);
               });
               sent = snapshot.notes.filter(n => numbers.has(n.number));
             }
@@ -623,8 +726,8 @@
           const response = await submit(body, options);
           if (response.status === 409) {
             needsReload = true;
-            submissionMessage = 'Feedback was refused: the edition, comments, or receipt may have changed. Reload and check Demi. Your comments are kept here.';
-            if (kind === 'send') await reconcileBatch(sent, null);
+            submissionMessage = 'Feedback was refused: the edition, comments, or receipt may have changed. Reload and check Demi. Saved comments stay in this browser. Save or copy drafts before reloading.';
+            if (kind === 'send') await reconcileBatch(sent, null, kind);
             return;
           }
           if (response.status !== 200) throw new Error();
@@ -635,7 +738,7 @@
           }
           // Clear only exact accepted notes. Never overwrite a local edit or
           // pull another draft into the accepted/held/unconfirmed batch.
-          try { await reconcileBatch(sent, receipt); }
+          try { await reconcileBatch(sent, receipt, kind); }
           catch {
             failure = `${receiptText(receipt)} Could not update local comments. Check Demi before sending again.`;
           }
@@ -691,7 +794,7 @@
           popup.append(feedback(`Cannot retry ${numbers(batch)}. Check Demi or use Copy all.`));
         }
       }
-      const pending = listed.notes.filter(n => !n.submitted && !n.delivery && current(n));
+      const pending = listed.notes.filter(n => unsent(n) && current(n));
       if (pending.length) batchControl(listed, pending,
         `Send ${numbers(pending)} as external feedback to the creating agent (${meta.creator}) for follow-up.`, 'send');
     }
@@ -752,7 +855,7 @@
         else if (n.delivery === 'unconfirmed') item.append(element('p', 'Submission unconfirmed. Kept locally; check Demi.'));
         else if (n.submitted) item.append(element('p', n.submitted.receipt === listed.lastSubmission?.receipt
           ? 'Included in the last review.' : receiptText(n.submitted)));
-        if (!draft && !reattach && state && meta.available && requestPick) {
+        if (!draft && !reattach && !failure && unsent(n) && state && meta.available && requestPick) {
           item.append(action(`Reattach #${n.number}…`, () => {
             reattach = {number: n.number};
             dismiss();
@@ -815,13 +918,20 @@
 
     function editor(message = '') {
       markEditorAnchor(draft.anchor);
-      paint(draft.number ? `Edit comment #${draft.number}` : 'Add comment');
+      const header = paint(draft.number ? `Edit comment #${draft.number}` : 'Add comment');
       const value = element('textarea', undefined, 'notebook-editor');
       value.rows = 4;
       value.maxLength = MAX_REQUEST;
       value.value = draft.request;
       value.setAttribute('aria-label', 'Comment');
-      const result = feedback(message || (failure ? withDraftHelp(failure) : ''));
+      const result = feedback(message || (failure ? withDraftHelp(failure) : 'Save before reloading.'));
+      let canCopy = false;
+      function offerCopy() {
+        if (!canCopy && header.isConnected) {
+          copyControls(header, snapshot.notes, draft);
+          canCopy = true;
+        }
+      }
       async function saveComment() {
         const request = draft.request;
         if (!bounded(request, MAX_REQUEST) || !request.trim()) {
@@ -839,7 +949,7 @@
             if (number) list('Comment saved.');
             else dismiss();
           }
-        }
+        } else offerCopy();
         value.disabled = false;
       }
       const save = primaryAction('Save', saveComment);
@@ -868,6 +978,7 @@
       }
       const controls = endActions(...buttons, cancel, save);
       popup.append(anchorDetails(draft.anchor), value, controls, result);
+      if (failure) offerCopy();
       value.focus();
     }
 

@@ -17,8 +17,9 @@ cargo test -p demi-it --locked --test system -- project_conversations::comma_fin
 The external daemon workspace cases now use `jj::` here, the TUI clipboard
 subprocess pair uses `transcript_selection::`, and the renderer graphics cases
 run with the other renderer tests (`cargo test -p demi-render --lib -- tests::graphics::`).
-The browser case remains opt-in; supply a local headless Chromium executable
-via `DEMI_TEST_CHROMIUM` and run `--test system -- artifacts::annotation_browser_journey --ignored --exact`.
+The browser cases remain opt-in; supply a local headless Chromium executable
+via `DEMI_TEST_CHROMIUM` and run `--test system -- artifacts::annotation_ --ignored --test-threads=1`.
+This includes real same-tab reloads across fixture republishes of Markdown and HTML.
 
 Only the multicall fixture opts non-graphics PTYs out of speculative grammar
 compilation. They still run the real highlighter on use. Graphics journeys

@@ -4,6 +4,7 @@ const {join} = require('node:path');
 const {setImmediate: nextTurn} = require('node:timers/promises');
 const {runInNewContext} = require('node:vm');
 const test = require('node:test');
+const {uniqueTarget, wholeTarget, resolveTarget} = require('./shell.js');
 
 const SCRIPT = readFileSync(join(__dirname, 'notebook.js'), 'utf8');
 const NOTEBOOK = `N_${'n'.repeat(32)}`;
@@ -140,7 +141,8 @@ function shell(indexedDB, meta = edition, anchor = paragraph, options = {}) {
   runInNewContext(SCRIPT, {window, document, AbortController, TextEncoder});
   const notes = window.DemiNotebook.mount(meta, {
     submit: options.submit,
-    validateTarget: target => meta.available && target.edition === meta.edition && target.page === meta.page &&
+    uniqueTarget: meta.nodes && ((anchor, proof) => uniqueTarget(meta, anchor, proof)),
+    validateTarget: meta.nodes ? target => Boolean(resolveTarget(meta, target)) : target => meta.available && target.edition === meta.edition && target.page === meta.page &&
       [anchor, ...(options.targets ?? [])].some(a =>
         ['node', 'kind', 'label', 'quote', 'context', 'start', 'end', 'from', 'through', 'digest']
           .every(k => target[k] === a[k])),
@@ -599,7 +601,7 @@ test('earlier edition never guesses; explicit reattachment retains the earliest 
   const unavailable = shell(db, {...edition, available: false});
   unavailable.open();
   await tick();
-  assert.match(unavailable.text(), /From an earlier version/);
+  assert.match(unavailable.text(), /From a newer version/);
   assert.doesNotMatch(unavailable.text(), /Reattach #1…/);
 });
 
@@ -870,6 +872,271 @@ const retryReview = 'Retry delivery';
 const checkReview = 'Check receipt';
 const receipt = 'r'.repeat(32);
 const reply = (status, extra = {}) => ({status: 200, async json() { return {receipt, status, ...extra}; }});
+
+function review(db, version, texts, options = {}) {
+  const meta = {...edition, edition: String(version), nodes: texts.map((text, i) =>
+    ({id: i + 1, ordinal: i + 1, kind: 'paragraph', tag: 'p', text, shape: 'x'.repeat(43)}))};
+  return shell(db, meta, {...wholeTarget(meta, texts.length), source: 'rendered'}, {canShow: true, ...options});
+}
+
+test('same and skipped editions carry once, preserve original and never submit without an explicit send', async () => {
+  const db = storage(), requests = [];
+  const options = {submit(body) { requests.push(JSON.parse(body)); return reply('accepted'); }};
+  const old = review(db, 1, ['first'], options);
+  await old.save('  exact\ntext  ');
+  const original = db.rows.get(NOTEBOOK).notes[0].anchor;
+  const second = review(db, 2, ['new', 'first'], options);
+  const concurrent = review(db, 2, ['new', 'first'], options);
+  await tick();
+  assert.equal(db.writes, 2);
+  for (const s of [second, concurrent]) assert.deepEqual(s.saved, [[2]]);
+  const third = review(db, 4, ['first', 'new'], options);
+  await tick();
+  third.open();
+  assert.match(third.text(), /Reattached 1 unsent comment to unchanged targets\./);
+  const {notes: [note], next} = db.rows.get(NOTEBOOK);
+  assert.equal(next, 2);
+  assert.deepEqual(note.original, original);
+  assert.deepEqual(note.anchor, {...original, edition: '4'});
+  assert.equal(note.request, '  exact\ntext  ');
+  assert.equal(note.number, 1);
+  assert.deepEqual(requests, []);
+  assert.ok(!third.findButton('Reattach #1…'));
+  third.click(submitReview);
+  await tick();
+  assert.deepEqual(requests, [{notes: [{number: 1, anchor: note.anchor, request: note.request}]}]);
+  const fourth = review(db, 5, ['first'], options);
+  await tick();
+  fourth.open();
+  assert.equal(requests.length, 1);
+  assert.ok(!fourth.findButton(submitReview));
+  assert.match(fourth.text(), /Sent to the agent or queued/);
+  assert.deepEqual(db.rows.get(NOTEBOOK).notes, []);
+});
+
+test('legacy evidence requires the original edition; duplicates, missing and changed targets stay manual', async () => {
+  for (const scenario of ['legacy', 'enrolled', 'source duplicate', 'destination duplicate', 'removed', 'changed']) {
+    const db = storage();
+    const old = review(db, 1, scenario === 'source duplicate' ? ['first', 'first'] : ['first']);
+    await old.save('do not lose');
+    if (['legacy', 'enrolled'].includes(scenario)) {
+      delete db.rows.get(NOTEBOOK).notes[0].proof;
+      delete db.rows.get(NOTEBOOK).latest;
+      if (scenario === 'enrolled') { review(db, 1, ['first']); await tick(); }
+    }
+    const middle = review(db, 2, scenario === 'destination duplicate' ? ['first', 'first'] :
+      scenario === 'removed' ? ['other'] : scenario === 'changed' ? ['first!'] : ['first']);
+    await tick();
+    middle.open();
+    const last = review(db, 3, ['first']);
+    await tick();
+    last.open();
+    for (const s of [middle, last]) {
+      assert.equal(Boolean(s.findButton('Reattach #1…')), scenario !== 'enrolled', scenario);
+      assert.match(await s.copyReport(), /Quote:\nfirst\nComment:\ndo not lose/);
+    }
+  }
+});
+
+test('a refused stale send keeps local saves available; a superseded tab can only copy its unsaved edit', async () => {
+  const db = storage();
+  let sends = 0;
+  const options = {submit() { sends++; return {status: 409}; }};
+  const old = review(db, 1, ['a'], options);
+  await old.save('before refusal');
+  old.open();
+  old.click(submitReview);
+  await tick();
+  assert.match(old.text(), /Save or copy drafts before reloading/);
+  assert.ok(!old.findButton(submitReview));
+  old.outside();
+  await old.save('after refusal');
+  old.open();
+  old.click('Edit #1');
+  old.type('in progress in the older tab');
+  const current = review(db, 2, ['new', 'a'], options);
+  await tick();
+  const latest = structuredClone(db.rows.get(NOTEBOOK));
+  assert.deepEqual(latest.notes.map(n => n.request), ['before refusal', 'after refusal']);
+  assert.ok(latest.notes.every(n => n.anchor.edition === '2' && n.anchor.node === 2));
+  old.click('Save');
+  await tick();
+  assert.match(old.text(), /changed in another tab/);
+  assert.ok(old.window.emit('beforeunload').defaultPrevented);
+  assert.ok(old.node('notebook-editor'), 'Copy all is available in the failed editor itself');
+  assert.match(await old.copyReport(), /Unsaved edit of #1[\s\S]*in progress in the older tab/);
+  const late = review(db, 1, ['a'], options);
+  await tick();
+  late.open();
+  assert.ok(!late.findButton(submitReview));
+  assert.ok(!late.findButton('Reattach #1…'));
+  assert.match(late.text(), /changed in another tab/);
+  assert.deepEqual(db.rows.get(NOTEBOOK), latest);
+  assert.equal(sends, 1);
+});
+
+test('an unconfirmed, held, accepted or edited submission never joins a carried batch', async () => {
+  for (const outcome of ['lost', 'received', 'held', 'accepted', 'edited']) {
+    const db = storage(), sent = [];
+    const options = {submit(body) {
+      sent.push(JSON.parse(body).notes.map(n => n.number));
+      if (outcome === 'lost') throw new Error('lost reply');
+      return reply(outcome === 'edited' ? 'held' : outcome);
+    }};
+    const old = review(db, 1, ['a'], options);
+    await old.save('sent before');
+    old.open();
+    old.click(submitReview);
+    await tick();
+    if (outcome === 'edited') {
+      old.click('Edit #1');
+      old.type('changed');
+      old.click('Save');
+      await tick();
+    }
+    old.outside();
+    await old.save('the only pending comment');
+    const prior = structuredClone(db.rows.get(NOTEBOOK));
+    const next = review(db, 2, ['b', 'a'], options);
+    await tick();
+    next.open();
+    const updated = db.rows.get(NOTEBOOK);
+    assert.deepEqual(updated.notes.filter(n => n.number === 1), prior.notes.filter(n => n.number === 1));
+    assert.deepEqual(updated.lastSubmission, prior.lastSubmission);
+    assert.ok([retryReview, checkReview, 'Reattach #1…'].every(label => !next.findButton(label)));
+    assert.match(next.text(), /Send #2 as external feedback/);
+    next.click(submitReview);
+    await tick();
+    assert.deepEqual(sent, [[1], [2]]);
+  }
+});
+
+test('a late accepted reply settles its own intent, not the newer receipt, comments or edit lease', async () => {
+  const db = storage();
+  let resolve;
+  const old = review(db, 1, ['a'], {submit() { return new Promise(done => { resolve = done; }); }});
+  await old.save('in flight');
+  old.open();
+  old.click(submitReview);
+  await tick();
+  const current = review(db, 2, ['a'], {submit() { return reply('accepted'); }});
+  await tick();
+  await current.save('newer batch');
+  current.open();
+  current.click(submitReview);
+  await tick();
+  current.outside();
+  await current.save('newer comment');
+  resolve(reply('accepted', {receipt: 'x'.repeat(32)}));
+  await tick();
+  const record = db.rows.get(NOTEBOOK);
+  assert.equal(record.lastSubmission.receipt, receipt);
+  assert.deepEqual(record.notes.map(n => n.request), ['newer comment']);
+  assert.match(old.text(), /changed in another tab/);
+  old.outside();
+  await old.save('must not overwrite');
+  assert.deepEqual(db.rows.get(NOTEBOOK), record);
+});
+
+test('the newer send keeps its receipt even if an earlier tab finishes during the request', async () => {
+  const db = storage();
+  let finishOld, finishCurrent;
+  const old = review(db, 1, ['a'], {submit() { return new Promise(done => { finishOld = done; }); }});
+  await old.save('first');
+  old.open();
+  old.click(submitReview);
+  await tick();
+  const current = review(db, 2, ['a'], {submit() { return new Promise(done => { finishCurrent = done; }); }});
+  await current.save('second');
+  current.open();
+  current.click(submitReview);
+  await tick();
+  finishOld(reply('accepted', {receipt: 'x'.repeat(32)}));
+  await tick();
+  finishCurrent(reply('accepted'));
+  await tick();
+  assert.equal(db.rows.get(NOTEBOOK).lastSubmission.receipt, receipt);
+  assert.deepEqual(db.rows.get(NOTEBOOK).notes, []);
+  assert.ok(current.text().includes(receipt));
+});
+
+test('a late check of an older receipt cannot replace the more recent submission', async () => {
+  const db = storage();
+  const oldReceipt = 'x'.repeat(32);
+  let finishCheck, finishSend;
+  const s = review(db, 1, ['a']);
+  await s.save('legacy held review');
+  const record = db.rows.get(NOTEBOOK);
+  record.notes[0].submitted = record.lastSubmission = {receipt: oldReceipt, status: 'held'};
+  const newer = review(db, 1, ['a'], {submit() { return new Promise(done => { finishSend = done; }); }});
+  await newer.save('new batch');
+  newer.open();
+  newer.click(submitReview);
+  await tick();
+  const check = review(db, 1, ['a'], {submit() { return new Promise(done => { finishCheck = done; }); }});
+  await tick();
+  check.open();
+  check.click(checkReview);
+  await tick();
+  finishSend(reply('accepted'));
+  await tick();
+  finishCheck(reply('held', {receipt: oldReceipt}));
+  await tick();
+  assert.equal(db.rows.get(NOTEBOOK).lastSubmission.receipt, receipt);
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].submitted.receipt, oldReceipt);
+});
+
+test('a carried backlog over the wire limit is copyable, never split into partial sends', async () => {
+  const db = storage(), text = 'x'.repeat(7300);
+  const old = review(db, 1, [text]);
+  for (let i = 1; i <= 9; i++) await old.save(`saved ${i}`);
+  const current = review(db, 2, [text, 'new'], {submit() { assert.fail(); }});
+  await current.save('new comment');
+  current.open();
+  assert.match(current.text(), /64 KiB. Use Copy all before shortening or deleting/);
+  assert.ok(!current.findButton(submitReview));
+  assert.match(await current.copyReport(), /saved 1[\s\S]*saved 9[\s\S]*new comment/);
+  assert.ok(db.rows.get(NOTEBOOK).notes.every(n => n.anchor.edition === '2'));
+});
+
+test('a carried note cannot send if its held receipt would overflow the local notebook', async () => {
+  const db = storage(), text = 'x'.repeat(8000);
+  await review(db, 1, [text]).save('pending');
+  const saved = db.rows.get(NOTEBOOK);
+  // Fill the rest with old, unverified comments. Allow just enough room
+  // to carry #1 and journal intent, but not to settle a held response.
+  const target = 256 * 1024 - JSON.stringify(saved.notes[0].anchor).length - 90;
+  const old = Array.from({length: 60}, () => ({
+    number: saved.next++, anchor: {...paragraph, edition: '1', page: edition.page}, request: 'y',
+  }));
+  saved.notes.push(...old);
+  let space = target - JSON.stringify(saved).length;
+  for (const note of old) {
+    note.request += 'y'.repeat(Math.min(space, 4095));
+    space -= note.request.length - 1;
+  }
+  assert.equal(space, 0);
+  const s = review(db, 2, [text], {submit() { assert.fail(); }});
+  await tick();
+  s.open();
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].anchor.edition, '2');
+  assert.match(s.text(), /Not enough room to save a receipt/);
+  assert.ok(!s.findButton(submitReview));
+  assert.match(await s.copyReport(), /pending/);
+});
+
+test('failed automatic persistence leaves the original comments available to copy, not to send', async () => {
+  const db = storage();
+  await review(db, 1, ['a']).save('unchanged');
+  const original = structuredClone(db.rows.get(NOTEBOOK));
+  db.refuse = true;
+  const next = review(db, 2, ['a'], {submit() { assert.fail(); }});
+  await tick();
+  next.open();
+  assert.match(await next.copyReport(), /From an earlier version[\s\S]*unchanged/);
+  assert.ok(!next.findButton(submitReview));
+  assert.deepEqual(db.rows.get(NOTEBOOK), original);
+});
 
 test('local saves stay private until a single trusted submit and accepted rounds start fresh', async () => {
   const db = storage();

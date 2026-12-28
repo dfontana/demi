@@ -32,6 +32,7 @@
           !int(node.ordinal) || node.ordinal < 1 || node.ordinal > MAX_NODES ||
           !(node.parent === null || (int(node.parent) && node.parent >= 1 && node.parent < node.id)) ||
           !(node.heading == null || bounded(node.heading, MAX_TEXT)) ||
+          !(node.shape == null || (bounded(node.shape, 43) && /^[\w-]{43}$/.test(node.shape))) ||
           !(node.digest == null || (bounded(node.digest, 128) && /^[a-f0-9]+$/.test(node.digest)))) return null;
       if (node.kind === 'line' ? node.line !== nextLine++ || node.text.includes('\n') : node.line != null) return null;
       Object.freeze(node);
@@ -87,6 +88,42 @@
     return resolveTarget(meta, target);
   }
 
+  // Establish uniqueness on the original edition as well as on the new
+  // one. Count all matching blocks *before* checking structure: two copies
+  // don't become safe because one kept its heading, ID or formatting.
+  function uniqueTarget(meta, anchor, proof) {
+    const same = anchor.edition === meta.edition;
+    if (!meta.available || anchor.page !== meta.page || anchor.node === null ||
+        (same ? !resolveAnchor(meta, anchor) : !proof || BigInt(anchor.edition) >= BigInt(meta.edition))) return null;
+    const kind = same ? nodeAt(meta.nodes, anchor.node).kind : proof.kind;
+    const text = anchor.kind === 'selection' ? anchor.context : anchor.quote;
+    if (!text?.trim() && kind !== 'figure') return null;
+    let found;
+    for (const node of meta.nodes) {
+      if (node.kind !== kind) continue;
+      if (anchor.kind === 'lines') {
+        if (linesTarget(meta, node.id, node.id + anchor.through - anchor.from)?.quote !== text) continue;
+      } else if (node.text !== text) continue;
+      if (found) return null;
+      found = node;
+    }
+    // Plain text is already an exact sequence of indexed logical lines.
+    // A flattened HTML/Markdown quote cannot prove unchanged markup, links,
+    // text runs, section contents or media. Older indexes lack this evidence.
+    if (!found || (kind !== 'line' && !found.shape) || (kind === 'figure' && !found.digest)) return null;
+    const binding = a => JSON.stringify([found.shape, found.tag, a.page, a.edition, a.node,
+      a.kind, a.label, a.source, a.start, a.end, a.from, a.through]);
+    if (!same && proof.binding !== binding(anchor)) return null;
+
+    const id = found.id;
+    const target = anchor.kind === 'lines' ? linesTarget(meta, id, id + anchor.through - anchor.from) :
+      anchor.kind === 'selection' ? selectionTarget(meta, id, anchor.start, anchor.end, MAX_TEXT) : wholeTarget(meta, id);
+    if (!target || target.kind !== anchor.kind || target.quote !== anchor.quote ||
+        target.context !== anchor.context || target.digest !== anchor.digest) return null;
+    const next = same ? anchor : {...target, page: meta.page, edition: meta.edition, source: anchor.source};
+    return {anchor: next, proof: {kind, binding: binding(next)}};
+  }
+
   function savedNodes(meta, anchors) {
     const nodes = new Set();
     for (const anchor of anchors) {
@@ -124,6 +161,7 @@
 
     const notebook = window.DemiNotebook?.mount(meta, {
       validateTarget: target => Boolean(resolveAnchor(meta, target)),
+      uniqueTarget: (anchor, proof) => uniqueTarget(meta, anchor, proof),
       submit(body, {retry, receipt} = {}) {
         const headers = {'Content-Type': 'application/json'};
         if (retry !== undefined && receipt !== undefined) throw new Error('Feedback retry and check are separate actions.');
@@ -294,7 +332,7 @@
             if (showing && hadFrameFocus && document.hasFocus() && document.activeElement === document.body) {
               notebook.button.focus({preventScroll: true});
             }
-            if (!showing) status.textContent = 'Comment mode is unavailable. Reload to try again.';
+            if (!showing) status.textContent = 'Comment mode is unavailable. Save or copy drafts before reloading.';
             return;
           }
           session.ready = true;
@@ -368,7 +406,7 @@
   }
 
   if (typeof module === 'object' && module.exports) {
-    module.exports = { parseMetadata, wholeTarget, selectionTarget, linesTarget, resolveTarget, savedNodes };
+    module.exports = { parseMetadata, wholeTarget, selectionTarget, linesTarget, resolveTarget, uniqueTarget, savedNodes };
     return;
   }
   const root = document.getElementById('review-app');

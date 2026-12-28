@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { runInNewContext } = require('node:vm');
 const { setImmediate: nextTurn } = require('node:timers/promises');
-const { parseMetadata, wholeTarget, selectionTarget, linesTarget, resolveTarget, savedNodes } = require('./shell.js');
+const { parseMetadata, wholeTarget, selectionTarget, linesTarget, resolveTarget, uniqueTarget, savedNodes } = require('./shell.js');
 const src = readFileSync(`${__dirname}/policy.js`, 'utf8') + readFileSync(`${__dirname}/shell.js`, 'utf8');
 
 const NOTEBOOK = 'N_' + 'm'.repeat(32);
@@ -89,7 +89,74 @@ test('inclusive logical line spans include blank lines without inventing quotati
   assert.equal(linesTarget(many, 1, 33), null);
 });
 
-const anchored = (meta, target) => ({ ...target, edition: meta.edition, page: meta.page });
+const anchored = (meta, target) => ({ source: 'outline', ...target, edition: meta.edition, page: meta.page });
+
+const block = (id, text, extra) => node(id, text, {shape: 'A'.repeat(43), ...extra});
+
+test('unique carry follows the whole canonical block, not repeated snippets, DOM numbers or UTF-8 bytes', () => {
+  const text = '🧪 e\u0301 or e\u0301', code = {kind: 'code', tag: 'pre'};
+  const source = parsed(metadata([block(1, text, code), block(2, text + '!', code)]));
+  const anchor = {...anchored(source, selectionTarget(source, 1, 9, 11)), source: 'rendered'};
+  assert.equal(anchor.quote, 'e\u0301');
+  const {proof} = uniqueTarget(source, anchor);
+  const moved = parsed(metadata([block(1, text + '!', code), block(2, text, code)], {edition: '9007199254740994'}));
+  const next = uniqueTarget(moved, anchor, proof);
+  assert.deepEqual(next.anchor, {...anchor, node: 2, edition: moved.edition, label: 'Selection in Code block 2'});
+  assert.deepEqual(savedNodes(moved, [next.anchor]), [2]);
+  for (const change of [{start: 3, end: 5}, {quote: 'é'}, {context: 'different'}, {page: 'wrong.md'},
+    {source: 'outline'}, {node: 2}, {label: 'Selection in Code block 2'}, {edition: '9007199254740995'}]) {
+    assert.equal(uniqueTarget(moved, {...anchor, ...change}, proof), null);
+  }
+  assert.equal(uniqueTarget(moved, anchor), null, 'missing evidence is not a match');
+  assert.equal(uniqueTarget(moved, anchor, {...proof, binding: 'made up'}), null);
+  assert.equal(uniqueTarget(source, next.anchor, next.proof), null, 'never go backwards');
+});
+
+test('same text cannot disambiguate duplicate source or destination, changed structure or unavailable entry', () => {
+  const text = '</textarea><script>literal</script> 🧪';
+  const a = block(1, text), b = block(2, text, {heading: 'Elsewhere', shape: 'B'.repeat(43)});
+  const from = parsed(metadata([a]));
+  const anchor = anchored(from, wholeTarget(from, 1));
+  const {proof} = uniqueTarget(from, anchor);
+  assert.equal(uniqueTarget(parsed(metadata([a, b])), anchor), null);
+  assert.equal(uniqueTarget(parsed(metadata([node(1, text)])), anchor), null);
+  assert.equal(parsed(metadata([block(1, text, {shape: 'invalid'})])), null);
+  const to = (nodes, extra) => parsed(metadata(nodes, {edition: '9007199254740994', ...extra}));
+  for (const dest of [to([a, b]), to([a], {page: 'other.html'}), to([], {available: false}), to([]),
+    to([block(1, text + ' ')]), to([block(1, text, {kind: 'heading', tag: 'h1'})]),
+    to([block(1, text, {shape: 'B'.repeat(43)})]), to([node(1, text)])]) {
+    assert.equal(uniqueTarget(dest, anchor, proof), null);
+  }
+  assert.equal(uniqueTarget(to([a]), anchor, proof).anchor.quote, text);
+});
+
+test('figures need unchanged verified media, never just a matching caption', () => {
+  const figure = digest => block(1, 'Photo', {kind: 'figure', tag: 'img', digest});
+  const source = parsed(metadata([figure('a'.repeat(64))]));
+  const anchor = anchored(source, wholeTarget(source, 1));
+  const {proof} = uniqueTarget(source, anchor);
+  for (const digest of [undefined, 'b'.repeat(64)]) {
+    const replacement = parsed(metadata([figure(digest)], {edition: '9007199254740994'}));
+    assert.equal(uniqueTarget(replacement, anchor, proof), null);
+  }
+});
+
+test('exact logical lines move as a unique span including blank lines, without closest-line guesses', () => {
+  const page = (edition, ...texts) => parsed(metadata(texts.map((text, i) => line(i + 1, text)),
+    {page: 'text.txt', edition}));
+  const from = page('1', 'one', '', 'three', 'one');
+  const anchor = anchored(from, linesTarget(from, 1, 3));
+  const {proof} = uniqueTarget(from, anchor);
+  const to = page('2', 'one', 'one', '', 'three', 'edited');
+  const result = uniqueTarget(to, anchor, proof);
+  assert.deepEqual(result.anchor, anchored(to, linesTarget(to, 2, 4)));
+  assert.deepEqual(savedNodes(to, [result.anchor]), [2, 3, 4]);
+  assert.equal(uniqueTarget(from, anchored(from, wholeTarget(from, 2))), null, 'no blank-only evidence');
+  assert.equal(uniqueTarget(page('3', 'one', ' ', 'three'), anchor, proof), null);
+  const dup = page('3', 'one', '', 'three', 'one', '', 'three');
+  assert.equal(uniqueTarget(dup, anchor, proof), null);
+  assert.equal(uniqueTarget(dup, anchored(dup, linesTarget(dup, 1, 3))), null);
+});
 
 test('saved IDs only represent verified current anchors, including exact ranges', () => {
   const meta = parsed(metadata([node(1, 'e\u0301 first'), node(2, 'second'),

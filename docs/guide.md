@@ -207,7 +207,24 @@ tab. Choose **Comments** → **Resume draft** to continue, or **Cancel** to
 discard it. Turn Comment mode off to follow links. Older editions without a
 review rendition remain readable.
 
-A gray outline marks a verified saved target. Use **Comments** to read, copy or reveal; unmatched labels stay plain text and Demi does not substitute a similar target. Drafts are local to the browser origin, including port. After republishing, reload and reattach earlier comments to current targets; a recreated key starts a new set. Copy drafts before clearing browser data.
+A gray outline marks a verified saved target. Choose **Comments** to read,
+copy or reveal it. Saved comments stay in this browser profile at this
+origin (including the port). Recreating a key starts a new notebook.
+
+**If the review changes while you're commenting**, save or copy what you're
+typing **before reloading** the same link. Unsaved editor text lives only
+in that tab. If another tab has already updated the notebook, copy your
+draft instead of overwriting those changes. **Copy all** is also available
+in the editor after a failed save.
+
+On reload, Demi reattaches unsent comments to unchanged targets that were
+unique in both editions of the same entry. A selected phrase can repeat:
+the entire block must match, with the selection at the same offsets. Edits
+to other paragraphs or shifts in line numbers needn't break the match.
+For a changed, missing or duplicated target, or an older comment without
+enough evidence, the earlier quote stays available. Use **Reattach** to
+choose and confirm a new target or **Copy all** to keep the text. Reloading
+never sends feedback or moves a previously submitted batch.
 
 ### Submit a review
 
@@ -215,7 +232,7 @@ In **Comments**, verify the numbers and creator, then **Send to creating agent**
 
 When comments call for changes, the creator should revise and republish at the same link without waiting for approval. The owner can approve the artifact in a comment, by direct message or through the coordinating parent. Anyone holding the link can submit comments; the link does not identify the sender or authorize changes outside the review.
 
-“Delivery held” means the batch was not sent. In Demi, check for open decisions, a stopped or attached publisher, held input, compaction, or a coordination change. After resolving the blocker, use **Retry delivery** on the unchanged batch for the current edition. **Check receipt**, when offered, only checks the stored outcome. If delivery is unconfirmed, check the publisher's chat and held input; do not resend. If the edition changed or the original batch no longer matches, keep or copy the comments and review them against the current edition. Nothing retries on reload or restart. Each batch is limited to 64 KiB JSON; submitted batches remain through republishing but are deleted with the artifact. Removing an artifact cannot recall input already delivered to Pi.
+“Delivery held” means the batch was not sent. In Demi, check for open decisions, a stopped or attached publisher, held input, compaction, or a coordination change. After resolving the blocker, use **Retry delivery** on the unchanged batch for the current edition. **Check receipt**, when offered, only checks the stored outcome. If delivery is unconfirmed, check the publisher's chat and held input; do not resend. If the edition changed or the original batch no longer matches, keep or copy the comments and review them against the current edition. Nothing retries on reload or restart. The viewer sends one batch of up to 64 KiB JSON, never a partial review. If there isn't room for the batch or its receipt, use **Copy all** before shortening or deleting comments. Submitted batches remain through republishing but are deleted with the artifact. Removing an artifact cannot recall input already delivered to Pi.
 
 With artifact hosting and ntfy set up, optional [artifact-link alerts](#phone-notifications) put the exact review link in the tap target. Only enable this for a trusted notification server and topic.
 
@@ -320,7 +337,7 @@ Workspace placement is not a privacy boundary. Like other leads, these projects 
 
 **Before the first repository-bound New project**, back up the quiesced registry and session data. A successful bound create advances to Registry 7, or Registry 8 if General already used `/new`; the first `/new` after Registry 7 also advances to Registry 8. Opening the picker, refused creates and unbound creates do not activate those markers. Older daemons refuse Registry 7 or 8 rather than dropping saved bindings. Use a matching runtime; do not edit the marker or discard binding records to downgrade.
 
-Before rolling back to a viewer without **Retry delivery**, copy any comments you still need from **Comments**. An older viewer may refuse to read a notebook that contains newer delivery metadata; it does not erase the notebook. Saved server-side review receipts are not replayed on restart or rollback.
+Before rolling back to an older viewer, copy any comments you still need from **Comments**. An older viewer may refuse to read a notebook that contains newer delivery or reattachment metadata; it does not erase the notebook. Saved server-side review receipts are not replayed on restart or rollback.
 
 Protocol 9 operations require the matching daemon; a new TUI does not add them to an old daemon. Restart the daemon and relaunch Pi to load its matching bridge. Protocol 8 removed the old feature-review CLI, TUI, bridge tool and RPCs: remove `publish_feature_handoff` from tool lists or scripts. Legacy `reviews.db` and sidecars are unused and left untouched; preserve them in a quiesced backup if old records matter.
 

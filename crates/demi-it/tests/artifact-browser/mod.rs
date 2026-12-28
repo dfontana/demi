@@ -1,4 +1,6 @@
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde_json::json;
 
@@ -29,7 +31,7 @@ fn chromium_path() -> PathBuf {
     chromium
 }
 
-fn run_browser(
+fn browser_command(
     world: &World,
     chromium: &Path,
     browser_dir: &Path,
@@ -37,7 +39,7 @@ fn run_browser(
     url: &str,
     adapter_port: &str,
     expected_creator: Option<&str>,
-) {
+) -> Command {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/artifact-browser/journey.cjs");
     let mut command = world.cmd("node");
     command
@@ -55,9 +57,29 @@ fn run_browser(
     if let Some(creator) = expected_creator {
         command.arg(creator);
     }
-    let out = command
-        .output()
-        .expect("run the dependency-free browser test with Node");
+    command
+}
+
+fn run_browser(
+    world: &World,
+    chromium: &Path,
+    browser_dir: &Path,
+    phase: &str,
+    url: &str,
+    adapter_port: &str,
+    expected_creator: Option<&str>,
+) {
+    let out = browser_command(
+        world,
+        chromium,
+        browser_dir,
+        phase,
+        url,
+        adapter_port,
+        expected_creator,
+    )
+    .output()
+    .expect("run the dependency-free browser test with Node");
     assert!(
         out.status.success(),
         "browser phase {phase}: {}\n{}",
@@ -238,6 +260,120 @@ pub(super) fn markdown_journey() {
         None,
     );
     world.check_script_exit("markdown-reporter");
+    world.stop_daemon();
+}
+
+fn reload_fixture(markdown: bool, updated: bool) -> String {
+    let heading = |level, text| {
+        if markdown {
+            format!("{} {text}\n\n", "#".repeat(level))
+        } else {
+            format!("<h{level}>{text}</h{level}>\n")
+        }
+    };
+    let paragraph = |text| {
+        if markdown {
+            format!("{text}\n\n")
+        } else {
+            format!("<p>{text}</p>\n")
+        }
+    };
+    let mut body = heading(1, "Threshold review");
+    if updated {
+        body.push_str(&paragraph("New opening paragraph."));
+    }
+    let ambiguous = "This exact block is ambiguous.";
+    for text in [
+        "A previously submitted block.",
+        "🧪 same snippet or same snippet!",
+        "🧪 same snippet or same snippet?",
+        "Keep this whole block.",
+        ambiguous,
+        if updated {
+            "The threshold is twenty."
+        } else {
+            "The threshold was ten."
+        },
+    ] {
+        body.push_str(&paragraph(text));
+    }
+    if updated {
+        body.push_str(&heading(2, "Another heading"));
+        body.push_str(&paragraph(ambiguous));
+    }
+    body
+}
+
+pub(super) fn reload_journey() {
+    let chromium = chromium_path();
+    let mut world = World::socket_only();
+    record_stage_on_launch(&mut world);
+    let shelf = Shelf::ephemeral();
+    shelf.config(&world);
+    world.start_daemon(&[]);
+    assert_eq!(
+        list(&world, None)["status"],
+        "ready",
+        "{}",
+        world.daemon_logs()
+    );
+    let mut owner = world.client();
+    for (phase, entry) in [("reload-md", "review.md"), ("reload-html", "review.html")] {
+        let (id, stage) = launch(&world, phase, None);
+        let inputs = stage.join(phase);
+        fs::create_dir_all(&inputs).unwrap();
+        let staged = inputs.join(entry);
+        let markdown = entry.ends_with(".md");
+        fs::write(&staged, reload_fixture(markdown, false)).unwrap();
+        let first = publish(&world, &id, phase, "Reload review", &[entry]);
+        let url = first["receipt"]["url"].as_str().unwrap();
+        assert!(shelf.path(url).starts_with("/r/"));
+        owner.ok("agents.stop", json!({"id":id,"mode":"kill"}));
+        owner.until(&id, "stopped", |row| row["lifecycle"]["state"] == "stopped");
+
+        let browser_dir = world.path(phase);
+        fs::create_dir(&browser_dir).unwrap();
+        let adapter_port = Shelf::ephemeral().0.port().to_string();
+        // An end-of-file without the acknowledgement makes Node fail and
+        // close Chromium even if a publication assertion unwinds here.
+        let mut child = browser_command(
+            &world,
+            &chromium,
+            &browser_dir,
+            phase,
+            url,
+            &adapter_port,
+            None,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let ready = line == "ready to republish\n";
+        let mut gate = child.stdin.take().unwrap();
+        if ready {
+            fs::write(&staged, reload_fixture(markdown, true)).unwrap();
+            let second = publish(&world, &id, phase, "Reload review, revised", &[entry]);
+            assert_eq!(second["created"], false);
+            assert_eq!(second["receipt"]["url"], url);
+            let _ = gate.write_all(b"reload\n");
+        }
+        drop(gate);
+        let out = child.wait_with_output().unwrap();
+        stdout.read_to_string(&mut line).unwrap();
+        assert!(
+            ready && out.status.success(),
+            "browser phase {phase}: {line}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        print!("{line}");
+        assert_eq!(world.row(phase)["lifecycle"]["state"], "stopped");
+        assert!(!world.agent_dir(&id).join("events.2.log").exists());
+    }
     world.stop_daemon();
 }
 

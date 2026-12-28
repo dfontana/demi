@@ -923,6 +923,12 @@ fn annotation_markdown_large_manifest_browser_journey() {
 
 #[test]
 #[ignore = "requires an explicit path to a locally cached headless Chromium"]
+fn annotation_reload_browser_journey() {
+    artifact_browser::reload_journey();
+}
+
+#[test]
+#[ignore = "requires an explicit path to a locally cached headless Chromium"]
 fn annotation_feedback_browser_journey() {
     artifact_browser::feedback_journey();
 }
