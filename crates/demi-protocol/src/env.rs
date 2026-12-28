@@ -23,6 +23,8 @@ pub const LIGHTWEIGHT_LEAD: &str = "DEMI_LIGHTWEIGHT_LEAD";
 /// Immutable canonical source bound to a workspace-free project, otherwise unset.
 /// This is launch context, not evidence of a current workspace or grant.
 pub const PROJECT_REPOSITORY: &str = "DEMI_PROJECT_REPOSITORY";
+/// Versioned one-session MCP scope. Only an explicitly configured lead gets it.
+pub const PROJECT_MCP: &str = "DEMI_PROJECT_MCP";
 /// Writer generation for live headless panel registration; empty when attached.
 pub const PANEL_LAUNCH: &str = "DEMI_PANEL_LAUNCH";
 /// The agent's cache directory. A launch without one removes any
@@ -92,7 +94,9 @@ pub const STORAGE_ENV: &[&str] = &[
 pub fn validate_dispatch_env(env: &BTreeMap<String, String>) -> Result<(), String> {
     let names: Vec<_> = env
         .keys()
-        .filter(|name| is_storage_env(name) || name.as_str() == PROJECT_REPOSITORY)
+        .filter(|name| {
+            is_storage_env(name) || matches!(name.as_str(), PROJECT_REPOSITORY | PROJECT_MCP)
+        })
         .map(String::as_str)
         .collect();
     if names.is_empty() {
@@ -134,6 +138,11 @@ mod tests {
         assert!(error.contains(PROJECT_REPOSITORY));
         assert!(!error.contains("/spoof"));
         env.remove(PROJECT_REPOSITORY);
+        env.insert(PROJECT_MCP.into(), "spoof".into());
+        let error = validate_dispatch_env(&env).unwrap_err();
+        assert!(error.contains(PROJECT_MCP));
+        assert!(!error.contains("spoof"));
+        env.remove(PROJECT_MCP);
         assert_eq!(validate_dispatch_env(&env), Ok(()));
     }
 }

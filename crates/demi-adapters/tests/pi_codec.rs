@@ -44,6 +44,102 @@ fn feed(c: &mut PiCodec, recs: &[Value]) -> Vec<AgentEvent> {
 }
 
 #[test]
+fn project_mcp_probe_markers_are_exact_launch_scoped_and_private() {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut driver = PiCodec::new(AgentId::from("w1"), 7, "s1", "/repo");
+    let legacy_entry = json!({
+        "type": "custom",
+        "id": "legacy-mcp-enabled",
+        "parentId": null,
+        "timestamp": "2026-06-01T12:00:00.000Z",
+        "customType": "mcp-project-enabled-v1",
+        "data": {"projectSeed": "legacy-seed", "projectIdentity": "legacy-identity"},
+    });
+    let appended = json!({"type": "entry_appended", "entry": legacy_entry.clone()});
+    assert!(
+        driver
+            .decode(appended.to_string().as_bytes(), Timestamp(0))
+            .is_empty()
+    );
+    assert_eq!(
+        demi_adapters::driver::Driver::project_mcp_digest(&driver),
+        None
+    );
+    let hydrated = demi_adapters::pi::hydrate_entries(
+        AgentId::from("w1"),
+        std::path::Path::new("/repo"),
+        &json!({"entries": [legacy_entry], "leafId": "legacy-mcp-enabled"}),
+        None,
+        Timestamp(0),
+    )
+    .unwrap();
+    assert!(hydrated.is_empty());
+
+    let marker = |text: String| {
+        json!({
+            "type": "extension_ui_request",
+            "method": "setStatus",
+            "statusKey": "demi.projectMcp.v1",
+            "statusText": text,
+        })
+    };
+
+    let valid = marker(json!({"launch": 7, "digest": digest}).to_string());
+    assert!(
+        driver
+            .decode(valid.to_string().as_bytes(), Timestamp(1))
+            .is_empty()
+    );
+    assert_eq!(
+        demi_adapters::driver::Driver::project_mcp_digest(&driver),
+        Some(digest)
+    );
+
+    let wrong_launch = marker(json!({"launch": 8, "digest": "f".repeat(64)}).to_string());
+    assert!(
+        driver
+            .decode(wrong_launch.to_string().as_bytes(), Timestamp(2))
+            .is_empty()
+    );
+    assert_eq!(
+        demi_adapters::driver::Driver::project_mcp_digest(&driver),
+        Some(digest)
+    );
+
+    for text in [
+        "{malformed".to_owned(),
+        json!({"launch": 7, "digest": "A".repeat(64)}).to_string(),
+        json!({"launch": 7, "digest": "f".repeat(63)}).to_string(),
+        json!({"launch": 7, "digest": digest, "extra": true}).to_string(),
+    ] {
+        let mut malformed = PiCodec::new(AgentId::from("w1"), 7, "s1", "/repo");
+        let request = marker(text);
+        assert!(
+            malformed
+                .decode(request.to_string().as_bytes(), Timestamp(3))
+                .is_empty()
+        );
+        assert_eq!(
+            demi_adapters::driver::Driver::project_mcp_digest(&malformed),
+            None
+        );
+    }
+
+    let mut wrong_method = PiCodec::new(AgentId::from("w1"), 7, "s1", "/repo");
+    let mut request = marker(json!({"launch": 7, "digest": digest}).to_string());
+    request["method"] = json!("notify");
+    assert!(
+        wrong_method
+            .decode(request.to_string().as_bytes(), Timestamp(4))
+            .is_empty()
+    );
+    assert_eq!(
+        demi_adapters::driver::Driver::project_mcp_digest(&wrong_method),
+        None
+    );
+}
+
+#[test]
 fn logged_origins_reach_normalized_users_in_delivery_order_and_replay() {
     // Pi echoes no `_meta`; follow-up is submitted first but steer arrives first.
     let records = vec![

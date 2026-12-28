@@ -169,6 +169,24 @@ impl Harness for PiHarness {
         }
         Ok(())
     }
+    fn validate_project_mcp(&self) -> Result<(), String> {
+        self.validate_project_session_command()?;
+        if let Some(option) = self.command.iter().skip(1).find_map(|arg| {
+            let option = arg
+                .split_once('=')
+                .map_or(arg.as_str(), |(option, _)| option);
+            matches!(
+                option,
+                "--agent-dir" | "--mcp" | "--no-mcp" | "--no-extensions" | "-ne"
+            )
+            .then_some(option)
+        }) {
+            return Err(format!(
+                "the configured Pi launch option {option} conflicts with project MCP selection"
+            ));
+        }
+        Ok(())
+    }
     fn launch_thinking_levels(&self) -> &'static [&'static str] {
         LAUNCH_THINKING_LEVELS
     }
@@ -801,6 +819,52 @@ mod tests {
     }
 
     #[test]
+    fn project_mcp_validation_rejects_conflicts_but_not_model_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(dir.path());
+        assert_eq!(h.validate_project_mcp(), Ok(()));
+
+        for args in [
+            vec!["--agent-dir", "/other-profile"],
+            vec!["--agent-dir=/other-profile"],
+            vec!["--mcp=server"],
+            vec!["--mcp", "server"],
+            vec!["--no-mcp"],
+            vec!["--no-extensions"],
+            vec!["-ne"],
+            vec!["--continue"],
+            vec!["--resume"],
+            vec!["--no-session"],
+            vec!["--session=/other/session.jsonl"],
+            vec!["--fork"],
+            vec!["--print", "prompt"],
+            vec!["-r", "/other/session.jsonl"],
+            vec!["-c"],
+            vec!["@options.json"],
+        ] {
+            let mut conflicting = h.clone();
+            conflicting
+                .command
+                .extend(args.iter().map(|arg| (*arg).to_owned()));
+            assert!(conflicting.validate_project_mcp().is_err(), "{args:?}");
+        }
+
+        for args in [
+            vec!["--model=anthropic/claude"],
+            vec!["--thinking=high"],
+            vec!["--provider=anthropic"],
+            vec!["--api-key=inline"],
+        ] {
+            let mut model_control = h.clone();
+            model_control
+                .command
+                .extend(args.iter().map(|arg| (*arg).to_owned()));
+            assert_eq!(model_control.validate_project_mcp(), Ok(()), "{args:?}");
+            assert!(model_control.validate_project_launch_options().is_err());
+        }
+    }
+
+    #[test]
     fn regular_mcp_selection_keeps_explicit_owner_denials() {
         let dir = tempfile::tempdir().unwrap();
         let h = harness(dir.path());
@@ -841,6 +905,7 @@ mod tests {
         );
         let mut disabled = inherit;
         disabled.mcp = Some(&McpSel::None);
+        assert_eq!(h.validate_project_mcp(), Ok(()));
         for headless in [true, false] {
             let disabled = Launch {
                 headless,

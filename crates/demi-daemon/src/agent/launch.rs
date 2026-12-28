@@ -17,6 +17,7 @@ use demi_protocol::ids::Cursor;
 use demi_protocol::project::valid_project_model;
 use demi_protocol::transcript::Transcript;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::Stdio as Pipe;
 use tokio::process::Command;
@@ -362,6 +363,9 @@ impl Actor {
         }
         let places = crate::cache::places(&self.d, &rec).await?;
         let mut env = attach::writer_env(&self.d, &rec, true, &places).await?;
+        let required_mcp = env
+            .get(demi_protocol::env::PROJECT_MCP)
+            .map(|raw| format!("{:x}", Sha256::digest(raw.as_bytes())));
         env.insert(demi_protocol::env::PANEL_LAUNCH.into(), n.to_string());
         let unset = attach::unset(cfg, &places, &env);
         let env: Vec<_> = env.into_iter().collect();
@@ -463,6 +467,9 @@ impl Actor {
         self.codec = Some(self.launch_driver(n, rec.cwd));
         self.owner_prompt = None;
         self.d.reg.clear_live(&self.id);
+        if let Some(expected) = required_mcp {
+            self.confirm_project_mcp(&expected).await?;
+        }
         if startup != Startup::FileOpening
             && let Some(expected) = required_model.as_deref()
         {
@@ -504,6 +511,40 @@ impl Actor {
             self.hydrate().await?;
         }
         Ok(())
+    }
+
+    /// Session-start confirmation comes directly from the compatible MCP
+    /// extension. No dependence on bridge registration or hook ordering;
+    /// no input (including held files) is staged before this gate opens.
+    pub(super) async fn confirm_project_mcp(&mut self, expected: &str) -> Result<()> {
+        let failure = "Project MCP not confirmed; check the compatible Pi extension and original server definitions, then Resume; no prompt sent";
+        let mut shutdown = self.d.shutdown_signal();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            tokio::select! {
+                biased;
+                () = async { let _ = shutdown.wait_for(|closing| *closing).await; } => {
+                    return Err("demid is shutting down".into());
+                }
+                _ = tokio::time::sleep_until(deadline) => return Err(failure.into()),
+                event = super::next_pipe(&mut self.conn) => self.pipe_event(event).await,
+            }
+            if self.transport_error.is_some()
+                || !self.conn.as_ref().is_some_and(Stdio::accepts_input)
+            {
+                return Err(failure.into());
+            }
+            if let Some(actual) = self
+                .codec
+                .as_ref()
+                .and_then(|codec| codec.project_mcp_digest())
+            {
+                if actual != expected {
+                    return Err(failure.into());
+                }
+                return self.d.require_open();
+            }
+        }
     }
 
     pub(super) async fn confirm_launch_model(&mut self, expected: &str) -> Result<()> {

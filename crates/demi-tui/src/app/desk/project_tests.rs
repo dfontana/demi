@@ -1,4 +1,5 @@
 mod files;
+mod mcp;
 
 use super::tests::{key, paint, populated};
 use super::*;
@@ -1225,7 +1226,7 @@ fn first_send_requires_a_visible_exact_draft_and_a_fresh_gesture() {
 fn unsupported_slash_never_falls_through_to_a_start_or_general() {
     for text in [
         "/compact",
-        " \t/mcp",
+        " \t/mcp unexpected-argument",
         "/skill:unknown argument",
         "!echo hello",
         "/model fake/x",

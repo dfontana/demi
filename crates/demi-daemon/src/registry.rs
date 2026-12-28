@@ -10,6 +10,7 @@ pub(crate) use lightweight::opening_digest;
 mod live;
 mod live_schema;
 mod opening;
+mod project_mcp;
 mod project_updates;
 mod result_sources;
 mod topics;
@@ -41,6 +42,21 @@ use serde::{Deserialize, Serialize};
 use crate::util::{Result, ctx, now};
 
 const SCHEMA_VERSION: &str = "2";
+
+fn supported_schema(version: &str) -> bool {
+    matches!(
+        version,
+        SCHEMA_VERSION
+            | authority::SCHEMA_VERSION
+            | lightweight::SCHEMA_VERSION
+            | lightweight::OPTIONS_SCHEMA_VERSION
+            | conversations::SCHEMA_VERSION
+            | lightweight::REPOSITORY_SCHEMA_VERSION
+            | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+            | live_schema::SCHEMA_VERSION
+            | project_mcp::VERSION
+    )
+}
 
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -491,21 +507,9 @@ impl Registry {
             } else {
                 None
             };
-            if !matches!(
-                version.as_deref(),
-                Some(
-                    SCHEMA_VERSION
-                        | authority::SCHEMA_VERSION
-                        | lightweight::SCHEMA_VERSION
-                        | lightweight::OPTIONS_SCHEMA_VERSION
-                        | conversations::SCHEMA_VERSION
-                        | lightweight::REPOSITORY_SCHEMA_VERSION
-                        | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
-                        | live_schema::SCHEMA_VERSION
-                )
-            ) {
+            if !version.as_deref().is_some_and(supported_schema) {
                 return Err(format!(
-                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}, {}, {}, {}, {}); \
+                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}, {}, {}, {}, {}, {}); \
                      no automatic migration or reset. See docs/guide.md before switching versions",
                     version.as_deref().unwrap_or("unknown"),
                     path.display(),
@@ -516,10 +520,19 @@ impl Registry {
                     lightweight::REPOSITORY_SCHEMA_VERSION,
                     lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION,
                     live_schema::SCHEMA_VERSION,
+                    project_mcp::VERSION,
                 ));
             }
+            let mcp_active = version.as_deref() == Some(project_mcp::VERSION);
+            project_mcp::check_schema(&conn, mcp_active)?;
+            // MCP inherits all earlier schema requirements and the v9 rotation flag.
+            let version = if mcp_active {
+                Some(live_schema::SCHEMA_VERSION)
+            } else {
+                version.as_deref()
+            };
             if matches!(
-                version.as_deref(),
+                version,
                 Some(
                     authority::SCHEMA_VERSION
                         | lightweight::SCHEMA_VERSION
@@ -540,7 +553,7 @@ impl Registry {
                 ))?;
             }
             if matches!(
-                version.as_deref(),
+                version,
                 Some(
                     lightweight::SCHEMA_VERSION
                         | lightweight::OPTIONS_SCHEMA_VERSION
@@ -554,7 +567,7 @@ impl Registry {
                     .map_err(ctx("incompatible registry: missing lightweight project ledger"))?;
             }
             if matches!(
-                version.as_deref(),
+                version,
                 Some(
                     lightweight::OPTIONS_SCHEMA_VERSION
                         | conversations::SCHEMA_VERSION
@@ -571,7 +584,7 @@ impl Registry {
                 ))?;
             }
             if matches!(
-                version.as_deref(),
+                version,
                 Some(
                     lightweight::REPOSITORY_SCHEMA_VERSION
                         | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
@@ -592,12 +605,10 @@ impl Registry {
                 .map_err(ctx(
                     "incompatible registry schema: missing turn identity; see docs/guide.md",
                 ))?;
-            let live_rotation = live_schema::check_schema(
-                &conn,
-                version.as_deref() == Some(live_schema::SCHEMA_VERSION),
-            )?;
+            let live_rotation =
+                live_schema::check_schema(&conn, version == Some(live_schema::SCHEMA_VERSION))?;
             rotation_schema = live_rotation.unwrap_or(matches!(
-                version.as_deref(),
+                version,
                 Some(
                     conversations::SCHEMA_VERSION | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
                 )
@@ -625,6 +636,7 @@ impl Registry {
             .map_err(ctx("project authority schema"))?;
         tx.execute_batch(lightweight::DDL)
             .map_err(ctx("lightweight project schema"))?;
+        project_mcp::install(&tx).map_err(ctx("project MCP schema"))?;
         live_schema::install(&tx).map_err(ctx("live handoff schema"))?;
         tx.execute_batch(opening::DDL)
             .map_err(ctx("lightweight opening schema"))?;
@@ -3238,7 +3250,13 @@ mod tests {
     #[test]
     fn incompatible_registry_is_refused_before_schema_or_journal_changes() {
         // Also refuse a partial registry claiming the current version.
-        for version in [Some("1"), Some("999"), None, Some(SCHEMA_VERSION)] {
+        for version in [
+            Some("1"),
+            Some("10"),
+            Some("999"),
+            None,
+            Some(SCHEMA_VERSION),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("demi.db");
             let db = Connection::open(&path).unwrap();

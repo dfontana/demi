@@ -196,6 +196,10 @@ impl Driver for PiCodec {
         self.run_generation
     }
 
+    fn project_mcp_digest(&self) -> Option<&str> {
+        PiCodec::project_mcp_digest(self)
+    }
+
     fn has_open_requests(&self) -> bool {
         !self.dialogs.is_empty()
     }

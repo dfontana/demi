@@ -195,6 +195,7 @@ enum Action {
     NewProject(AgentId),
     ProjectPrompt(project_start::PromptAction),
     ProjectLaunch(AgentId, u64, super::PickerKind),
+    ProjectMcp(AgentId, u64),
     ProjectRepository(AgentId, u64),
     DoneProjectPrompt(project_start::PromptAction),
     RenameProject(AgentId, AgentId, u64),
@@ -1161,6 +1162,7 @@ impl App {
                 self.open_project_prompt()
             }
             Action::ProjectPrompt(intent) => self.activate_project_prompt_action(intent),
+            Action::ProjectMcp(root, visit) => self.activate_project_mcp_control(root, visit),
             Action::ProjectLaunch(root, visit, kind) => {
                 self.activate_project_launch_control(root, visit, kind)
             }
@@ -1490,6 +1492,18 @@ impl App {
                 | Page::RenameProject(..) => {}
             }
         }
+    }
+
+    pub(super) fn paint_project_mcp_footer_hit(&mut self, area: Rect) {
+        if let Some((params, visit)) = self.project_mcp_context() {
+            self.desk.hits.push(Hit {
+                area,
+                action: Action::ProjectMcp(params.director_id, visit),
+            });
+        }
+    }
+
+    pub(super) fn finish_desk_paint(&mut self) {
         if self
             .desk
             .press

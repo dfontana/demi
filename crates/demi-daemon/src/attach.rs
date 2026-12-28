@@ -220,7 +220,15 @@ pub(crate) fn argv(d: &Daemon, rec: &AgentRecord, headless: bool) -> Result<Vec<
         Err(error) if error.kind() == ErrorKind::NotFound => false,
         Err(error) => return Err(format!("canonical writer cwd: {error}")),
     };
-    configured_argv(&d.cfg, rec, headless, private_cwd)
+    let mcp = if d.reg.project_mcp(&rec.id)?.is_some() {
+        // Keep stock MCP off; the scoped extension consumes only its
+        // dedicated launch handoff, never --mcp or a parent snapshot.
+        d.cfg.harness.validate_project_mcp()?;
+        Some(&McpSel::None)
+    } else {
+        mcp_selection(&d.cfg, rec)
+    };
+    configured_argv(&d.cfg, rec, headless, private_cwd, mcp)
 }
 
 fn configured_argv(
@@ -228,6 +236,7 @@ fn configured_argv(
     rec: &AgentRecord,
     headless: bool,
     private_cwd: bool,
+    mcp: Option<&McpSel>,
 ) -> Result<Vec<String>> {
     cfg.harness.argv(&Launch {
         agent: &rec.id,
@@ -243,7 +252,7 @@ fn configured_argv(
         } else {
             &[]
         },
-        mcp: mcp_selection(cfg, rec),
+        mcp,
         private_cwd,
         headless,
     })
@@ -282,6 +291,7 @@ pub(crate) fn env(
     env.remove(env::SCRATCH_DIR);
     env.remove(env::ARTIFACT_STAGE);
     env.remove(env::PROJECT_REPOSITORY);
+    env.remove(env::PROJECT_MCP);
     env.remove(env::LIGHTWEIGHT_LEAD);
     if let Some(cache) = &places.cache {
         env.insert(env::CACHE_DIR.into(), cache.to_string_lossy().into_owned());
@@ -342,7 +352,12 @@ pub(crate) async fn writer_env(
     places: &crate::config::Places,
 ) -> Result<BTreeMap<String, String>> {
     let mut env = env(&d.cfg, rec, headless, places)?;
-    if let Some(repository) = d.reg.project_repository(&rec.id)? {
+    let repository = d.reg.project_repository(&rec.id)?;
+    if let Some(handoff) = crate::mcp::project_handoff(d, rec, repository.as_ref()).await? {
+        env.remove(MCP_SNAPSHOT_ENV);
+        env.insert(env::PROJECT_MCP.into(), handoff);
+    }
+    if let Some(repository) = repository {
         env.insert(env::PROJECT_REPOSITORY.into(), repository.source);
     }
     d.artifacts.stage_env(&rec.id, &mut env).await;
@@ -362,6 +377,8 @@ pub(crate) fn unset(
         env::SCRATCH_DIR.to_owned(),
         env::ARTIFACT_STAGE.to_owned(),
         env::PROJECT_REPOSITORY.to_owned(),
+        env::PROJECT_MCP.to_owned(),
+        MCP_SNAPSHOT_ENV.to_owned(),
         env::LIGHTWEIGHT_LEAD.to_owned(),
         env::CARGO_TARGET_DIR.to_owned(),
         env::CARGO_BUILD_TARGET_DIR.to_owned(),
@@ -655,7 +672,9 @@ mod tests {
             ] {
                 lead.spec.mcp = selection;
                 let launch_env = env(&cfg, &lead, headless, &places).unwrap();
-                let launch = configured_argv(&cfg, &lead, headless, true).unwrap();
+                let launch =
+                    configured_argv(&cfg, &lead, headless, true, mcp_selection(&cfg, &lead))
+                        .unwrap();
                 assert_eq!(launch_env[MCP_SNAPSHOT_ENV], expected_snapshot);
                 assert_eq!(launch.iter().any(|arg| arg == "--no-mcp"), no_mcp);
                 assert_eq!(
@@ -801,6 +820,7 @@ mod tests {
             (env::SCRATCH_DIR, "/wrong/scratch"),
             (env::ARTIFACT_STAGE, "/wrong/stage"),
             (env::PROJECT_REPOSITORY, "/wrong/repo"),
+            (env::PROJECT_MCP, "spoofed"),
             (env::LIGHTWEIGHT_LEAD, "1"),
             (env::CARGO_TARGET_DIR, "/wrong/target"),
             (env::CARGO_BUILD_TARGET_DIR, "/wrong/build"),
@@ -841,12 +861,14 @@ mod tests {
         }
         assert!(!resolved.contains_key(env::ARTIFACT_STAGE));
         assert!(!resolved.contains_key(env::PROJECT_REPOSITORY));
+        assert!(!resolved.contains_key(env::PROJECT_MCP));
         assert!(!resolved.contains_key(env::LIGHTWEIGHT_LEAD));
         assert_eq!(
             unset(&d.cfg, &places, &resolved),
             [
                 env::ARTIFACT_STAGE,
                 env::LIGHTWEIGHT_LEAD,
+                env::PROJECT_MCP,
                 env::PROJECT_REPOSITORY
             ]
         );

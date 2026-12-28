@@ -363,7 +363,12 @@ impl App {
         }) || (self.project_prompt_page()
             && matches!(
                 action,
-                Some(LeaderAction::Model | LeaderAction::Thinking | LeaderAction::Repository)
+                Some(
+                    LeaderAction::Model
+                        | LeaderAction::Thinking
+                        | LeaderAction::Repository
+                        | LeaderAction::Mcp
+                )
             ))
         {
             // Suppress explicit repeat events even when registry drift cancels
@@ -1049,6 +1054,7 @@ impl App {
                     | A::Model
                     | A::Thinking
                     | A::Repository
+                    | A::Mcp
             );
         }
         if self.key_desk_is_open() && matches!(action, A::Open(LeaderMenu::Agent) | A::Agent(_)) {
@@ -1135,6 +1141,7 @@ impl App {
             }
             A::Repository if self.project_repository_controls_available() => true,
             A::Model | A::Thinking => addressed && current && !self.mutation_pending(),
+            A::Mcp if self.project_prompt_page() => self.project_mcp_controls_available(),
             A::Mcp => {
                 addressed && current && self.key_chat_controls_visible() && self.key_mcp_available()
             }
@@ -1194,6 +1201,7 @@ impl App {
             A::Repository if self.project_prompt_page() => self.open_project_repository_field(),
             A::Model => self.open_leader_model_picker(),
             A::Thinking => self.cycle_thinking(),
+            A::Mcp if self.project_prompt_page() => self.open_project_mcp(false),
             A::Mcp => self.key_open_mcp(),
             A::Board => self.key_open_agent_board(),
             A::RepoBoards => self.key_open_repo_boards(),

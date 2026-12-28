@@ -648,6 +648,7 @@ fn later_project_launch_options_cannot_downgrade_rotation_fence() {
             model: Some("provider/model".into()),
             thinking: Some("high".into()),
             repository: None,
+            mcp: None,
         };
         let intent = LaunchIntent {
             prompt: Some(Prompt {
@@ -712,6 +713,7 @@ fn binding_and_rotation_fences_compose_in_either_order() {
             model: None,
             thinking: None,
             repository: Some("/alias checkout".into()),
+            mcp: None,
         };
         let intent = LaunchIntent {
             prompt: Some(Prompt {

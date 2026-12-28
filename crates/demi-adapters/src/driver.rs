@@ -80,6 +80,11 @@ pub trait Harness: Debug + Send + Sync {
     fn validate_project_launch_options(&self) -> Result<(), String> {
         Err("this harness has no project launch options".into())
     }
+    /// Validate that a project MCP selection can be applied without being
+    /// overridden or disabled by configured launcher/session options.
+    fn validate_project_mcp(&self) -> Result<(), String> {
+        Err("this harness has no project MCP selection".into())
+    }
     /// The session a new agent starts on.
     fn new_session(&self, agent: &AgentId) -> SessionRef;
     /// Can Demi select a specific persistent session for a conversation change?
@@ -269,6 +274,11 @@ pub trait Driver: Send {
     /// automatic retries inside an unsettled run do not advance it.
     fn run_generation(&self) -> u64 {
         0
+    }
+    /// Digest emitted by the current launch's private project-MCP startup
+    /// probe, when the harness supplied a valid marker.
+    fn project_mcp_digest(&self) -> Option<&str> {
+        None
     }
     fn has_open_requests(&self) -> bool;
     fn idle(&self) -> Idle;

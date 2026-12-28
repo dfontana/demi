@@ -31,8 +31,8 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
 use demi_protocol::project::{
     LeadRepliesParams, LeadReplyHistoryPage, ProjectCreateParams, ProjectCreateStatusParams,
-    ProjectCreated, ProjectLaunchOptions, ProjectLaunchOptionsParams, ProjectRenameParams,
-    ProjectRenamed,
+    ProjectCreated, ProjectLaunchOptions, ProjectLaunchOptionsParams, ProjectMcpCatalog,
+    ProjectMcpCatalogParams, ProjectRenameParams, ProjectRenamed,
 };
 use demi_protocol::topics::{
     AckUpdatesParams, ObservedUpdate, ProjectTopic, ProjectUpdate, ProjectUpdatesParams,
@@ -57,6 +57,7 @@ pub struct Snapshot {
     pub director_topics_available: bool,
     pub lightweight_projects_available: bool,
     pub project_launch_options_available: bool,
+    pub project_mcp_available: bool,
     pub project_repository_available: bool,
     pub director_fresh_available: bool,
     pub artifact_revision_available: bool,
@@ -100,6 +101,11 @@ pub enum DeskRead {
         params: ProjectLaunchOptionsParams,
         visit: u64,
     },
+    ProjectMcpCatalog {
+        params: ProjectMcpCatalogParams,
+        visit: u64,
+        generation: u64,
+    },
     HeldRecoveryStatus {
         params: demi_protocol::project::ProjectRecoverHeldParams,
         historical: bool,
@@ -114,6 +120,7 @@ pub enum DeskReadResult {
     DirectorTopics(demi_protocol::topics::DirectorTopicsPage),
     ProjectCreateStatus(Option<ProjectCreated>),
     ProjectLaunchOptions(ProjectLaunchOptions),
+    ProjectMcpCatalog(ProjectMcpCatalog),
     HeldRecoveryStatus(Option<InterruptResult>),
 }
 

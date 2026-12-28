@@ -49,6 +49,21 @@ use project_wait::WaitSources;
 
 /// The form property that carries a dialog's answer.
 pub(crate) const ANSWER: &str = "answer";
+const PROJECT_MCP_STATUS_KEY: &str = "demi.projectMcp.v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectMcpMarker {
+    launch: u32,
+    digest: String,
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 /// Default case-insensitive substring patterns for Pi rate-limit errors.
 pub const DEFAULT_RATE_LIMIT_PATTERNS: &[&str] = &["429", "rate limit", "usage limit", "quota"];
@@ -212,6 +227,8 @@ pub struct PiCodec {
     /// A custom-answer step expected after a recorded Pi dialog response.
     question_continuation: Option<(RequestId, Method, CustomQuestion)>,
     status: Option<(RunStatus, Option<String>)>,
+    /// A private startup witness, accepted only from this codec's launch.
+    project_mcp_digest: Option<String>,
     running: bool,
     /// Pi's `started` receipt arrived and its `agent_start` has not: the run
     /// exists (Pi emits `agent_settled` for it even if aborted first).
@@ -324,6 +341,7 @@ impl PiCodec {
             dialogs: BTreeMap::new(),
             question_continuation: None,
             status: None,
+            project_mcp_digest: None,
             running: false,
             starting: false,
             run_open: false,
@@ -386,6 +404,11 @@ impl PiCodec {
     /// Native ids of dialogs that are open now.
     pub fn open_dialogs(&self) -> impl Iterator<Item = &str> {
         self.dialogs.keys().map(String::as_str)
+    }
+
+    /// The verified digest from this launch's private startup marker.
+    pub fn project_mcp_digest(&self) -> Option<&str> {
+        self.project_mcp_digest.as_deref()
     }
 
     /// `<agent>/L<launch>/<native>`: Pi dialog ids are only unique within
@@ -690,6 +713,18 @@ impl PiCodec {
 
     fn record(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
         if self.review.marker(r, out) {
+            return;
+        }
+        if r["type"] == "extension_ui_request" && r["statusKey"] == PROJECT_MCP_STATUS_KEY {
+            if r["method"] == "setStatus"
+                && let Some(text) = r["statusText"].as_str()
+                && let Ok(marker) = serde_json::from_str::<ProjectMcpMarker>(text)
+                && marker.launch != 0
+                && marker.launch == self.launch
+                && is_sha256_hex(&marker.digest)
+            {
+                self.project_mcp_digest = Some(marker.digest);
+            }
             return;
         }
         if self

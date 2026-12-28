@@ -122,6 +122,16 @@ impl Actor {
                 ),
             }));
         }
+        // Refuse a changed MCP issuer or repository before closing a healthy
+        // RPC writer; the actual attach launch verifies again after release.
+        let bound = self
+            .d
+            .reg
+            .project_repository(&rec.id)
+            .map_err(NotAdmitted)?;
+        crate::mcp::project_handoff(&self.d, &rec, bound.as_ref())
+            .await
+            .map_err(NotAdmitted)?;
         let reserved = self.conn.is_none();
         if reserved
             && matches!(

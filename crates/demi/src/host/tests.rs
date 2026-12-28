@@ -182,6 +182,7 @@ fn project_repository_transport_never_downgrades_a_bound_create() {
         model: None,
         thinking: None,
         repository: Some("/outside/repo with spaces".into()),
+        mcp: None,
     };
     assert!(matches!(
         transport.project_create(bound.clone()),
@@ -209,6 +210,119 @@ fn project_repository_transport_never_downgrades_a_bound_create() {
     ));
     assert_eq!(transport.project_create(unbound).unwrap().lead_id.0, "lead");
     assert_eq!(transport.project_create(bound).unwrap().lead_id.0, "lead");
+    peer.join().unwrap();
+}
+
+#[test]
+fn project_mcp_checks_the_actual_connection_and_preserves_explicit_empty() {
+    use demi_protocol::project::{ProjectMcpCatalogParams, ProjectMcpSelection};
+    use demi_tui::{DeskRead, DeskReadResult, ReceiptTransport};
+
+    let tmp = socket_test_dir();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let digest = "f".repeat(64);
+    let expected_digest = digest.clone();
+    let peer = std::thread::spawn(move || {
+        for (advertised, method) in [
+            (false, None),
+            (false, None),
+            (true, Some(method::PROJECT_MCP_CATALOG)),
+            (true, Some(method::PROJECT_CREATE)),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let hello: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(hello["method"], method::HELLO);
+            let mut capabilities = vec![
+                AUTHORITY_CAPABILITY,
+                LIGHTWEIGHT_PROJECTS_CAPABILITY,
+                PROJECT_LAUNCH_OPTIONS_CAPABILITY,
+            ];
+            if advertised {
+                capabilities.push(PROJECT_MCP_CAPABILITY);
+            }
+            writeln!(stream, "{}", json!({"jsonrpc":"2.0", "id":hello["id"], "result":{
+                "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION, "capabilities":capabilities
+            }})).unwrap();
+            line.clear();
+            let len = reader.read_line(&mut line).unwrap();
+            let Some(method) = method else {
+                assert_eq!(len, 0, "no shadow catalog or unbound fallback: {line}");
+                continue;
+            };
+            assert!(len > 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            let result = if method == method::PROJECT_MCP_CATALOG {
+                assert_eq!(
+                    request["params"],
+                    json!({"directorId":"root", "repository":"/fixture/repo"})
+                );
+                json!({"default":{"kind":"inherit"}, "servers":[], "globalSha256":expected_digest})
+            } else {
+                assert_eq!(
+                    request["params"],
+                    json!({
+                        "directorId":"root", "operationId":"exact", "text":"Discuss it",
+                        "mcp":{"globalSha256":expected_digest, "servers":[]}
+                    })
+                );
+                json!({"directorId":"root", "leadId":"lead", "operationId":"exact", "name":"Discuss it"})
+            };
+            writeln!(
+                stream,
+                "{}",
+                json!({"jsonrpc":"2.0", "id":request["id"], "result":result})
+            )
+            .unwrap();
+        }
+    });
+    let request = DeskRead::ProjectMcpCatalog {
+        params: ProjectMcpCatalogParams {
+            director_id: "root".into(),
+            repository: Some("/fixture/repo".into()),
+        },
+        visit: 2,
+        generation: 7,
+    };
+    assert!(
+        TuiHost::new(paths.clone())
+            .desk_read(request.clone())
+            .is_err()
+    );
+    let transport = TuiReceiptTransport(paths.clone());
+    let params = ProjectCreateParams {
+        director_id: "root".into(),
+        operation_id: "exact".into(),
+        text: "Discuss it".into(),
+        model: None,
+        thinking: None,
+        repository: None,
+        files: None,
+        mcp: Some(ProjectMcpSelection {
+            global_sha256: Some(digest.clone()),
+            servers: vec![],
+        }),
+    };
+    assert!(
+        matches!(transport.project_create(params.clone()), Err(OperationError::NotAttempted(reason)) if reason.contains("MCP choices"))
+    );
+    assert!(
+        matches!(TuiHost::new(paths).desk_read(request), Ok(DeskReadResult::ProjectMcpCatalog(result)) if result.global_sha256 == Some(digest))
+    );
+    assert_eq!(transport.project_create(params).unwrap().lead_id.0, "lead");
     peer.join().unwrap();
 }
 

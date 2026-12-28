@@ -40,7 +40,7 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
 use demi_protocol::project::{
-    LIGHTWEIGHT_PROJECTS_CAPABILITY, PROJECT_LAUNCH_OPTIONS_CAPABILITY,
+    LIGHTWEIGHT_PROJECTS_CAPABILITY, PROJECT_LAUNCH_OPTIONS_CAPABILITY, PROJECT_MCP_CAPABILITY,
     PROJECT_REPOSITORY_CAPABILITY, ProjectCreateParams, ProjectCreated, ProjectRecoverHeldParams,
 };
 use demi_tui::{
@@ -163,6 +163,16 @@ fn require_project_launch_options(client: &Client, paths: &Paths) -> CallResult<
     if !client.has_capability(PROJECT_LAUNCH_OPTIONS_CAPABILITY) {
         return Err(CallError::not_attempted(
             "Explicit project model and thinking require a newer daemon",
+        ));
+    }
+    Ok(())
+}
+
+fn require_project_mcp(client: &Client, paths: &Paths) -> CallResult<()> {
+    require_lightweight_projects(client, paths)?;
+    if !client.has_capability(PROJECT_MCP_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Explicit project MCP choices require a newer daemon",
         ));
     }
     Ok(())
@@ -329,6 +339,9 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
         }
         if params.repository.is_some() {
             require_project_repository(&client, &self.0).map_err(operation_error)?;
+        }
+        if params.mcp.is_some() {
+            require_project_mcp(&client, &self.0).map_err(operation_error)?;
         }
         client
             .request(
@@ -635,6 +648,7 @@ impl demi_tui::Host for TuiHost {
             project_launch_options_available: require_project_launch_options(client, &self.paths)
                 .is_ok(),
             project_repository_available: require_project_repository(client, &self.paths).is_ok(),
+            project_mcp_available: require_project_mcp(client, &self.paths).is_ok(),
             director_fresh_available: require_director_fresh(client, &self.paths).is_ok(),
             attachment_generation: client.attachment_generation().map(str::to_owned),
             project_attachments: client.has_capability(PROJECT_CAPABILITY)
@@ -786,6 +800,12 @@ impl demi_tui::Host for TuiHost {
                     )
                     .map(R::ProjectLaunchOptions);
             }
+            if let Q::ProjectMcpCatalog { params, .. } = request {
+                require_project_mcp(c, &paths)?;
+                return c
+                    .request(PROJECT_MCP_CATALOG, &params, "decode project MCP catalog")
+                    .map(R::ProjectMcpCatalog);
+            }
             if let Q::ProjectCreateStatus(params) = request {
                 require_lightweight_projects(c, &paths)?;
                 return c
@@ -852,6 +872,7 @@ impl demi_tui::Host for TuiHost {
                     .map(R::History)
                 }
                 Q::ProjectLaunchOptions { .. }
+                | Q::ProjectMcpCatalog { .. }
                 | Q::ProjectCreateStatus(_)
                 | Q::HeldRecoveryStatus { .. } => unreachable!(),
             }

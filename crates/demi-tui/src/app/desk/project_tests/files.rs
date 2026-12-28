@@ -103,6 +103,41 @@ fn only_painted_insert_authorizes_the_current_visit_not_a_chat_or_repository() {
 }
 
 #[test]
+fn files_share_the_stashed_and_uncertain_mcp_draft() {
+    let (mut app, _feed) = project();
+    app.set_project_mcp_available(true);
+    let target = attach(&mut app, 1);
+    app.open_project_mcp(false);
+    super::mcp::finish(&mut app, None, super::mcp::catalog());
+    paint(&mut app, 40, 22);
+    keys(&mut app, "N");
+    esc(&mut app);
+    app.stash_project_prompt();
+    assert!(!app.project_has_files());
+    assert!(!paint(&mut app, 40, 22).contains("mcp 0/2 · draft"));
+    app.stash_project_prompt();
+    assert!(paint(&mut app, 40, 22).contains("mcp 0/2 · draft"));
+    let (params, key) = create(&mut app, "Use this file.");
+    assert_eq!(params.files.as_ref().unwrap().draft, *draft(&target));
+    assert!(params.mcp.as_ref().unwrap().servers.is_empty());
+    app.project_create_done(
+        key.clone(),
+        Err(OperationError::Unconfirmed("Unknown".into())),
+    );
+    let held = paint(&mut app, 40, 22);
+    assert!(
+        held.contains("mcp 0/2 · draft") && held.contains("1 file in first prompt"),
+        "{held}"
+    );
+    release(&mut app);
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    assert!(
+        matches!(app.project_create_status_work(), Some(Work::DeskRead(DeskRead::ProjectCreateStatus(check))) if check == key)
+    );
+}
+
+#[test]
 fn stash_moves_a_file_only_draft_and_success_retires_only_the_other_opening() {
     let (mut app, _feed) = project();
     let first = attach(&mut app, 1);

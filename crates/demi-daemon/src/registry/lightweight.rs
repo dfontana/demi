@@ -1,17 +1,21 @@
 //! Durable lightweight lead identity; independent of branch authority.
 use demi_protocol::{
+    agent::McpSel,
     ids::AgentId,
     project::{
-        ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectRenameParams,
-        ProjectRenamed,
+        ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectMcpSelection,
+        ProjectRenameParams, ProjectRenamed,
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{AgentRecord, Registry, TxError, from_json, now_epoch_ms, to_json};
+use super::{
+    AgentRecord, Registry, TxError, from_json, now_epoch_ms, opt_json, project_mcp, to_json,
+};
 use crate::{
     admission::LaunchIntent,
     util::Result,
@@ -159,13 +163,15 @@ struct CreateReceipt {
     model: Option<String>,
     thinking: Option<String>,
     requested_repository: Option<String>,
+    mcp: Option<ProjectMcpSelection>,
 }
 
 fn receipt_on(c: &Connection, operation_id: &str) -> rusqlite::Result<Option<CreateReceipt>> {
     c.query_row(
-        "SELECT c.director_id,c.lead_id,c.name,c.intent_digest,o.model,o.thinking,r.requested_source
+        "SELECT c.director_id,c.lead_id,c.name,c.intent_digest,o.model,o.thinking,r.requested_source,m.selection
          FROM lightweight_creates c LEFT JOIN lightweight_create_options o USING(operation_id)
          LEFT JOIN lightweight_create_repositories r USING(operation_id)
+         LEFT JOIN lightweight_create_mcp m USING(operation_id)
          WHERE c.operation_id=?1",
         [operation_id],
         |r| {
@@ -180,6 +186,7 @@ fn receipt_on(c: &Connection, operation_id: &str) -> rusqlite::Result<Option<Cre
                 model: r.get(4)?,
                 thinking: r.get(5)?,
                 requested_repository: r.get(6)?,
+                mcp: opt_json(r.get(7)?)?,
             })
         },
     )
@@ -199,6 +206,7 @@ fn replay_on(
         || receipt.model != p.model
         || receipt.thinking != p.thinking
         || receipt.requested_repository != p.repository
+        || receipt.mcp != p.mcp
     {
         return Err("project create operation belongs to a different intent".into());
     }
@@ -319,6 +327,7 @@ impl Registry {
             .collect())
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_lightweight_project(
         &self,
         p: &ProjectCreateParams,
@@ -326,6 +335,25 @@ impl Registry {
         intent: &LaunchIntent,
         max_depth: Option<u8>,
         repository: Option<&ProjectRepository>,
+    ) -> Write<(ProjectCreated, bool)> {
+        self.insert_scoped_lightweight_project(
+            p,
+            lead,
+            intent,
+            max_depth,
+            repository,
+            Path::new("/test/pi-agent/mcp.json"),
+        )
+    }
+
+    pub(crate) fn insert_scoped_lightweight_project(
+        &self,
+        p: &ProjectCreateParams,
+        lead: &mut AgentRecord,
+        intent: &LaunchIntent,
+        max_depth: Option<u8>,
+        repository: Option<&ProjectRepository>,
+        global_source: &Path,
     ) -> Write<(ProjectCreated, bool)> {
         // Do not copy the owner prompt into operation metadata. It lives in
         // the normal queue/session; the digest only tests exact intent reuse.
@@ -348,7 +376,14 @@ impl Registry {
             lead.model.clone_from(&lead.spec.model);
             lead.spec.thinking = p.thinking.clone().or(root.spec.thinking)
                 .or_else(|| lead.spec.thinking.take());
-            lead.spec.mcp = root.spec.mcp.or_else(|| lead.spec.mcp.take());
+            lead.spec.mcp = if p.mcp.is_some() {
+                // The exact selection is supplied from the ledger at launch;
+                // descendants inherit a compatible provider's snapshot, not
+                // stale names from the project seed or its director.
+                Some(McpSel::Inherit)
+            } else {
+                root.spec.mcp.or_else(|| lead.spec.mcp.take())
+            };
             let name = automatic_name(tx, &p.text)?;
             lead.name = name.clone();
             lead.spec.name = Some(name.clone());
@@ -368,13 +403,19 @@ impl Registry {
                 )?;
                 tx.execute(
                     "UPDATE meta SET value=CASE value WHEN ?1 THEN ?2 ELSE ?3 END
-                     WHERE key='schema_version' AND value NOT IN (?2,?3,?4)",
-                    [super::conversations::SCHEMA_VERSION, REPOSITORY_ROTATION_SCHEMA_VERSION, REPOSITORY_SCHEMA_VERSION, super::live_schema::SCHEMA_VERSION],
+                     WHERE key='schema_version' AND value NOT IN (?2,?3,?4,?5)",
+                    [super::conversations::SCHEMA_VERSION, REPOSITORY_ROTATION_SCHEMA_VERSION, REPOSITORY_SCHEMA_VERSION, super::live_schema::SCHEMA_VERSION, project_mcp::VERSION],
                 )?;
             } else if p.model.is_some() || p.thinking.is_some() {
                 tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value IN (?2,?3,?4)", params![OPTIONS_SCHEMA_VERSION, super::SCHEMA_VERSION, super::authority::SCHEMA_VERSION, SCHEMA_VERSION])?;
             } else {
                 tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value IN (?2,?3)", params![SCHEMA_VERSION, super::SCHEMA_VERSION, super::authority::SCHEMA_VERSION])?;
+            }
+            if let Some(selection) = &p.mcp {
+                let global_source = global_source.to_str()
+                    .filter(|_| global_source.is_absolute())
+                    .ok_or("project MCP global filename must be absolute UTF-8")?;
+                project_mcp::record(tx, &p.operation_id, global_source, selection)?;
             }
             Ok((ProjectCreated { director_id: p.director_id.clone(), lead_id: lead.id.clone(), operation_id: p.operation_id.clone(), name }, true))
         })

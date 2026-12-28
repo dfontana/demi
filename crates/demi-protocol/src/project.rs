@@ -30,6 +30,7 @@ pub struct ReportCheck {
 pub const LIGHTWEIGHT_PROJECTS_CAPABILITY: &str = "project.lightweight.v1";
 pub const PROJECT_LAUNCH_OPTIONS_CAPABILITY: &str = "project.launch-options.v1";
 pub const PROJECT_REPOSITORY_CAPABILITY: &str = "project.repository.v1";
+pub const PROJECT_MCP_CAPABILITY: &str = "project.mcp.v1";
 
 /// Given the first token *after* a leading slash, distinguish a literal
 /// project path (`/tmp/fixture`) from a command, including `/skill:...`.
@@ -76,6 +77,53 @@ pub struct ProjectCreateParams {
     /// source. This does not change the lead's cwd or provision a worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+    /// An explicit first-run choice (including empty). Omission keeps ordinary
+    /// defaults and does not opt this project into repository MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<ProjectMcpSelection>,
+}
+
+/// Offline inventory for an exact draft; the daemon verifies any checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectMcpCatalogParams {
+    pub director_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+}
+
+/// A server and its source identity, never the command or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectMcpEntry {
+    pub name: String,
+    pub transport: crate::mcp::McpTransport,
+    /// Absolute filename of the winning definition.
+    pub source: String,
+    /// Opaque checkout/store identity, only for repository entries. This
+    /// witness does not change when the checkout's revision advances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
+    /// Lowercase SHA-256 of that file's original bytes.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMcpCatalog {
+    pub servers: Vec<ProjectMcpEntry>,
+    pub global_sha256: Option<String>,
+    /// Launch policy, not the director's current live servers.
+    pub default: crate::agent::McpSel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectMcpSelection {
+    /// Unique, ascending by name. Empty means explicitly off.
+    pub servers: Vec<ProjectMcpEntry>,
+    /// Bind the global inventory even for repository-only or empty choices.
+    pub global_sha256: Option<String>,
 }
 
 /// Inspect local defaults for the exact draft recipient without opening a writer.

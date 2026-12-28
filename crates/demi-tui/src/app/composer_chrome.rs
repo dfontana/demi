@@ -383,13 +383,19 @@ impl App {
                 theme::FOOTER_BADGE,
             ));
         }
-        let right = matches!(owner, InputOwner::Pane | InputOwner::Panel)
-            .then(|| self.selected_telemetry())
-            .flatten()
-            .filter(|row| self.conversation_row_current(&row.id))
-            .and_then(|row| row.extension_status.get(MCP_STATUS_KEY))
-            .map(|raw| safe_inline(&plain_text(raw)))
-            .unwrap_or_default();
+        let project_draft = self.project_prompt_root().is_some();
+        let (right, clickable) = if project_draft {
+            self.project_mcp_footer().unwrap_or_default()
+        } else {
+            let status = matches!(owner, InputOwner::Pane | InputOwner::Panel)
+                .then(|| self.selected_telemetry())
+                .flatten()
+                .filter(|row| self.conversation_row_current(&row.id))
+                .and_then(|row| row.extension_status.get(MCP_STATUS_KEY))
+                .map(|raw| safe_inline(&plain_text(raw)))
+                .unwrap_or_default();
+            (status, false)
+        };
         let direct = (owner == InputOwner::Pane && current && cancel.is_none())
             .then(|| self.direct_footer_hints(width))
             .flatten();
@@ -431,11 +437,27 @@ impl App {
         let used = left.iter().map(Span::width).sum::<usize>();
         if !right.is_empty()
             && used + right.width() + 2 <= width
-            && (width >= 40 || right.width() <= width / 3)
+            && (project_draft || width >= 40 || right.width() <= width / 3)
         {
+            let right_width = right.width();
+            if clickable {
+                self.paint_project_mcp_footer_hit(Rect::new(
+                    area.right() - right_width as u16,
+                    area.y,
+                    right_width as u16,
+                    1,
+                ));
+            }
             left.extend([
-                Span::raw(" ".repeat(width - used - right.width())),
-                Span::styled(right, theme::MUTED),
+                Span::raw(" ".repeat(width - used - right_width)),
+                Span::styled(
+                    right,
+                    if clickable {
+                        theme::FOOTER_BADGE
+                    } else {
+                        theme::MUTED
+                    },
+                ),
             ]);
         }
         frame.render_widget(

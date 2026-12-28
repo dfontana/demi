@@ -2017,6 +2017,7 @@ impl App {
         if self.focus != Focus::Inbox && !self.artifact_revision_composing() {
             self.draw_shell_footer(frame, footer);
         }
+        self.finish_desk_paint();
         self.draw_notice(frame, notice_area);
         // The reader replaces the other overlays, except for confirmation.
         if self.message_reader_visible() {

@@ -12,7 +12,7 @@ use demi_protocol::{
         HandbackParams, HandbackQuietParams, ReturnNoteStatus, TakeArchiveParams, TakeParams,
     },
     conversation::FreshParams,
-    project::ProjectCreateParams,
+    project::{ProjectCreateParams, ProjectMcpSelection},
 };
 use std::path::Path;
 
@@ -162,6 +162,7 @@ fn binding_and_first_rotation_after_live_activation_keep_marker() {
             model: None,
             thinking: None,
             repository: Some("/fake/requested".into()),
+            mcp: None,
         };
         let repo = ProjectRepository {
             source: "/fake/bound".into(),
@@ -190,6 +191,92 @@ fn binding_and_first_rotation_after_live_activation_keep_marker() {
         assert_eq!(reg.conversation(&root.id).unwrap().generation, 1);
         assert!(reg.fresh_receipt(&p).unwrap().is_some());
         assert_eq!(reg.project_repository(&lead.id).unwrap(), Some(repo));
+    }
+}
+
+#[test]
+fn explicit_mcp_fence_composes_with_binding_rotation_and_live_activation() {
+    use crate::registry::project_mcp;
+
+    for (live_first, rotation_first) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let (dir, reg) = temp_registry();
+        let db = dir.path().join("demi.db");
+        let root = director_record("root".into());
+        reg.insert_agent(&root).unwrap();
+        let mut fresh = rotation_first.then(|| rotate(&reg, &root));
+        if live_first {
+            activate_on(&reg);
+        }
+        let mut lead = record("explicit lead".into());
+        lead.parent_id = Some(root.id.clone());
+        lead.depth = 1;
+        let p = ProjectCreateParams {
+            director_id: root.id.clone(),
+            operation_id: ulid(),
+            text: "explicit opening".into(),
+            files: None,
+            model: None,
+            thinking: None,
+            repository: None,
+            mcp: Some(ProjectMcpSelection {
+                global_sha256: None,
+                servers: Vec::new(),
+            }),
+        };
+        let intent = LaunchIntent::default();
+        reg.insert_lightweight_project(&p, &mut lead, &intent, None, None)
+            .unwrap();
+        assert_eq!(marker(&reg), project_mcp::VERSION);
+        assert_eq!(reg.with(rotation_state).unwrap(), Some(rotation_first));
+        drop(reg);
+
+        let reg = Registry::open(&db).unwrap();
+        let mut later = record("later lead".into());
+        later.parent_id = Some(root.id.clone());
+        later.depth = 1;
+        let repo = ProjectRepository {
+            source: "/fake/bound".into(),
+            store: BoardStore {
+                root: "/fake/store".into(),
+                device: 1,
+                inode: 2,
+            },
+        };
+        let later_create = ProjectCreateParams {
+            operation_id: ulid(),
+            model: Some("provider/model".into()),
+            repository: Some("/fake/requested".into()),
+            mcp: None,
+            ..p.clone()
+        };
+        reg.insert_lightweight_project(&later_create, &mut later, &intent, None, Some(&repo))
+            .unwrap();
+        assert_eq!(marker(&reg), project_mcp::VERSION);
+        if !rotation_first {
+            fresh = Some(rotate(&reg, &root));
+        }
+        // Exercise a later ordinary activation and its idempotent base write.
+        activate_on(&reg);
+        activate_on(&reg);
+        assert_eq!(marker(&reg), project_mcp::VERSION);
+        drop(reg);
+
+        let reg = Registry::open(&db).unwrap();
+        assert_eq!(reg.with(rotation_state).unwrap(), Some(true));
+        assert_eq!(reg.conversation(&root.id).unwrap().generation, 1);
+        assert!(reg.fresh_receipt(&fresh.unwrap()).unwrap().is_some());
+        assert_eq!(
+            reg.project_mcp(&lead.id)
+                .unwrap()
+                .map(|(_, selection)| selection),
+            p.mcp
+        );
+        assert_eq!(reg.project_repository(&later.id).unwrap(), Some(repo));
+        assert_eq!(
+            reg.explicit_project_model_check(&later.id).unwrap(),
+            Some(true)
+        );
     }
 }
 

@@ -3,6 +3,8 @@ use crate::daemon::test_support::{director_record, record, scratch_daemon};
 use demi_adapters::pi::PiHarness;
 use demi_protocol::project::ProjectCreateStatusParams;
 
+mod mcp;
+
 fn setup() -> (tempfile::TempDir, Arc<Daemon>, AgentId) {
     let (dir, mut d) = scratch_daemon();
     let data = d.cfg.paths.data.clone();
@@ -102,6 +104,7 @@ async fn invalid_options_or_launcher_conflict_refuse_before_birth() {
             model: model.map(str::to_owned),
             thinking: thinking.map(str::to_owned),
             repository: None,
+            mcp: None,
         };
         assert!(matches!(
             d.create_lightweight_project(p.clone()).await,
@@ -132,6 +135,7 @@ async fn invalid_options_or_launcher_conflict_refuse_before_birth() {
         model: Some("fixture/model".into()),
         thinking: None,
         repository: None,
+        mcp: None,
     };
     let err = d.create_lightweight_project(p).await.unwrap_err();
     assert!(
@@ -153,6 +157,7 @@ async fn state_inside_repository_refuses_before_birth_but_not_an_exact_historica
         model: None,
         thinking: None,
         repository: None,
+        mcp: None,
     };
     let error = d.create_lightweight_project(p.clone()).await.unwrap_err();
     assert!(matches!(error, TxError::Refused(reason) if reason.contains("inside a repository")));
@@ -219,6 +224,7 @@ async fn new_project_requires_a_prompt_not_another_sessions_command() {
             model: None,
             thinking: None,
             repository: None,
+            mcp: None,
         };
         assert!(
             matches!(d.create_lightweight_project(opening).await, Err(TxError::Refused(reason)) if reason.contains("not a command"))
@@ -325,6 +331,7 @@ async fn only_one_exact_operation_can_adopt_the_files_and_queue_an_opening() {
         model: Some("fixture/model".into()),
         thinking: Some("high".into()),
         repository: Some(repo.to_str().unwrap().into()),
+        mcp: None,
     };
     let status = ProjectCreateStatusParams {
         director_id: root.id.clone(),
@@ -504,6 +511,7 @@ fn bound_params(director: &AgentId, source: &Path) -> ProjectCreateParams {
         model: None,
         thinking: None,
         repository: Some(source.to_str().unwrap().into()),
+        mcp: None,
     }
 }
 

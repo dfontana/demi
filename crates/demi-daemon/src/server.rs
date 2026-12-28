@@ -1158,6 +1158,9 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         if d.cfg.harness.supports_lightweight() {
             capabilities.push(project::LIGHTWEIGHT_PROJECTS_CAPABILITY.into());
             capabilities.push(project::PROJECT_REPOSITORY_CAPABILITY.into());
+            if d.cfg.harness.validate_project_mcp().is_ok() {
+                capabilities.push(project::PROJECT_MCP_CAPABILITY.into());
+            }
             if d.cfg.harness.validate_project_launch_options().is_ok() {
                 capabilities.push(project::PROJECT_LAUNCH_OPTIONS_CAPABILITY.into());
             }
@@ -1686,6 +1689,10 @@ async fn call(
         (caller_id.is_none() && caller_kind == Some(ClientKind::Tui)).then_some(0);
     let topic = |p| topics_rpc::dispatch(d, method, p, owner, implicit_send_generation);
     match method {
+        rpc_method::PROJECT_MCP_CATALOG => {
+            require_project_owner(owner)?;
+            ok(d.project_mcp_catalog(params(p)?).await.map_err(refused)?)
+        }
         rpc_method::PROJECT_LAUNCH_OPTIONS => {
             require_project_owner(owner)?;
             let p: project::ProjectLaunchOptionsParams = params(p)?;

@@ -411,6 +411,7 @@ impl App {
                     snapshot.project_launch_options_available,
                 );
                 self.set_project_repository_available(snapshot.project_repository_available);
+                self.set_project_mcp_available(snapshot.project_mcp_available);
                 // Keep the established baseline out of the replacement/replay
                 // window, then account for the final request set once.
                 let known_requests = self.inbox.known_requests.take();

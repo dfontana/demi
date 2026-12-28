@@ -39,13 +39,23 @@ if (cwd / '.jj').is_dir():
         'jj', '--config=snapshot.auto-update-stale=false', '--ignore-working-copy',
         'log', '--no-graph', '-r', '@-', '-T', 'commit_id'
     ], text=True).strip()
+raw = os.environ.get('DEMI_PROJECT_MCP')
 temp = path.with_suffix('.tmp')
 temp.write_text(json.dumps(dict(cwd=str(cwd), argv=argv, base=base,
     marker=os.environ.get('DEMI_LIGHTWEIGHT_LEAD'), parent=os.environ.get('DEMI_PARENT_ID'),
     repository=os.environ.get('DEMI_PROJECT_REPOSITORY'),
     panel_launch=os.environ.get('DEMI_PANEL_LAUNCH'),
+    project_mcp=json.loads(raw) if raw else None,
     mcp_snapshot=os.environ.get('PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT'))))
 temp.rename(path)
+if raw and os.environ.get('DEMI_PANEL_LAUNCH'):
+    import hashlib
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    if (root / 'wrong-mcp').exists():
+        digest = '0' * 64
+    status = dict(launch=int(os.environ['DEMI_PANEL_LAUNCH']), digest=digest)
+    print(json.dumps(dict(type='extension_ui_request', method='setStatus',
+        statusKey='demi.projectMcp.v1', statusText=json.dumps(status))), flush=True)
 os.execv(sys.argv[1], [sys.argv[1], 'scripted-pi', *argv])
 "#;
 
@@ -452,6 +462,119 @@ fn owner_creation_is_atomic_exact_and_durable_without_replaying_discussion() {
         another
     );
     assert_eq!(sql(&world, version), json!([["4"]]));
+}
+
+#[test]
+fn project_mcp_draft_keeps_general_untouched_and_gates_the_opening_at_all_widths() {
+    use crate::pty::ESC;
+    const TEXT: &str = "Keep  this exact opening";
+    const REPLY: &str = "The selected server is ready.";
+    for (rows, cols) in [(22, 40), (28, 54), (24, 120)] {
+        let world = world("");
+        let mut owner = world.client();
+        let director = ensure_director(&mut owner);
+        let agent_dir = world.path("home/.pi/agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("mcp.json"),
+            r#"{"mcpServers":{"alpha":{"command":"global"},"beta":{"command":"global"}}}"#,
+        )
+        .unwrap();
+        let repo = world.init_repo("selected", "seed.txt", "offline\n", true);
+        fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"alpha":{"url":"https://repo.invalid"},"gamma":{"command":"local"}}}"#).unwrap();
+        world.expect_prompt(TEXT, REPLY);
+        let mut tui = TuiPty::spawn(&world, rows, cols, &[("TERM", "xterm-256color")]);
+        let show = |t: &mut TuiPty, text: &str| t.wait_for(text, WAIT, |t| t.shown(text));
+        show(&mut tui, "To director");
+        tui.key(b" n");
+        show(&mut tui, "New project");
+        tui.paste(format!("/repo {}", repo.display()).as_bytes());
+        tui.key(b"\r");
+        tui.wait_for("source selected", WAIT, |t| {
+            t.shown("selected") && !t.shown("Repository path") && !t.shown("Repository · none")
+        });
+        tui.key(b"/mcp\r");
+        show(&mut tui, "Available · alpha");
+        assert!(tui.shown("Repo") && tui.shown("http"), "{}", tui.screen());
+        tui.key(b" ");
+        show(&mut tui, "On · alpha");
+        tui.key(ESC);
+        show(&mut tui, "mcp 1/3 · draft");
+        tui.paste(TEXT.as_bytes());
+        show(&mut tui, TEXT);
+        tui.key(&[ESC, b" cp"].concat());
+        show(&mut tui, "On · alpha");
+        tui.key(ESC);
+        tui.wait_for("unchanged exact draft", WAIT, |t| {
+            t.shown(TEXT) && t.shown("mcp 1/3 · draft")
+        });
+        assert_eq!(
+            owner.ok(AGENTS_LIST, json!({})).as_array().unwrap().len(),
+            1
+        );
+        tui.key(b"i\r");
+        show(&mut tui, REPLY);
+        let lead = world.row("Keep this exact opening");
+        assert_eq!(lead["parentId"], director);
+        let id = id(&lead, "id");
+        settled(&mut owner, &id, 1, REPLY);
+        let launched = launch(&world, &id, 1);
+        let wire = &launched["project_mcp"];
+        assert_eq!(wire["agentId"], id);
+        assert_eq!(wire["repository"], json!(repo.canonicalize().unwrap()));
+        assert_eq!(
+            wire["servers"],
+            json!([{"name":"alpha","source":"repository"}])
+        );
+        assert!(launched["mcp_snapshot"].is_null());
+        assert_eq!(arg(&launched, "--mcp"), None);
+        assert!(
+            launched["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "--no-mcp")
+        );
+        let journal = native_journal(&world, &id, 1);
+        let confirmed = journal
+            .iter()
+            .position(|(input, frame)| !input && frame["statusKey"] == "demi.projectMcp.v1")
+            .unwrap();
+        let opening = journal
+            .iter()
+            .position(|(input, frame)| *input && frame["type"] == "prompt")
+            .unwrap();
+        assert!(confirmed < opening);
+        let inputs = model_inputs(&world, &id, 1);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["message"], TEXT);
+        assert!(model_inputs(&world, &director, 1).is_empty());
+        tui.quit();
+    }
+}
+
+#[test]
+fn project_mcp_wrong_digest_holds_the_only_opening_without_a_fallback() {
+    let world = world("");
+    let mut owner = world.client();
+    let director = ensure_director(&mut owner);
+    fs::write(world.path("wrong-mcp"), "").unwrap();
+    let mut params = create_params(&director, 24, "Keep this opening");
+    params["mcp"] = json!({"globalSha256":null,"servers":[]});
+    let created = owner.ok(PROJECT_CREATE, params.clone());
+    let lead = id(&created, "leadId");
+    let row = world.until("Keep this opening", "failed with held input", |r| {
+        r["lifecycle"]["state"] == "failed" && r["heldRecovery"].is_string()
+    });
+    let message = row["lifecycle"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("MCP") && message.contains("no prompt sent"),
+        "{message}"
+    );
+    assert_eq!(row["held"], 1);
+    assert_eq!(owner.ok(PROJECT_CREATE, params), created);
+    assert!(model_inputs(&world, &lead, 1).is_empty());
+    assert!(!launch_receipt(&world, &lead, 2).exists());
 }
 
 #[test]

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::KeyModifiers;
 use demi_protocol::project::{
-    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectRenameParams,
-    ProjectRenamed,
+    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectMcpSelection,
+    ProjectRenameParams, ProjectRenamed,
 };
 
 use super::*;
@@ -14,6 +14,7 @@ use crate::app::{InputOwner, PickerKind};
 
 mod files;
 mod launch;
+mod mcp;
 
 use crate::app::host::{DeskRead, DeskReadResult};
 use crate::editor::{self, Editor, Outcome, StashedPrompt, SubmitKind};
@@ -35,6 +36,7 @@ pub(super) struct Projects {
     renaming: Option<(ProjectRenameParams, u64)>,
     status_due: Option<ProjectCreateStatusParams>,
     launch_options: launch::OptionsRead,
+    mcp_supported: bool,
 }
 
 #[derive(Default)]
@@ -45,6 +47,7 @@ struct Draft {
     files: Option<files::Files>,
     file_attempt: u64,
     launch: LaunchChoice,
+    mcp: Option<mcp::Choice>,
     repository: Option<String>,
     repository_field: Option<RepositoryField>,
     attempt: Option<Attempt>,
@@ -55,6 +58,7 @@ struct Draft {
 struct Stash {
     prompt: StashedPrompt,
     launch: LaunchChoice,
+    mcp: Option<mcp::Choice>,
     repository: Option<String>,
     files: Option<files::Files>,
     error: Option<(&'static str, String)>,
@@ -121,6 +125,7 @@ enum Intent {
         LaunchChoice,
         Option<String>,
         Option<Box<demi_protocol::attachment::ProjectAttachments>>,
+        Option<Box<ProjectMcpSelection>>,
         u64,
     ),
     Check(String),
@@ -321,6 +326,9 @@ impl App {
     pub(super) fn leave_project_prompt_page(&mut self) {
         match self.desk.page() {
             Some(Page::NewProject) => {
+                if self.project_mcp_panel_active() {
+                    self.dismiss_panel();
+                }
                 self.reset_project_completion();
                 self.dismiss_pickers();
                 self.desk.lightweight.launch_options.clear();
@@ -336,6 +344,7 @@ impl App {
                         && draft.file_count() == 0
                         && draft.editor.text().is_empty()
                         && draft.launch.inherits()
+                        && draft.mcp.is_none()
                         && draft.repository.is_none()
                         && draft.repository_field.is_none()
                     {
@@ -368,6 +377,7 @@ impl App {
                     || draft.stash.is_some()
                     || draft.file_count() > 0
                     || !draft.launch.inherits()
+                    || draft.mcp.is_some()
                     || draft.repository.is_some() =>
             {
                 "n resume project draft"
@@ -420,11 +430,13 @@ impl App {
         let (severity, message) = if draft.editor.text().is_empty()
             && draft.file_count() == 0
             && draft.launch.inherits()
+            && draft.mcp.is_none()
             && draft.repository.is_none()
         {
             if let Some(stash) = draft.stash.take() {
                 draft.editor.restore_prompt(stash.prompt);
                 draft.launch = stash.launch;
+                draft.mcp = stash.mcp;
                 draft.repository = stash.repository;
                 draft.files = stash.files;
                 draft.error = stash.error;
@@ -442,6 +454,7 @@ impl App {
             draft.stash = Some(Stash {
                 prompt: draft.editor.take_prompt(),
                 launch: std::mem::take(&mut draft.launch),
+                mcp: draft.mcp.take(),
                 repository: draft.repository.take(),
                 files: draft.files.take(),
                 error: draft.error.take(),
@@ -516,6 +529,7 @@ impl App {
                     "New project",
                     &[
                         ("Enter", "Send to start this project"),
+                        ("/mcp · Space c p", "Choose MCP for this draft"),
                         ("Alt+d", "Remove the last file from this draft"),
                         ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
                         ("Ctrl+j / Shift+Enter", "Newline · local Helix editing"),
@@ -732,6 +746,10 @@ impl App {
                         draft.launch.clone(),
                         draft.repository.clone(),
                         draft.opening_files().map(Box::new),
+                        draft
+                            .mcp
+                            .as_ref()
+                            .map(|mcp| Box::new(mcp.selection.clone())),
                         draft.revision,
                     ),
                     Some(Attempt::Held(key, None)) => Intent::Check(key.operation_id.clone()),
@@ -770,7 +788,7 @@ impl App {
             );
         let root = action.root;
         match action.intent {
-            Intent::Send(text, launch, repository, files, _) => {
+            Intent::Send(text, launch, repository, files, mcp, _) => {
                 if self.import_pending() {
                     self.show_import_send_blocked();
                     return;
@@ -815,6 +833,10 @@ impl App {
                     );
                     return;
                 }
+                if let Some(reason) = self.project_mcp_block(&self.desk.lightweight.drafts[&root]) {
+                    self.project_draft_feedback(Severity::Warning, reason);
+                    return;
+                }
                 if !self.project_start_online(&root) {
                     self.project_draft_feedback(
                         Severity::Warning,
@@ -848,6 +870,7 @@ impl App {
                     thinking: launch.thinking,
                     repository,
                     files: files.map(|files| *files),
+                    mcp: mcp.map(|mcp| *mcp),
                 };
                 if self.queue(Work::ProjectCreate(params)) {
                     let draft = self
@@ -1165,6 +1188,8 @@ impl App {
                     && d.editor.text() == params.text
                     && d.launch.model == params.model && d.launch.thinking == params.thinking
                     && d.repository == params.repository
+                    && d.mcp.as_ref().map(|mcp| &mcp.selection) == params.mcp.as_ref()
+                    && self.project_mcp_block(d).is_none()
                     && d.opening_files() == params.files
                     && self.project_file_block(&params.director_id, d).is_none()
                     && (params.repository.is_none() || self.project_repository_available())
@@ -1203,6 +1228,7 @@ impl App {
             }
             Err(error) => {
                 draft.attempt = None;
+                draft.mark_mcp_refusal(&error);
                 // The Desk owns the pane; a transient chat toast alone is
                 // not enough explanation for an editable refused draft.
                 draft.error = Some(match &error {
@@ -1284,6 +1310,7 @@ impl App {
             launch: std::mem::take(&mut draft.launch),
             repository: draft.repository.take(),
         });
+        draft.mcp = None;
         if let Some(files) = draft.files.take() {
             self.imports.forget_project_preview(&files.draft);
         }
@@ -1562,6 +1589,7 @@ impl App {
             if !draft.editor.text().is_empty()
                 || draft.file_count() > 0
                 || !draft.launch.inherits()
+                || draft.mcp.is_some()
                 || draft.repository.is_some()
             {
                 local.push((
@@ -1617,6 +1645,8 @@ impl App {
         let available = self.project_launch_controls_available();
         let stale_choices = has_choice && !self.project_launch_options_supported();
         let stale_repository = draft.repository.is_some() && !self.project_repository_available();
+        let mcp_block = self.project_mcp_block(draft);
+        let panel = self.project_mcp_panel_active();
         let repository_field = self.project_repository_field_active();
         let file_block = self.project_file_block(root, draft);
         let state = if let Some(reason) = file_block {
@@ -1628,6 +1658,8 @@ impl App {
             ))
         } else if stale_choices {
             Some(("Launch choices unavailable · draft kept", theme::ATTENTION))
+        } else if let Some(reason) = mcp_block {
+            Some((reason, theme::ATTENTION))
         } else if let Some((error, _)) = draft.error.as_ref() {
             Some((*error, theme::ATTENTION))
         } else if !current {
@@ -1787,8 +1819,16 @@ impl App {
             crate::app::EDITOR_MAX_CONTENT_ROWS,
         );
         let mode = editor::composer_mode(editor);
-        let controls = u16::from(area.height >= 3);
-        let reserve = if area.height >= 8 { 4 } else { 0 };
+        let controls = u16::from(area.height >= 3 && !panel);
+        let reserve = if panel {
+            // At 40 columns allow up to three focused name lines, even
+            // when a long draft would otherwise claim the extra rows.
+            area.height.saturating_sub(controls + 1).min(10)
+        } else if area.height >= 8 {
+            4
+        } else {
+            0
+        };
         let height = desired
             .min(area.height.saturating_sub(controls + reserve))
             .max(1)
@@ -1811,6 +1851,10 @@ impl App {
                 draw_desk_note(frame, Rect::new(input.x, input.y, input.width, 1), hint);
             }
         }
+        if panel {
+            self.draw_panel(frame, input, transcript.y);
+            return;
+        }
         // The launch picker owns Enter. Don't advertise Send beneath it.
         if controls != 0 && self.input_owner() != InputOwner::Picker {
             let width = usize::from(area.width);
@@ -1818,6 +1862,7 @@ impl App {
                 && current
                 && !stale_choices
                 && !stale_repository
+                && mcp_block.is_none()
                 && file_block.is_none()
                 && !self.import_pending()
                 && !self.paste_pending()

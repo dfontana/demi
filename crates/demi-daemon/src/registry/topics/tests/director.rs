@@ -98,6 +98,7 @@ fn project_topics_use_the_exact_director_for_workspace_free_leads() {
             model: None,
             thinking: None,
             repository: None,
+            mcp: None,
         },
         &mut lead,
         &crate::admission::LaunchIntent::default(),

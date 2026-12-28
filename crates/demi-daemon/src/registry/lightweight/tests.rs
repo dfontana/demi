@@ -3,6 +3,8 @@ use crate::admission::Prompt;
 use crate::daemon::test_support::{director_record, record, temp_registry};
 use demi_protocol::{agent::Lifecycle, authority::ProjectHandler, daemon::SendMode, meta::Origin};
 
+mod mcp;
+
 fn intent(text: &str) -> LaunchIntent {
     LaunchIntent {
         prompt: Some(Prompt {
@@ -33,6 +35,7 @@ fn creation(director_id: &AgentId, text: &str) -> ProjectCreateParams {
         model: None,
         thinking: None,
         repository: None,
+        mcp: None,
     }
 }
 

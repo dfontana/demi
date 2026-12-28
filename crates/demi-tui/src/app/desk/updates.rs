@@ -819,6 +819,11 @@ impl App {
             Q::ProjectLaunchOptions { params, visit } => {
                 self.project_launch_options_done(params, visit, result)
             }
+            Q::ProjectMcpCatalog {
+                params,
+                visit,
+                generation,
+            } => self.project_mcp_reply(params, visit, generation, result),
             Q::HeldRecoveryStatus { params, historical } => self.held_recovery_status_done(
                 &params,
                 historical,

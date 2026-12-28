@@ -161,6 +161,7 @@ async fn explicit_project_options_rechecked_on_admission_hold_exact_opening() {
         model: Some("exact/model".into()),
         thinking: None,
         repository: None,
+        mcp: None,
     };
     let (created, _) = d
         .reg
@@ -321,6 +322,18 @@ async fn send_cannot_consume_held_opening_from_failed_writer_with_output_to_drai
     let held = actor.d.reg.held_prompts(&actor.id).unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].text, PATH_OPENING);
+    assert!(world.encoded.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_mcp_extension_times_out_without_writing_input() {
+    let mut world = ConnectedActor::new("planning");
+    let error = world
+        .actor
+        .confirm_project_mcp(&"a".repeat(64))
+        .await
+        .unwrap_err();
+    assert!(error.contains("MCP") && error.contains("no prompt sent"));
     assert!(world.encoded.lock().unwrap().is_empty());
 }
 

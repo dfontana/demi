@@ -133,6 +133,7 @@ methods! {
     BRIDGE_MODEL_SCOPE_REPLY: "bridge.modelScopeReply", ModelScopeReply => Empty;
     BRIDGE_REPORT_CHECK: "bridge.reportCheck", ReportCheckParams => Option<ReportCheck>;
     MCP_CATALOG: "mcp.catalog", McpCatalogParams => Vec<McpCatalogEntry>;
+    PROJECT_MCP_CATALOG: "project.mcpCatalog", ProjectMcpCatalogParams => ProjectMcpCatalog;
     BOARDS_THREADS: "boards.threads", BoardThreadsParams => BoardPage<BoardThreadSummary>;
     BOARDS_THREAD: "boards.thread", BoardThreadParams => BoardThreadPage;
     BOARDS_POST: "boards.post", BoardPostParams => BoardPostReceipt;

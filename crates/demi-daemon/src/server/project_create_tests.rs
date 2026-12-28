@@ -25,6 +25,7 @@ async fn opts_capability_is_owner_only_and_does_not_replace_legacy_creation() {
             let has = |capability: &str| info.capabilities.iter().any(|s| s == capability);
             assert_eq!(has(project::LIGHTWEIGHT_PROJECTS_CAPABILITY), is_owner);
             assert_eq!(has(project::PROJECT_REPOSITORY_CAPABILITY), is_owner);
+            assert_eq!(has(project::PROJECT_MCP_CAPABILITY), is_owner);
             assert_eq!(has(attachment::PROJECT_CAPABILITY), is_owner);
             assert_eq!(
                 has(project::PROJECT_LAUNCH_OPTIONS_CAPABILITY),
@@ -32,6 +33,28 @@ async fn opts_capability_is_owner_only_and_does_not_replace_legacy_creation() {
             );
         }
         let lookup = json!({"directorId":root.id});
+        assert!(
+            call(
+                &d,
+                rpc_method::PROJECT_MCP_CATALOG,
+                lookup.clone(),
+                None,
+                Some(ClientKind::Tui)
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            call(
+                &d,
+                rpc_method::PROJECT_MCP_CATALOG,
+                lookup.clone(),
+                Some(root.id.clone()),
+                Some(ClientKind::Bridge)
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(
             call(
                 &d,

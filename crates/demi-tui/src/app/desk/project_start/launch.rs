@@ -156,6 +156,11 @@ impl App {
                     "Choose the source repository for this new project",
                     CommandAction::AttachOnly,
                 ),
+                (
+                    "mcp",
+                    "Choose MCP servers for this new project",
+                    CommandAction::AttachOnly,
+                ),
                 ("help", "Show draft keys", CommandAction::AttachOnly),
                 ("compact", "Needs a live session", CommandAction::AttachOnly),
                 (
@@ -203,6 +208,7 @@ impl App {
             }
             "model" => self.open_project_launch_picker(PickerKind::Model, true, arguments),
             "thinking" => self.open_project_launch_picker(PickerKind::Thinking, true, arguments),
+            "mcp" => self.run_project_mcp_slash(text, arguments),
             // The slash classifier removes leading separators from arguments.
             // Check the original text before any repository action, including
             // a multiline command that would otherwise become `/repo clear`.

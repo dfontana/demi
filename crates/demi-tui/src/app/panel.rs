@@ -1,5 +1,6 @@
-//! A native, owner-opened list in the selected chat pane. Keystrokes,
-//! filter and selection are entirely local. Only a typed decision crosses RPC.
+//! Native owner-opened lists. The same sheet drives live panels and the
+//! local project MCP draft. Only live producer decisions cross panel RPC.
+mod project;
 #[cfg(test)]
 mod tests;
 use super::message::{RecoveryOrigin, Severity};
@@ -84,6 +85,7 @@ struct Shown {
 struct Sheet {
     id: AgentId,
     address: super::desk::DraftScope,
+    project: Option<project::ProjectSheet>,
     invocation: String,
     /// A slash-opened panel belongs to that draft; the menu opens the
     /// selected writer independently of the contents or revision of its draft.
@@ -182,6 +184,7 @@ impl Sheet {
         v: &PanelView,
         width: usize,
         limit: usize,
+        row_reviewed: bool,
         bindings: &mut Vec<(Gesture, String)>,
     ) -> Vec<Line<'static>> {
         let mut lines = vec![];
@@ -203,6 +206,9 @@ impl Sheet {
                     .into_iter()
                     .flatten()
                 {
+                    if gesture == Gesture::Space && !row_reviewed {
+                        continue;
+                    }
                     if self
                         .action_for(gesture)
                         .is_none_or(|current| current.action_ref != a.action_ref)
@@ -242,34 +248,28 @@ impl Sheet {
                     .any(|(g, r)| *g == gesture && r == action_ref)
         })
     }
-    fn choose(&mut self, gesture: Gesture) {
+    fn choice(&self, gesture: Gesture) -> Option<Choice> {
         if self.preparing.is_some()
             || self.next.is_some()
             || self.effect_possible
             || self.refresh_after_apply
             || (self.loading && self.sent_apply)
         {
-            return;
+            return None;
         }
-        let Some(v) = &self.view else {
-            return;
-        };
-        let Some(a) = self
+        let v = self.view.as_ref()?;
+        let a = self
             .action_for(gesture)
-            .filter(|a| a.disabled_reason.is_none())
-        else {
-            return;
-        };
-        if !self.shown(gesture, &a.action_ref) {
-            return;
-        }
-        let choice = Choice {
+            .filter(|a| a.disabled_reason.is_none())?;
+        self.shown(gesture, &a.action_ref).then(|| Choice {
             row: self.selected.clone(),
             instance: v.instance.clone(),
             rev: v.rev,
             action_ref: a.action_ref.clone(),
             gesture,
-        };
+        })
+    }
+    fn prepare(&mut self, choice: Choice) {
         self.issue(PanelOp::Prepare {
             instance: choice.instance.clone(),
             rev: choice.rev,
@@ -450,11 +450,22 @@ impl App {
             self.notice(Severity::Warning, "Composer changed; panel not opened");
             return;
         };
+        self.mount_native_sheet(id, address, invocation, menu_open);
+    }
+
+    fn mount_native_sheet(
+        &mut self,
+        id: AgentId,
+        address: super::desk::DraftScope,
+        invocation: &str,
+        menu_open: bool,
+    ) {
         self.begin_chat_popup();
         self.panels.generation = self.panels.generation.wrapping_add(1);
         self.panels.sheet = Some(Sheet {
             id,
             address,
+            project: None,
             invocation: invocation.into(),
             editor_rev: (!menu_open).then_some(self.editor_revision),
             menu_open,
@@ -485,6 +496,11 @@ impl App {
     }
     pub(super) fn dismiss_panel(&mut self) {
         if let Some(mut s) = self.panels.sheet.take() {
+            if s.project.is_some() {
+                self.panels.generation = self.panels.generation.wrapping_add(1);
+                self.invalidate_desk_paint();
+                return;
+            }
             if s.loading
                 && s.sent_apply
                 && let Some(disconnect) = s.disconnect.take()
@@ -523,6 +539,9 @@ impl App {
     }
     pub(super) fn check_panel_target(&mut self) {
         if self.panels.sheet.as_ref().is_some_and(|s| {
+            if let Some(project) = &s.project {
+                return !project.matches(self);
+            }
             self.live_composer_address().as_ref() != Some(&s.address)
                 || s.editor_rev.is_some_and(|rev| self.editor_revision != rev)
                 || self
@@ -539,6 +558,9 @@ impl App {
                 generation: self.panels.generation.wrapping_sub(1),
                 call,
             });
+        }
+        if self.project_mcp_panel_active() {
+            return self.project_mcp_work();
         }
         let s = self.panels.sheet.as_mut()?;
         if s.loading || s.blocked {
@@ -597,6 +619,10 @@ impl App {
     }
     pub(super) fn panel_worker_closed(&mut self) {
         self.panels.release = None;
+        if self.project_mcp_panel_active() {
+            self.dismiss_panel();
+            return;
+        }
         let generation = self.panels.generation;
         if self
             .panels
@@ -636,7 +662,7 @@ impl App {
         result: Result<PanelReply, String>,
     ) {
         self.check_panel_target();
-        if generation != self.panels.generation {
+        if generation != self.panels.generation || self.project_mcp_panel_active() {
             return;
         }
         let Some(s) = self.panels.sheet.as_mut() else {
@@ -831,9 +857,15 @@ impl App {
             KeyCode::Char(c)
                 if c.is_ascii_uppercase() && key.kind == crossterm::event::KeyEventKind::Press =>
             {
-                s.choose(Gesture::Key(c))
+                self.choose_panel_action(Gesture::Key(c))
             }
-            KeyCode::Char('r') => s.issue(PanelOp::Read { instance }),
+            KeyCode::Char('r') => {
+                if s.project.is_some() {
+                    self.refresh_project_mcp();
+                } else {
+                    s.issue(PanelOp::Read { instance });
+                }
+            }
             KeyCode::Char('c') if s.cancel_shown && key.kind == KeyEventKind::Press => {
                 if let Some(j) = s
                     .view
@@ -859,12 +891,27 @@ impl App {
                 if key.modifiers.is_empty()
                     && key.kind == crossterm::event::KeyEventKind::Press =>
             {
-                s.choose(Gesture::Space)
+                self.choose_panel_action(Gesture::Space)
             }
             _ => {}
         };
         true
     }
+
+    fn choose_panel_action(&mut self, gesture: Gesture) {
+        let Some(s) = self.panels.sheet.as_mut() else {
+            return;
+        };
+        let Some(choice) = s.choice(gesture) else {
+            return;
+        };
+        if s.project.is_some() {
+            self.choose_project_mcp(choice);
+        } else {
+            s.prepare(choice);
+        }
+    }
+
     pub(super) fn draw_panel(&mut self, f: &mut Frame<'_>, input: Rect, transcript_top: u16) {
         let width = usize::from(input.width);
         let attach_available = self.attach_command_available();
@@ -879,7 +926,11 @@ impl App {
             })
             .map(|s| {
                 // Reserve title cells for list controls even with long names.
-                self.agent_label(&s.id, width.saturating_sub(22).max(4))
+                if s.project.is_some() {
+                    "New project".into()
+                } else {
+                    self.agent_label(&s.id, width.saturating_sub(22).max(4))
+                }
             });
         let Some(s) = self.panels.sheet.as_mut() else {
             return;
@@ -1003,6 +1054,11 @@ impl App {
                     ));
                 }
                 status
+            } else if s.project.is_some() {
+                v.summary
+                    .iter()
+                    .map(|summary| Line::styled(brief_label(summary, width), theme::MUTED))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -1012,16 +1068,31 @@ impl App {
                     width,
                 );
             }
-            status.truncate(slots);
-            let max_hints = slots.saturating_sub(1 + status.len()).min(3);
+            if s.project.is_some() {
+                let limit = if s.notice.is_empty() {
+                    usize::from(slots >= 3)
+                } else {
+                    slots.saturating_sub(1).clamp(1, 2).min(slots)
+                };
+                status.truncate(limit);
+            } else {
+                status.truncate(slots);
+            }
+            let (detail, row_reviewed) = if s.project.is_some() {
+                let budget = slots.saturating_sub(status.len() + 1 + usize::from(!editing));
+                project::focused_detail(s.row(), width, budget)
+            } else {
+                (vec![], true)
+            };
+            let max_hints = slots.saturating_sub(1 + status.len() + detail.len()).min(3);
             let mut bindings = vec![];
             let hints = if editing || s.blocked || s.possible_effect() || s.refresh_after_apply {
                 vec![]
             } else {
-                s.hints(v, width, max_hints, &mut bindings)
+                s.hints(v, width, max_hints, row_reviewed, &mut bindings)
             };
             let rows = s.matches();
-            let row_slots = slots.saturating_sub(status.len() + hints.len());
+            let row_slots = slots.saturating_sub(status.len() + hints.len() + detail.len());
             // Leave one transcript line above the popup when we can do so
             // without losing the filter, status, action hints or last result.
             let room = (row_slots - usize::from(row_slots > 1)).min(POPUP_ROWS);
@@ -1030,7 +1101,11 @@ impl App {
                 .position(|r| Some(&r.id) == s.selected.as_ref())
                 .unwrap_or_default();
             if rows.is_empty() && room > 0 {
-                lines.push(Line::styled("No matching rows", theme::MUTED));
+                if s.project.is_none() || !v.rows.is_empty() {
+                    lines.push(Line::styled("No matching rows", theme::MUTED));
+                } else if v.summary.is_some() {
+                    lines.push(Line::styled("No configured servers", theme::MUTED));
+                }
             }
             rows_start = lines.len() as u16;
             for r in rows
@@ -1038,8 +1113,18 @@ impl App {
                 .skip((ix + 1).saturating_sub(room))
                 .take(room)
             {
-                let mut line = Line::from(Span::styled(format!("{} ", r.label), theme::ACCENT));
-                for text in [r.state.as_ref(), r.group.as_ref()].into_iter().flatten() {
+                let mut line = Line::default();
+                if s.project.is_some() {
+                    let prefix = project::row_prefix(r);
+                    let room = width.saturating_sub(prefix.width());
+                    line.push_span(Span::styled(prefix, theme::MUTED));
+                    line.push_span(Span::styled(brief_label(&r.label, room), theme::ACCENT));
+                    line.push_span(Span::raw(" "));
+                } else {
+                    line.push_span(Span::styled(format!("{} ", r.label), theme::ACCENT));
+                }
+                let inline_state = r.state.as_ref().filter(|_| s.project.is_none());
+                for text in [inline_state, r.group.as_ref()].into_iter().flatten() {
                     line.push_span(Span::styled(format!("· {text} "), theme::MUTED));
                 }
                 if Some(&r.id) == s.selected.as_ref() {
@@ -1049,6 +1134,7 @@ impl App {
                 rows_height += 1;
             }
             s.cancel_shown = cancel_line.is_some_and(|line| line < status.len());
+            lines.extend(detail);
             lines.extend(status);
             lines.extend(hints);
             if room > 0 && width > 2 && !editing {

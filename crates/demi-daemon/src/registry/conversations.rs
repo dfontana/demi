@@ -127,7 +127,7 @@ fn migrated(c: &Connection) -> rusqlite::Result<bool> {
     )?;
     match version.as_str() {
         SCHEMA_VERSION | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION => Ok(true),
-        live_schema::SCHEMA_VERSION => {
+        live_schema::SCHEMA_VERSION | project_mcp::VERSION => {
             live_schema::rotation_state(c)?.ok_or(rusqlite::Error::InvalidQuery)
         }
         _ => Ok(false),
@@ -427,8 +427,8 @@ impl Registry {
                 topics::migrate_rotation_fence(tx)?;
                 if tx.execute(
                     "UPDATE meta SET value=CASE value WHEN ?1 THEN ?2 ELSE ?3 END
-                       WHERE key='schema_version' AND value<>?4",
-                    [lightweight::REPOSITORY_SCHEMA_VERSION, lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION, SCHEMA_VERSION, live_schema::SCHEMA_VERSION],
+                       WHERE key='schema_version' AND value NOT IN (?4,?5)",
+                    [lightweight::REPOSITORY_SCHEMA_VERSION, lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION, SCHEMA_VERSION, live_schema::SCHEMA_VERSION, project_mcp::VERSION],
                 )? == 0 {
                     live_schema::mark_rotated(tx)?;
                 }

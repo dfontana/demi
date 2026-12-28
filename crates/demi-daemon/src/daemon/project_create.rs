@@ -7,7 +7,8 @@ use crate::workspace::{BoardStore, ProjectRepository};
 use demi_protocol::agent::{McpSel, SpawnSpec};
 use demi_protocol::daemon::SendMode;
 use demi_protocol::project::{
-    ProjectCreateParams, ProjectCreated, ProjectLaunchOptions, valid_project_model,
+    ProjectCreateParams, ProjectCreated, ProjectLaunchOptions, ProjectMcpCatalog,
+    ProjectMcpCatalogParams, valid_project_model,
 };
 
 #[cfg(test)]
@@ -60,6 +61,32 @@ impl Daemon {
         })
     }
 
+    pub(crate) async fn project_mcp_catalog(
+        &self,
+        params: ProjectMcpCatalogParams,
+    ) -> Result<ProjectMcpCatalog> {
+        self.cfg.harness.validate_project_mcp()?;
+        let root = self
+            .reg
+            .agent(&params.director_id)?
+            .filter(|a| a.is_root_director() && a.depth == 0)
+            .ok_or("the selected director is no longer available; reopen the project draft")?;
+        let repository = match params.repository {
+            Some(requested) => Some(self.verify_project_repository(&requested).await?),
+            None => None,
+        };
+        let inventory = crate::mcp::project_inventory(&self.cfg.pi_agent_dir, repository.as_ref())?;
+        Ok(ProjectMcpCatalog {
+            default: root
+                .spec
+                .mcp
+                .or_else(|| self.cfg.defaults.mcp.clone())
+                .unwrap_or(McpSel::Inherit),
+            servers: inventory.servers,
+            global_sha256: inventory.global_sha256,
+        })
+    }
+
     pub(crate) async fn create_lightweight_project(
         self: &Arc<Self>,
         p: ProjectCreateParams,
@@ -108,6 +135,20 @@ impl Daemon {
                 ),
                 None => None,
             };
+            if let Some(selection) = &p.mcp {
+                self.cfg
+                    .harness
+                    .validate_project_mcp()
+                    .map_err(TxError::Refused)?;
+                // Validate the merged catalogue even for a global choice: a
+                // new local definition must not silently shadow the draft.
+                crate::mcp::check_project_selection(
+                    &self.cfg.pi_agent_dir,
+                    repository.as_ref(),
+                    selection,
+                )
+                .map_err(TxError::Refused)?;
+            }
             // No async work under admission. Recheck daemon state after the
             // read-only JJ queries before persisting any launch intent.
             let _gate = self.admission.lock().unwrap();
@@ -202,16 +243,20 @@ impl Daemon {
             }),
             followups: Vec::new(),
         };
-        self.reg.insert_lightweight_project(
+        self.reg.insert_scoped_lightweight_project(
             p,
             &mut rec,
             &intent,
             self.cfg.limits.current().max_depth,
             repository,
+            &self.cfg.pi_agent_dir.join("mcp.json"),
         )
     }
 
-    async fn verify_project_repository(&self, requested: &str) -> Result<ProjectRepository> {
+    pub(crate) async fn verify_project_repository(
+        &self,
+        requested: &str,
+    ) -> Result<ProjectRepository> {
         let requested = Path::new(requested);
         if !requested.is_absolute() {
             return Err("project repository must be an absolute JJ checkout path".into());

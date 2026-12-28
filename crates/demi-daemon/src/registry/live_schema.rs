@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{conversations, ctx};
+use super::{conversations, ctx, project_mcp};
 use crate::util::Result;
 
 pub(super) const SCHEMA_VERSION: &str = "9";
@@ -37,7 +37,7 @@ pub(super) fn install(c: &Connection) -> rusqlite::Result<()> {
 
 // SQLite stores the original DDL (with CREATE TABLE normalized and IF NOT
 // EXISTS removed). Verify the new ledger constraints without writing to it.
-fn ddl_matches(sql: &str, definition: &str) -> bool {
+pub(super) fn ddl_matches(sql: &str, definition: &str) -> bool {
     fn normalize(sql: &str) -> Vec<String> {
         sql.replace('(', " ( ")
             .replace(')', " ) ")
@@ -158,7 +158,7 @@ pub(super) fn activate(c: &Connection) -> rusqlite::Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if version == SCHEMA_VERSION {
+    if matches!(version.as_str(), SCHEMA_VERSION | project_mcp::VERSION) {
         return Ok(());
     }
     let rotated = matches!(

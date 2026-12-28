@@ -52,6 +52,7 @@ pub(crate) fn queued(d: &Daemon, text: &str) -> (AgentId, LaunchIntent) {
         model: None,
         thinking: None,
         repository: None,
+        mcp: None,
     };
     let (created, _) = Hub::create_project(d, &files, |files| {
         let mut rec = record(files.lead_id.clone());
