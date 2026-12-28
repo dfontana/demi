@@ -97,6 +97,51 @@ fn definitions(
     Ok(())
 }
 
+fn project_source(path: &str) -> bool {
+    Path::new(path).is_absolute() && !path.chars().any(char::is_control)
+}
+
+fn selectable_name(name: &str) -> bool {
+    (1..=96).contains(&name.len())
+        && name.trim() == name
+        && name.bytes().all(|b| (b' '..=b'~').contains(&b))
+}
+
+fn ordered_selection(selection: &ProjectMcpSelection) -> bool {
+    selection.servers.len() <= demi_protocol::panel::MAX_ROWS
+        && selection
+            .servers
+            .windows(2)
+            .all(|pair| pair[0].name < pair[1].name)
+}
+
+/// Stored receipts must be decodable by a writer, including after restarts.
+/// Check their shape only: current files and launch policy are not evidence
+/// about the original selection, and may legitimately have changed.
+pub(crate) fn valid_project_receipt(global: &str, selection: &ProjectMcpSelection) -> bool {
+    fn digest(value: &str) -> bool {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    project_source(global)
+        && ordered_selection(selection)
+        && selection.global_sha256.as_deref().is_none_or(digest)
+        && selection.servers.iter().all(|entry| {
+            selectable_name(&entry.name)
+                && entry.transport != McpTransport::Invalid
+                && project_source(&entry.source)
+                && digest(&entry.sha256)
+                && if entry.source == global {
+                    entry.repository_id.is_none()
+                        && selection.global_sha256.as_ref() == Some(&entry.sha256)
+                } else {
+                    entry.repository_id.as_deref().is_some_and(digest)
+                }
+        })
+}
+
 /// A launch inventory uses the same precedence and transport classification
 /// as mcp.catalog, but never substitutes the daemon or planning cwd for a
 /// missing checkout. Hash the exact bytes used to classify the definitions.
@@ -109,7 +154,7 @@ pub(crate) fn project_inventory(
         const MAX_BYTES: u64 = 1024 * 1024;
         let source = path
             .to_str()
-            .filter(|s| path.is_absolute() && !s.chars().any(char::is_control))
+            .filter(|s| project_source(s))
             .ok_or("MCP configuration needs an absolute UTF-8 path without control characters")?;
         let file = match std::fs::OpenOptions::new()
             .read(true)
@@ -139,9 +184,7 @@ pub(crate) fn project_inventory(
                     "MCP catalog exceeds 100 servers; reduce the inventory or use defaults".into(),
                 );
             }
-            let selectable = (1..=96).contains(&name.len())
-                && name.trim() == name
-                && name.bytes().all(|b| (b' '..=b'~').contains(&b));
+            let selectable = selectable_name(name);
             entries.insert(
                 name.to_owned(),
                 ProjectMcpEntry {
@@ -188,12 +231,7 @@ pub(crate) fn check_project_selection(
     checkout: Option<&ProjectRepository>,
     selection: &ProjectMcpSelection,
 ) -> Result<()> {
-    if selection.servers.len() > demi_protocol::panel::MAX_ROWS
-        || !selection
-            .servers
-            .windows(2)
-            .all(|pair| pair[0].name < pair[1].name)
-    {
+    if !ordered_selection(selection) {
         return Err("Choose up to 100 distinct MCP servers in name order".into());
     }
     let current = project_inventory(pi_agent_dir, checkout)?;

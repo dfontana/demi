@@ -3253,6 +3253,7 @@ mod tests {
         for version in [
             Some("1"),
             Some("10"),
+            Some("11"),
             Some("999"),
             None,
             Some(SCHEMA_VERSION),

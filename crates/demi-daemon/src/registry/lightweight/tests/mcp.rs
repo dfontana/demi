@@ -10,7 +10,7 @@ fn selection(empty: bool) -> ProjectMcpSelection {
             vec![ProjectMcpEntry {
                 name: "notes".into(),
                 source: "/checkout/.mcp.json".into(),
-                repository_id: Some("fixture".into()),
+                repository_id: Some("c".repeat(64)),
                 sha256: "b".repeat(64),
                 transport: McpTransport::Stdio,
             }]
@@ -173,9 +173,11 @@ fn failed_activation_rolls_back_selection_receipt_and_admission() {
     let mut a = lead("lead", &root.id);
     reg.with(|c| {
         c.execute_batch(&format!(
-            "CREATE TEMP TRIGGER refuse_mcp BEFORE UPDATE OF value ON meta
+            "CREATE TABLE {};
+             CREATE TEMP TRIGGER refuse_mcp BEFORE UPDATE OF value ON meta
          WHEN NEW.key='schema_version' AND NEW.value='{}'
          BEGIN SELECT RAISE(ABORT, 'refused MCP fence'); END;",
+            project_mcp::PREDECESSOR,
             project_mcp::VERSION,
         ))
     })
@@ -190,6 +192,24 @@ fn failed_activation_rolls_back_selection_receipt_and_admission() {
     drop(reg);
     let reg = Registry::open(&db).unwrap();
     assert_eq!(marker(&reg), "2");
+    let check = |c: &Connection| {
+        c.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='conversation_branches'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    };
+    assert_eq!(
+        reg.with(check).unwrap(),
+        Some(format!("CREATE TABLE {}", project_mcp::PREDECESSOR))
+    );
+    // The interrupted operation can now commit exactly once.
+    reg.insert_lightweight_project(&p, &mut a, &intent(&p.text), None, None)
+        .unwrap();
+    assert_eq!(marker(&reg), "10");
+    assert_eq!(reg.with(check).unwrap(), None);
+    assert_eq!(reg.queue().unwrap().len(), 1);
 }
 
 #[test]
@@ -198,6 +218,30 @@ fn damaged_mcp_metadata_never_falls_back_to_inheritance() {
         (
             "DROP TABLE lightweight_create_mcp",
             "missing project MCP ledger",
+        ),
+        (
+            "UPDATE lightweight_create_mcp SET selection='{}'",
+            "invalid project MCP selection",
+        ),
+        (
+            "UPDATE lightweight_create_mcp SET global_source=CAST('/invalid/path' AS BLOB)",
+            "invalid project MCP selection or source",
+        ),
+        (
+            "UPDATE lightweight_create_mcp SET global_source='/invalid/' || char(0) || 'path'",
+            "invalid project MCP selection or source",
+        ),
+        (
+            "UPDATE lightweight_create_mcp SET selection=json_set(selection,'$.globalSha256','bad')",
+            "invalid project MCP selection",
+        ),
+        (
+            "UPDATE meta SET value='02' WHERE key='project_mcp_receipt_count'",
+            "invalid project MCP receipt count",
+        ),
+        (
+            "ALTER TABLE lightweight_create_mcp ADD COLUMN other TEXT",
+            "unexpected definition",
         ),
         (
             "DELETE FROM lightweight_create_mcp WHERE operation_id=(SELECT MIN(operation_id) FROM lightweight_create_mcp)",

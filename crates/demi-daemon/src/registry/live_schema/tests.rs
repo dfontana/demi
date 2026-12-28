@@ -1,3 +1,5 @@
+mod mcp;
+
 use super::*;
 use crate::{
     admission::LaunchIntent,

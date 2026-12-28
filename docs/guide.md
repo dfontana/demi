@@ -328,8 +328,8 @@ checks for [projects started with files](#owner-led-projects).
 [project report](#project-reports) fixes apply to new runs only. Updates
 keeps existing cutoffs and does not backfill earlier replies. The
 [workspace cleanup](#remove-an-agent-or-workspace) change applies only to
-new isolated placements. Existing assignments stay the same. There is no
-new registry version since v0.1.4.
+new isolated placements. Existing assignments stay the same. Registry 9
+remained the latest format from v0.1.4 through v0.1.8.
 
 **Coming from before v0.1.4?** Private Attach history protection is not retroactive. A session that finished Attach before v0.1.4 may have no record of its audience. Keep the project owner-held if that history must remain private. Use a separate clean project for shared work rather than handing back that conversation.
 
@@ -347,7 +347,7 @@ Workspace placement is not a privacy boundary. Like other leads, these projects 
 
 **Projects started with files.** A restart is not evidence that a queued or held opening was sent. [Check the exact lead before retrying](#owner-led-projects). After any launch attempt on a file-origin lead, even a failed or later public launch, a non-private agent client cannot read the mixed transcript or session name, copy or export the history, or Attach. The owner's access, new delegated work and public results are unchanged. The project name is not private: rename before sharing if the first line of the caption is sensitive.
 
-**Before the first explicit New project MCP choice**, back up the quiesced registry and sessions together. Committing a project with that choice (even explicitly off) advances the registry to 11, including Registry 9's independent conversation-rotation state. Opening the picker or keeping defaults does not activate 11. This build accepts Registry 2–9 and 11, **not** the separate Registry 10 conversation-branch format. Do not edit the marker or delete the MCP ledger. Use a compatible runtime or restore a separate matching backup for rollback.
+**Before the first explicit New project MCP choice**, back up the quiesced registry and sessions together. Committing that choice (even explicitly off) advances the registry to 10. Opening the picker or keeping defaults does not. This build accepts Registries 2–9 and Registry 10 with a consistent MCP creation ledger. If the registry is incompatible, use the matching runtime or restore a separate matching backup. Do not edit the marker or remove ledger data to downgrade.
 
 **Before the first repository-bound New project**, back up the quiesced registry and session data. A successful bound create advances to Registry 7, or Registry 8 if General already used `/new`; the first `/new` after Registry 7 also advances to Registry 8. Opening the picker, refused creates and unbound creates do not activate those markers. Older daemons refuse Registry 7 or 8 rather than dropping saved bindings. Use a matching runtime; do not edit the marker or discard binding records to downgrade.
 
