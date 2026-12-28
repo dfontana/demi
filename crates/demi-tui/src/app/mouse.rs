@@ -43,7 +43,7 @@ impl App {
             InputOwner::Direct => {}
             InputOwner::Picker => {
                 self.sync_editor_agent();
-                self.paste_model_picker_query(text);
+                self.paste_picker_query(text);
             }
             InputOwner::Panel => {
                 self.panel_paste(text);
@@ -57,6 +57,9 @@ impl App {
                 self.sync_editor_agent();
                 match self.focus {
                     Focus::Input if !self.topic_read_only() => {
+                        if self.popup.pending_picker.is_some() && self.paste_picker_query(text) {
+                            return;
+                        }
                         self.editor.paste(text);
                         self.editor_revision += 1;
                     }
@@ -126,7 +129,7 @@ impl App {
             InputOwner::ChatPicker => {
                 self.chat_header_mouse(kind, at);
             }
-            InputOwner::Picker => self.model_picker_mouse(kind, at, wheel),
+            InputOwner::Picker => self.picker_mouse(kind, at, wheel),
             InputOwner::Help => {
                 self.transcript_drag = None;
                 if let Some(delta) = wheel.filter(|_| self.hit_rects.help.contains(at)) {
@@ -155,7 +158,7 @@ impl App {
         }
     }
 
-    fn model_picker_mouse(&mut self, kind: MouseEventKind, at: Position, wheel: Option<isize>) {
+    fn picker_mouse(&mut self, kind: MouseEventKind, at: Position, wheel: Option<isize>) {
         let Some(picker) = &mut self.popup.picker else {
             return;
         };

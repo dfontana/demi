@@ -563,9 +563,13 @@ fn local_shared_pickers_freeze_options_on_enter_not_selection() {
         app.paste(" Plan this project.  \n\nKeep punctuation: * ** [x](#link) ");
         esc(&mut app);
         keys(&mut app, " ct");
-        assert!(paint(&mut app, cols, rows).contains("Choose launch thinking"));
-        app.key(key(KeyCode::Down)); // Inherit -> off
-        paint(&mut app, cols, rows);
+        let picker = paint(&mut app, cols, rows);
+        assert!(
+            picker.contains("Choose launch thinking") && !picker.contains("Enter send"),
+            "{picker}"
+        );
+        keys(&mut app, "of");
+        assert!(paint(&mut app, cols, rows).contains("› off"));
         enter(&mut app);
         assert!(app.pending.is_none());
         assert_eq!(app.editor.text(), "General belongs to another scope");
@@ -591,6 +595,41 @@ fn local_shared_pickers_freeze_options_on_enter_not_selection() {
         app.set_project_launch_options_available(false);
         assert!(!app.project_create_dispatchable(&params));
     }
+}
+
+#[test]
+fn launch_thinking_filter_is_local_and_rejects_stale_row_presses() {
+    let mut app = app();
+    keys(&mut app, " n");
+    finish_launch_hints(&mut app);
+    app.paste("/thinking xh");
+    paint(&mut app, 40, 22);
+    enter(&mut app);
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Search: xh") && view.contains("› xhigh"),
+        "{view}"
+    );
+    let (rows, _) = app.hit_rects.picker_rows.unwrap();
+    app.mouse(MouseEventKind::Down(MouseButton::Left), rows.x, rows.y);
+    app.paste("j");
+    app.mouse(MouseEventKind::Up(MouseButton::Left), rows.x, rows.y);
+    enter(&mut app);
+    assert!(paint(&mut app, 40, 22).contains("No matching levels"));
+    assert!(app.pending.is_none());
+    app.key(key(KeyCode::Backspace));
+    enter(&mut app);
+    assert!(
+        app.popup.picker.is_some(),
+        "a stale paint can't authorize the new row"
+    );
+    for _ in 0..2 {
+        app.key(key(KeyCode::Backspace));
+    }
+    assert!(paint(&mut app, 40, 22).contains("› Inherit"));
+    esc(&mut app);
+    assert_eq!(app.project_draft_editor().unwrap().0.text(), "/thinking xh");
+    assert!(app.pending.is_none());
 }
 
 #[test]

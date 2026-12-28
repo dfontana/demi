@@ -8,7 +8,7 @@ use super::tree::lifecycle_name;
 use super::{
     AgentDraft, App, AttachPhase, DirectorCreateDialog, Focus, Foreground, Hydration, InputOwner,
     Link, NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerIntent, PickerKind, RECONNECT,
-    disconnected_status, model_query_from_draft,
+    disconnected_status,
 };
 use crate::worker::{
     ActionEvent, Completion, Feed, Receipt, ReceiptId, Work, Worker, spawn_action, spawn_feed,
@@ -2831,16 +2831,17 @@ impl App {
         if !self.picker_draft_is_current(&pending) {
             return;
         }
-        let leader_scope = match pending.intent {
-            PickerIntent::LeaderModel(scope) if self.can_show_leader_model() => Some(scope),
-            PickerIntent::LeaderModel(_) => return,
-            _ if self.can_show_picker() => None,
+        let (leader_scope, query) = match pending.intent {
+            PickerIntent::LeaderModel(scope) if self.can_show_leader_model() => {
+                (Some(scope), String::new())
+            }
+            PickerIntent::Bare(_, query) if self.can_show_picker() => (None, query),
+            PickerIntent::Slash(_) if self.can_show_picker() => (
+                None,
+                kind.query_from_draft(&self.editor.text())
+                    .unwrap_or_default(),
+            ),
             _ => return,
-        };
-        let query = if kind == PickerKind::Model && leader_scope.is_none() {
-            model_query_from_draft(&self.editor.text()).unwrap_or_default()
-        } else {
-            String::new()
         };
         match result {
             Ok(models) => {

@@ -82,13 +82,15 @@ fn request_thinking(app: &mut App) -> Completion {
 }
 
 #[test]
-fn thinking_picker_swallows_paste_and_escape_returns_the_original_draft() {
+fn thinking_picker_filters_paste_and_escape_returns_the_original_draft() {
     let mut app = chat();
     let completion = request_thinking(&mut app);
     app.complete(completion);
     assert!(screen(&mut app).contains("Choose thinking level"));
     let draft_revision = app.editor_revision;
-    app.paste("clipboard text");
+    app.paste("/compact\r\ntext\u{1b}");
+    assert!(screen(&mut app).contains("Search: /compact text"));
+    assert!(app.pending.is_none());
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.editor.text(), "/thinking ");
     assert_eq!(app.editor_revision, draft_revision);

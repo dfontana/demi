@@ -453,6 +453,62 @@ fn topic_runs_controls_on_its_named_director_and_never_spends_a_general_draft() 
 }
 
 #[test]
+fn topic_thinking_picker_filters_for_its_director_without_touching_general() {
+    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource, ModelsResult};
+
+    let mut app = populated();
+    app.editor.set_text("Unrelated General draft");
+    let item = topic("thinking");
+    let director = item.scope.director_id.clone();
+    select_topic(&mut app, item.clone());
+    app.focus_input();
+    app.complete(Completion::Commands {
+        id: director.clone(),
+        result: Ok(vec![AgentCommand {
+            name: "thinking".into(),
+            description: None,
+            source: CommandSource::Builtin,
+            action: CommandAction::Thinking,
+        }]),
+    });
+    app.paste("/thinking");
+    app.key(key(KeyCode::Enter));
+    let Some(Work::Models {
+        id,
+        kind,
+        revision,
+        cycle,
+    }) = app.pending.take()
+    else {
+        panic!("expected topic picker");
+    };
+    app.complete(Completion::Models {
+        id,
+        kind,
+        revision,
+        cycle,
+        result: Ok(ModelsResult {
+            thinking_levels: vec!["minimal".into(), "high".into()],
+            ..Default::default()
+        }),
+    });
+    app.key(key(KeyCode::Char('h')));
+    let view = paint(&mut app, 54, 28);
+    assert!(
+        view.contains("director · Choose thinking") && view.contains("› high"),
+        "{view}"
+    );
+    app.key(key(KeyCode::Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Configure {
+        id, model: None, thinking: Some(level), ..
+    }) if id == director && level == "high"));
+    assert_eq!(app.topic_id(), Some(&item.id));
+    assert!(app.editor.text().is_empty());
+    app.desk_open_chat(director);
+    assert_eq!(app.editor.text(), "Unrelated General draft");
+}
+
+#[test]
 fn topic_refuses_prompt_commands_and_general_rotation_without_any_send() {
     use demi_protocol::control::{AgentCommand, CommandAction, CommandSource};
 

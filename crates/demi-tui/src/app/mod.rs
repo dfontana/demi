@@ -657,9 +657,9 @@ enum PickerTarget {
 struct Picker {
     target: PickerTarget,
     kind: PickerKind,
-    /// The unfiltered choices; model query changes always rank from this list.
+    /// Always rank from the full list, including after backspace.
     all_options: Vec<PickerOption>,
-    /// The visible choices after filtering (unchanged for thinking levels).
+    /// The visible choices after filtering.
     options: Vec<PickerOption>,
     query: String,
     index: usize,
@@ -721,11 +721,6 @@ impl Picker {
         current: Option<&str>,
         query: String,
     ) -> Self {
-        let query = if kind == PickerKind::Model {
-            query
-        } else {
-            String::new()
-        };
         let unfiltered_index = current
             .and_then(|current| {
                 all_options
@@ -753,7 +748,7 @@ impl Picker {
     }
 
     fn refresh_options(&mut self) {
-        self.options = rank_model_options(&self.all_options, &self.query);
+        self.options = rank_picker_options(&self.all_options, &self.query);
         let exact = self.query.trim();
         if matches!(
             self.target,
@@ -777,7 +772,7 @@ impl Picker {
     }
 
     fn set_query(&mut self, query: String) {
-        if self.kind != PickerKind::Model || self.query == query {
+        if self.query == query {
             return;
         }
         self.query = query;
@@ -792,7 +787,7 @@ impl Picker {
 
 /// Prefer an exact value or id, then id-token prefixes and fuzzy matches.
 /// Display names and provider text cannot outrank a model-id token prefix.
-fn rank_model_options(options: &[PickerOption], query: &str) -> Vec<PickerOption> {
+fn rank_picker_options(options: &[PickerOption], query: &str) -> Vec<PickerOption> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return options.to_vec();
@@ -802,6 +797,11 @@ fn rank_model_options(options: &[PickerOption], query: &str) -> Vec<PickerOption
         .iter()
         .enumerate()
         .filter_map(|(order, option)| {
+            // Inherit clears an override, it isn't a level or model. Keep it
+            // searchable by prefix without e.g. matching "hi" in "Inherit".
+            if option.value.is_empty() && !option.name.to_lowercase().starts_with(&query) {
+                return None;
+            }
             let model_id = option
                 .value
                 .split_once('/')
@@ -956,23 +956,19 @@ struct PendingPicker {
 }
 
 enum PickerIntent {
-    /// Follow the live `/model` query while the composer still owns input.
-    Model,
+    /// After Enter on a bare command, even early typing belongs to the picker.
+    Bare(PickerKind, String),
+    /// A space or an argument already in the composer starts a live draft query.
+    Slash(PickerKind),
     /// A chooser from Space c m never writes the draft as the owner filters.
     LeaderModel(Box<LeaderAnchor>),
-    /// Open choices only for the exact draft that requested them.
-    Thinking,
 }
 
 impl PendingPicker {
     fn kind(&self) -> PickerKind {
-        if matches!(
-            self.intent,
-            PickerIntent::Model | PickerIntent::LeaderModel(_)
-        ) {
-            PickerKind::Model
-        } else {
-            PickerKind::Thinking
+        match self.intent {
+            PickerIntent::Bare(kind, _) | PickerIntent::Slash(kind) => kind,
+            PickerIntent::LeaderModel(_) => PickerKind::Model,
         }
     }
 }
@@ -1408,11 +1404,11 @@ impl App {
         self.selected.as_ref() == Some(&pending.agent)
             && self.editor_agent == self.selected
             && match &pending.intent {
-                PickerIntent::Model => model_query_from_draft(&self.editor.text()).is_some(),
+                PickerIntent::Bare(..) => pending.revision == self.editor_revision,
+                PickerIntent::Slash(kind) => kind.query_from_draft(&self.editor.text()).is_some(),
                 PickerIntent::LeaderModel(scope) => {
                     self.leader_anchor() == **scope && pending.revision == self.editor_revision
                 }
-                PickerIntent::Thinking => pending.revision == self.editor_revision,
             }
     }
 
@@ -1425,13 +1421,12 @@ impl App {
     fn reconcile_pending_picker(&mut self) {
         if let Some(pending) = &self.popup.pending_picker
             && match pending.intent {
-                PickerIntent::Model => {
+                PickerIntent::Bare(..) | PickerIntent::Slash(_) => {
                     !self.can_show_picker() || !self.picker_draft_is_current(pending)
                 }
                 PickerIntent::LeaderModel(_) => {
                     !self.can_show_leader_model() || !self.picker_draft_is_current(pending)
                 }
-                PickerIntent::Thinking => !self.can_show_picker(),
             }
         {
             // Drop the chooser intent, not its in-flight query.
@@ -2791,17 +2786,11 @@ impl App {
             )
         };
         frame.render_widget(Clear, modal);
-        let title = match picker.kind {
+        let title: String = match picker.kind {
             PickerKind::Model if project => " Choose launch model · hints ".into(),
-            PickerKind::Thinking if project => " Choose launch thinking ".into(),
-            PickerKind::Model if !picker.query.is_empty() => format!(
-                " Choose model · search: {} · ↑/↓ move · enter select · esc cancel ",
-                board::safe_inline(&picker.query)
-            ),
-            PickerKind::Model => " Choose model · ↑/↓ move · enter select · esc cancel ".into(),
-            PickerKind::Thinking => {
-                " Choose thinking level · ↑/↓ move · enter select · esc cancel ".into()
-            }
+            PickerKind::Thinking if project => " Choose launch thinking · request ".into(),
+            PickerKind::Model => " Choose model ".into(),
+            PickerKind::Thinking => " Choose thinking level ".into(),
         };
         let title = if let (Some(topic), PickerTarget::Chat { agent, .. }) =
             (self.active_topic(), &picker.target)
@@ -2824,45 +2813,64 @@ impl App {
         if inner.is_empty() {
             return;
         }
-        if project && inner.height >= 3 {
-            let guidance = match picker.kind {
-                PickerKind::Model if !picker.query.is_empty() => Line::from(vec![
+        if inner.height >= 2 {
+            let guidance = if picker.query.is_empty() {
+                let hint = match (project, picker.kind) {
+                    (true, PickerKind::Model) => "Search or enter provider/id",
+                    (true, PickerKind::Thinking) => "Type to filter · Pi may adjust level",
+                    _ => "Type to filter",
+                };
+                Line::styled(hint, theme::MUTED)
+            } else {
+                Line::from(vec![
                     Span::styled("Search: ", theme::ACCENT),
-                    Span::styled(board::safe_inline(&picker.query), theme::OWNER),
-                ]),
-                PickerKind::Model => Line::styled("Search or enter provider/id", theme::MUTED),
-                PickerKind::Thinking => {
-                    Line::styled("Launch request · may be adjusted", theme::MUTED)
-                }
+                    Span::styled(
+                        inbox::compact_tail(
+                            &picker.query,
+                            usize::from(inner.width).saturating_sub(8),
+                        ),
+                        theme::OWNER,
+                    ),
+                ])
             };
             frame.render_widget(Paragraph::new(guidance), take_rows(&mut inner, 1));
+        }
+        if inner.height >= 2 {
             inner.height -= 1;
             let footer = Rect::new(inner.x, inner.bottom(), inner.width, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
+            let mut keys = if count == 0 {
+                vec![
+                    Span::styled("Backspace", theme::ACCENT),
+                    Span::styled(" edit · ", theme::MUTED),
+                ]
+            } else {
+                vec![
                     Span::styled("↑↓", theme::ACCENT),
                     Span::styled(" move · ", theme::MUTED),
-                    Span::styled("Enter/tap", theme::ACCENT),
-                    Span::styled(" choose · ", theme::MUTED),
-                    Span::styled("Esc", theme::ACCENT),
-                    Span::styled(" back", theme::MUTED),
-                ])),
-                footer,
-            );
+                    Span::styled(if project { "Enter/tap" } else { "Enter" }, theme::ACCENT),
+                    Span::styled(
+                        if inner.width >= 34 {
+                            " choose · "
+                        } else {
+                            " · "
+                        },
+                        theme::MUTED,
+                    ),
+                ]
+            };
+            keys.extend([
+                Span::styled("Esc", theme::ACCENT),
+                Span::styled(" back", theme::MUTED),
+            ]);
+            frame.render_widget(Paragraph::new(Line::from(keys)), footer);
         }
         if count == 0 {
             let issue = match picker.kind {
                 PickerKind::Model if picker.all_options.is_empty() => "No Pi scoped models",
                 PickerKind::Model => "No matching models",
-                PickerKind::Thinking => NO_THINKING_LEVELS,
+                PickerKind::Thinking => "No matching levels",
             };
-            frame.render_widget(
-                Paragraph::new(vec![
-                    form_issue(message::Severity::Warning, issue),
-                    Line::raw("Esc cancels"),
-                ]),
-                inner,
-            );
+            frame.render_widget(Paragraph::new(Line::styled(issue, theme::MUTED)), inner);
             return;
         }
         let mut exact_choice_visible = true;
@@ -2936,11 +2944,17 @@ impl App {
     }
 }
 
-fn model_query_from_draft(text: &str) -> Option<String> {
-    let text::ComposerText::Slash("model", arguments) = text::classify_input(text) else {
-        return None;
-    };
-    Some(arguments.chars().filter(|ch| !ch.is_control()).collect())
+impl PickerKind {
+    fn query_from_draft(self, text: &str) -> Option<String> {
+        let text::ComposerText::Slash(name, arguments) = text::classify_input(text) else {
+            return None;
+        };
+        let command = match self {
+            Self::Model => "model",
+            Self::Thinking => "thinking",
+        };
+        (name == command).then(|| arguments.chars().filter(|ch| !ch.is_control()).collect())
+    }
 }
 
 fn external_edit(text: &str) -> Result<String, String> {

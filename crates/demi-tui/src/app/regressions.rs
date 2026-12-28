@@ -8695,11 +8695,11 @@ fn thinking_picker_materializes_levels_and_keeps_navigation_and_configure_payloa
     assert!(!rendered.contains("Human Model"), "{rendered}");
     app.key(code(CrosstermKeyCode::Down));
     assert_eq!(app.popup.picker.as_ref().unwrap().index, 2);
-    app.key(key('k'));
+    app.key(code(CrosstermKeyCode::Up));
     app.key(code(CrosstermKeyCode::Up));
     app.key(code(CrosstermKeyCode::Up));
     assert_eq!(app.popup.picker.as_ref().unwrap().index, 0);
-    app.key(key('j'));
+    app.key(code(CrosstermKeyCode::Down));
     app.key(code(CrosstermKeyCode::Enter));
     let render = screen(&mut app, 120, 30);
     assert!(
@@ -8842,7 +8842,7 @@ fn in_flight_model_typeahead_is_live_but_another_agent_cannot_take_the_picker() 
 }
 
 #[test]
-fn thinking_picker_load_still_rejects_a_changed_draft_and_defers_submit() {
+fn thinking_picker_load_rejects_a_different_command() {
     let mut app = slash_app();
     type_text(&mut app, "/thinking ");
     let Some(Work::Models {
@@ -8854,7 +8854,8 @@ fn thinking_picker_load_still_rejects_a_changed_draft_and_defers_submit() {
     else {
         panic!("picker load expected");
     };
-    app.key(key('x'));
+    app.editor.set_text("/copy");
+    app.editor_revision += 1;
     let draft = app.editor.text();
     app.complete(Completion::Models {
         id,
@@ -8883,10 +8884,7 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
         cycle: false,
         result: Ok(thinking_levels()),
     });
-    assert!(
-        app.popup.picker.is_none(),
-        "a draft that moved on gets no picker"
-    );
+    assert_eq!(app.popup.picker.as_ref().unwrap().query, "high");
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         matches!(app.pending.take(), Some(Work::Configure { thinking: Some(t), .. }) if t == "high")
@@ -8912,13 +8910,151 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
         cycle: false,
         result: Ok(thinking_levels()),
     });
-    assert!(app.popup.picker.is_none());
+    assert_eq!(app.popup.picker.as_ref().unwrap().query, "high");
     assert!(app.pending.is_none());
     assert_eq!(app.editor.text(), "/thinking high");
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         matches!(app.pending.take(), Some(Work::Configure { thinking: Some(t), .. }) if t == "high")
     );
+}
+
+#[test]
+fn bare_picker_enter_buffers_filter_text_without_creating_a_command_argument() {
+    for name in ["thinking", "model"] {
+        for pasted in [false, true] {
+            let mut app = slash_app();
+            type_text(&mut app, &format!("/{name}"));
+            app.key(code(CrosstermKeyCode::Enter));
+            let Some(Work::Models {
+                id,
+                kind,
+                revision,
+                cycle,
+            }) = app.pending.take()
+            else {
+                panic!("expected selector read");
+            };
+            if pasted {
+                app.paste("hi");
+            } else {
+                type_text(&mut app, "hi");
+            }
+            app.reconcile_pending_picker();
+            app.complete(Completion::Models {
+                id,
+                kind,
+                revision,
+                cycle,
+                result: Ok(picker_models()),
+            });
+            assert_eq!(app.popup.picker.as_ref().unwrap().query, "hi");
+            app.key(code(CrosstermKeyCode::Esc));
+            assert_eq!(app.editor.text(), format!("/{name}"));
+            assert!(app.pending.is_none());
+        }
+    }
+}
+
+#[test]
+fn abandoned_or_unavailable_thinking_search_never_becomes_a_direct_argument() {
+    use CrosstermKeyCode::*;
+    for cancel in [true, false] {
+        let mut app = slash_app();
+        type_text(&mut app, "/thinking");
+        app.key(code(Enter));
+        let Some(Work::Models {
+            id,
+            kind,
+            revision,
+            cycle,
+        }) = app.pending.take()
+        else {
+            panic!("expected thinking read");
+        };
+        app.command_lane = sync::CommandLane::Owner;
+        app.paste("high");
+        if cancel {
+            app.key(repeat(Esc));
+            assert!(app.popup.pending_picker.is_some());
+            app.key(code(Esc));
+            app.key(repeat(Esc));
+            assert!(app.editor.is_inserting());
+            assert!(app.popup.pending_picker.is_none());
+        }
+        app.complete(Completion::Models {
+            id,
+            kind,
+            revision,
+            cycle,
+            result: if cancel {
+                Ok(picker_models())
+            } else {
+                Err("unavailable".into())
+            },
+        });
+        assert!(app.popup.picker.is_none());
+        assert_eq!(app.editor.text(), "/thinking");
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn thinking_filter_owns_printable_keys_paste_and_arrows_and_confirms_only_a_real_level() {
+    use CrosstermKeyCode::*;
+    let mut app = slash_app();
+    let mut levels = picker_models();
+    levels.thinking_levels = ["off", "xhigh", "high", "medium"].map(str::to_owned).into();
+    levels.thinking = Some("medium".into());
+    let revision = open_picker(&mut app, "thinking", levels);
+    let page = screen(&mut app, 40, 22);
+    assert!(
+        page.contains("Type to filter") && page.contains("› medium"),
+        "{page}"
+    );
+    type_text(&mut app, "jk ");
+    app.key(ctrl('k'));
+    app.key(repeat(Esc));
+    app.key(code(Enter));
+    assert!(app.pending.is_none());
+    let page = screen(&mut app, 40, 22);
+    assert!(
+        page.contains("Search: jk ")
+            && page.contains("No matching levels")
+            && page.contains("Backspace edit · Esc back"),
+        "{page}"
+    );
+    assert!(app.leader.is_none());
+    app.key(code(Backspace));
+    app.key(repeat(Backspace));
+    app.key(repeat(Backspace));
+    assert!(screen(&mut app, 40, 22).contains("› medium"));
+    app.key(KeyEvent::new(Char('H'), KeyModifiers::SHIFT));
+    app.paste("i");
+    assert!(screen(&mut app, 40, 22).contains("› high"));
+    app.key(code(Down));
+    assert!(screen(&mut app, 40, 22).contains("› xhigh"));
+    app.key(code(Up));
+    app.key(repeat(Enter));
+    app.key(KeyEvent::new(Enter, KeyModifiers::ALT));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "/thinking ");
+    app.key(code(Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Configure {
+        id, model: None, thinking: Some(level), revision: Some(sent), ..
+    }) if id.0 == "agent-a" && level == "high" && sent == revision));
+    assert!(app.editor.text().is_empty());
+}
+
+#[test]
+fn submitted_thinking_argument_remains_an_explicit_command() {
+    let mut app = slash_app();
+    app.paste("/thinking high");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Configure {
+        model: None, thinking: Some(level), ..
+    }) if level == "high"));
+    assert!(app.popup.picker.is_none() && app.popup.pending_picker.is_none());
 }
 
 #[test]

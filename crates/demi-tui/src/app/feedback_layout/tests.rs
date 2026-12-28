@@ -265,7 +265,7 @@ fn pending_scoped_picker_is_not_duplicated_on_the_pane() {
     app.popup.pending_picker = Some(PendingPicker {
         agent: "a".into(),
         revision: app.editor_revision,
-        intent: PickerIntent::Model,
+        intent: PickerIntent::Slash(PickerKind::Model),
     });
     let rows = render(&mut app, 40, 12);
     let popup = app.hit_rects.slash_popup.expect("picker owns wait label").0;

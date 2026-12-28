@@ -1811,7 +1811,8 @@ impl App {
                 draw_desk_note(frame, Rect::new(input.x, input.y, input.width, 1), hint);
             }
         }
-        if controls != 0 {
+        // The launch picker owns Enter. Don't advertise Send beneath it.
+        if controls != 0 && self.input_owner() != InputOwner::Picker {
             let width = usize::from(area.width);
             let button = if !repository_field
                 && current

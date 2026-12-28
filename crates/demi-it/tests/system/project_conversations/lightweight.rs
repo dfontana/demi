@@ -424,12 +424,16 @@ fn mobile_project_picker_and_path_completion_only_edit_until_the_opening_is_sent
     });
     assert!(projects(&mut owner).is_empty());
 
-    tui.key(b"/thinking off");
-    tui.wait_for("exact local thinking command in the editor", WAIT, |t| {
-        project_inserting(t, "/thinking off")
-    });
+    tui.key(b"/thinking");
     tui.key(b"\r");
     show(&mut tui, "Choose launch thinking");
+    tui.key(b"hi");
+    show(&mut tui, "› high");
+    assert!(!tui.shown("Inherit  Harness default"));
+    tui.key(b"\x7f\x7fojk ");
+    show(&mut tui, "No matching levels");
+    tui.key(b"\x7f\x7f\x7ff");
+    show(&mut tui, "Search: of");
     show(&mut tui, "› off");
     tui.key(b"\r");
     tui.wait_for("explicit off, not Inherit, with empty body", WAIT, |t| {
@@ -450,6 +454,14 @@ fn mobile_project_picker_and_path_completion_only_edit_until_the_opening_is_sent
     tui.wait_for("multiline body", WAIT, |t| project_inserting(t, final_line));
     // The painted field and picker rows are clickable with an existing
     // body. A row click highlights only; Enter chooses without sending.
+    expand(&mut tui, "Thinking: Request");
+    show(&mut tui, "Choose launch thinking");
+    tui.paste(b"xh");
+    show(&mut tui, "› xhigh");
+    tui.key(ESC);
+    tui.wait_for("cancel keeps level and draft", WAIT, |t| {
+        project_inserting(t, final_line) && t.shown("Thinking: Request · off")
+    });
     expand(&mut tui, "Model: Request");
     show(&mut tui, "Choose launch model");
     expand(&mut tui, "Inherit  Default:");

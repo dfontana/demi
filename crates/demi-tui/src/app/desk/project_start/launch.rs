@@ -380,16 +380,6 @@ impl App {
                 }))
             }
         }
-        let current = if kind == PickerKind::Thinking
-            && options
-                .thinking_levels
-                .iter()
-                .any(|level| level == arguments.trim())
-        {
-            Some(arguments.trim())
-        } else {
-            chosen.as_deref()
-        };
         self.hit_rects.picker = Rect::default();
         self.hit_rects.picker_rows = None;
         self.popup.picker = Some(Picker::for_options(
@@ -402,7 +392,7 @@ impl App {
             },
             kind,
             choices,
-            current,
+            chosen.as_deref(),
             if allow_custom {
                 arguments.chars().filter(|ch| !ch.is_control()).collect()
             } else {

@@ -6,7 +6,7 @@ use super::text::{ComposerText, classify_input, unquote_path};
 use super::{
     App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, InputOwner, Listing,
     NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PendingPicker, PickerIntent, PickerKind,
-    PickerTarget, Submission, is_slash_command_prefix, may_dequeue, model_query_from_draft,
+    PickerTarget, Submission, is_slash_command_prefix, may_dequeue,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -537,22 +537,21 @@ impl App {
     }
 
     fn route_cancel_input_wait(&mut self, key: KeyEvent) -> bool {
-        if key.code == CrosstermKeyCode::Esc
-            && is_shortcut_press(key)
-            && self
-                .popup
-                .pending_picker
-                .as_ref()
-                .is_some_and(|p| matches!(p.intent, PickerIntent::LeaderModel(_)))
-        {
-            self.popup.pending_picker = None;
-            self.notice(Severity::Info, "Picker closed; draft retained");
-            return true;
+        if key.code != CrosstermKeyCode::Esc || !key.modifiers.is_empty() {
+            return false;
         }
-        if self.focus != Focus::Input
-            || key.code != CrosstermKeyCode::Esc
-            || !key.modifiers.is_empty()
-        {
+        if let Some(pending) = &self.popup.pending_picker {
+            if key.kind != KeyEventKind::Press {
+                return true;
+            }
+            self.review_suffix_down = Some(key.code);
+            if matches!(pending.intent, PickerIntent::LeaderModel(_)) {
+                self.popup.pending_picker = None;
+                self.notice(Severity::Info, "Picker closed; draft retained");
+                return true;
+            }
+        }
+        if self.focus != Focus::Input {
             return false;
         }
         let deferred_slash = self
@@ -692,26 +691,19 @@ impl App {
     }
 
     pub(super) fn picker_key(&mut self, key: KeyEvent) {
-        if self.cancel_drifted_leader_model() || self.model_picker_query_key(key) {
+        if self.cancel_drifted_leader_model()
+            || self.picker_query_key(key)
+            || !key.modifiers.is_empty()
+        {
             return;
         }
         let Some(picker) = self.popup.picker.as_mut() else {
             return;
         };
         let count = picker.options.len();
-        let code = match (picker.kind, key.code) {
-            (PickerKind::Thinking, CrosstermKeyCode::Char('k')) => CrosstermKeyCode::Up,
-            (PickerKind::Thinking, CrosstermKeyCode::Char('j')) => CrosstermKeyCode::Down,
-            (_, code) => code,
-        };
-        match code {
-            CrosstermKeyCode::Esc => {
-                if matches!(picker.target, PickerTarget::NewProject { .. }) {
-                    if key.kind != KeyEventKind::Press {
-                        return;
-                    }
-                    self.review_suffix_down = Some(key.code);
-                }
+        match key.code {
+            CrosstermKeyCode::Esc if key.kind == KeyEventKind::Press => {
+                self.review_suffix_down = Some(key.code);
                 self.popup.picker = None;
                 self.notice(Severity::Info, "Picker closed; draft retained");
             }
@@ -726,6 +718,7 @@ impl App {
                 {
                     return;
                 }
+                self.review_suffix_down = Some(key.code);
                 let picker = self.popup.picker.take().expect("picker open");
                 let selected = &picker.options[picker.index];
                 let (id, revision) = match picker.target {
@@ -744,7 +737,6 @@ impl App {
                             picker.kind,
                             &selected.value,
                         );
-                        self.review_suffix_down = Some(key.code);
                         return;
                     }
                     PickerTarget::Chat {
@@ -782,79 +774,67 @@ impl App {
         self.dirty = true;
     }
 
-    fn model_picker_query_key(&mut self, key: KeyEvent) -> bool {
-        if !(key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) {
+    fn picker_query_key(&mut self, key: KeyEvent) -> bool {
+        if !KeyModifiers::SHIFT.contains(key.modifiers) {
             return false;
         }
-        let Some(picker) = self
-            .popup
-            .picker
-            .as_ref()
-            .filter(|p| p.kind == PickerKind::Model)
-        else {
+        match key.code {
+            CrosstermKeyCode::Char(ch) if !ch.is_control() => {
+                self.edit_picker_query(|query| query.push(ch))
+            }
+            CrosstermKeyCode::Backspace => self.edit_picker_query(|query| {
+                query.pop();
+            }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn paste_picker_query(&mut self, text: &str) -> bool {
+        self.cancel_drifted_leader_model()
+            || self.edit_picker_query(|query| {
+                let pasted = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                query.extend(pasted.chars().filter(|ch| !ch.is_control()));
+            })
+    }
+
+    fn edit_picker_query(&mut self, edit: impl FnOnce(&mut String)) -> bool {
+        let Some(picker) = self.popup.picker.as_mut() else {
+            if let Some(PendingPicker {
+                intent: PickerIntent::Bare(_, query),
+                ..
+            }) = &mut self.popup.pending_picker
+            {
+                edit(query);
+                return true;
+            }
             return false;
         };
         let mut query = picker.query.clone();
-        match key.code {
-            CrosstermKeyCode::Char(ch) => query.push(ch),
-            CrosstermKeyCode::Backspace => {
-                query.pop();
-            }
-            _ => return false,
-        }
-        self.update_model_picker_query(query);
-        true
-    }
-
-    pub(super) fn update_model_picker_query(&mut self, query: String) {
-        let Some(picker) = self.popup.picker.as_mut() else {
-            return;
-        };
-        if !matches!(
-            picker.target,
-            PickerTarget::Chat {
-                leader_scope: None,
-                ..
-            }
-        ) {
-            if matches!(picker.target, PickerTarget::NewProject { .. }) {
-                self.hit_rects.picker = Default::default();
-                self.hit_rects.picker_rows = None;
-                self.hit_rects.project_picker_choice = None;
-                picker.project_press = None;
-            }
-            picker.set_query(query);
-            self.dirty = true;
-            return;
-        }
-        let draft = format!("/model {query}");
+        edit(&mut query);
+        // An index or press from the old result list cannot identify a new row.
+        self.hit_rects.picker = Default::default();
+        self.hit_rects.picker_rows = None;
+        self.hit_rects.project_picker_choice = None;
+        picker.project_press = None;
         picker.set_query(query);
-        if self.editor.text() != draft {
-            self.editor.set_text(&draft);
-            self.editor_revision += 1;
-        }
-        if let PickerTarget::Chat { revision, .. } = &mut picker.target {
+        // Only /model takes a search as its argument. A /thinking argument
+        // is a direct command: never turn a transient filter into one on Esc.
+        if picker.kind == PickerKind::Model
+            && let PickerTarget::Chat {
+                leader_scope: None,
+                revision,
+                ..
+            } = &mut picker.target
+        {
+            let draft = format!("/model {}", picker.query);
+            if self.editor.text() != draft {
+                self.editor.set_text(&draft);
+                self.editor_revision += 1;
+            }
             *revision = self.editor_revision;
         }
         self.dirty = true;
-    }
-
-    pub(super) fn paste_model_picker_query(&mut self, text: &str) {
-        if self.cancel_drifted_leader_model() {
-            return;
-        }
-        let Some(picker) = self
-            .popup
-            .picker
-            .as_ref()
-            .filter(|p| p.kind == PickerKind::Model)
-        else {
-            return;
-        };
-        let mut query = picker.query.clone();
-        let pasted = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-        query.extend(pasted.chars().filter(|ch| !ch.is_control()));
-        self.update_model_picker_query(query);
+        true
     }
 
     pub(super) fn shared_key(&mut self, key: KeyEvent) -> bool {
@@ -1342,6 +1322,9 @@ impl App {
     }
 
     pub(super) fn input_key(&mut self, event: KeyEvent) {
+        if self.popup.pending_picker.is_some() && self.picker_query_key(event) {
+            return;
+        }
         if event.code == CrosstermKeyCode::Char('d') && event.modifiers == KeyModifiers::ALT {
             if event.kind == KeyEventKind::Press {
                 self.remove_last_attachment();
@@ -1610,19 +1593,15 @@ impl App {
         } else if self.mutation_pending()
             && let Some(pending) = &self.popup.pending_picker
             && pending.agent == submission.id
+            && !matches!(pending.intent, PickerIntent::LeaderModel(_))
+            && self.picker_draft_is_current(pending)
         {
-            match pending.intent {
-                PickerIntent::Model if model_query_from_draft(&submission.text).is_some() => {
-                    // Enter before choices are visible cannot select one.
-                }
-                PickerIntent::Model | PickerIntent::LeaderModel(_) => self.submit_input(submission),
-                PickerIntent::Thinking if pending.revision != self.editor_revision => {
-                    self.notice(
-                        Severity::Info,
-                        "Reading thinking levels · press Enter again after loading; draft kept",
-                    );
-                }
-                PickerIntent::Thinking => {}
+            // An Enter before choices arrive is never a deferred selection.
+            if pending.kind() == PickerKind::Thinking {
+                self.notice(
+                    Severity::Info,
+                    "Reading thinking levels · press Enter again after loading; draft kept",
+                );
             }
         } else {
             self.submit_input(submission);
@@ -1882,13 +1861,18 @@ impl App {
                     if !self.can_show_picker() {
                         return;
                     }
+                    let kind = if model {
+                        PickerKind::Model
+                    } else {
+                        PickerKind::Thinking
+                    };
                     let pending = PendingPicker {
                         agent: submission.id,
                         revision: submission.revision,
-                        intent: if model {
-                            PickerIntent::Model
+                        intent: if submission.text.trim_start().contains(char::is_whitespace) {
+                            PickerIntent::Slash(kind)
                         } else {
-                            PickerIntent::Thinking
+                            PickerIntent::Bare(kind, String::new())
                         },
                     };
                     if self.queue(Work::Models {

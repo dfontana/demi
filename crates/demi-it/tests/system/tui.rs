@@ -1024,7 +1024,7 @@ fn paste_stays_with_the_thinking_picker_then_the_selected_composer() {
         "reusable": common::pi_telemetry(),
         "steps": [
             pi_reply(json!({"type":"get_available_models"}), json!({"models":[]})),
-            pi_reply(json!({"type":"get_available_thinking_levels"}), json!({"levels":["minimal","high"]})),
+            pi_reply(json!({"type":"get_available_thinking_levels"}), json!({"levels":["minimal","xhigh","high","medium"]})),
             common::pi_text_exchange(&draft, "received exact long paste")
         ]
     }));
@@ -1032,7 +1032,15 @@ fn paste_stays_with_the_thinking_picker_then_the_selected_composer() {
     terminal.wait_for("director is addressed", WAIT, |t| addressed(t, "director"));
     terminal.send(b"i/thinking\r");
     wait_shown(&mut terminal, "Choose thinking");
+    terminal.send(b"hi");
+    wait_shown(&mut terminal, "Search: hi");
+    wait_shown(&mut terminal, "› high");
+    terminal.send(b"\x1b[B");
+    wait_shown(&mut terminal, "› xhigh");
     terminal.paste(b"NOT-FOR-COMPOSER");
+    wait_shown(&mut terminal, "No matching levels");
+    terminal.key(b"\r");
+    assert!(terminal.shown("No matching levels"));
     terminal.key(pty::ESC);
     wait_shown(&mut terminal, "Picker closed; draft retained");
     assert!(
@@ -4297,17 +4305,32 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
         json!({"client":"bridge", "protocolVersion":demi_protocol::PROTOCOL_VERSION, "agentId":id}),
     );
 
+    let scope = json!({"models":[
+        {"provider":"fake","id":"fake-1","name":"Fake Model One"},
+        {"provider":"openai","id":"gpt-6-base","name":"Base"},
+        {"provider":"openai","id":"gpt-6-sol","name":"Sol"}
+    ],"currentModel":"fake/fake-1"});
+    terminal.send(b"/model\r");
+    let query = bridge.line().expect("bare model query");
+    bridge.ok(
+        "bridge.modelScopeReply",
+        json!({"token":query["params"]["token"],"scope":scope}),
+    );
+    wait_shown(&mut terminal, "Type to filter");
+    terminal.send(b"s");
+    wait_shown(&mut terminal, "› openai/gpt-6-sol");
+    terminal.key(pty::ESC);
+    terminal.wait_for("model filter retained on Escape", WAIT, |t| {
+        t.inserting("/model s")
+    });
+    terminal.send(&[pty::ESC, b"%di"].concat());
+
     // Send the full sequence before the bridge replies: the query must work
     // even when the keystrokes following Space beat model discovery.
     terminal.send(b"/model s");
     let query = bridge.line().expect("scoped model query");
     assert_eq!(query["method"], "bridge.modelScope");
     let token = &query["params"]["token"];
-    let scope = json!({"models":[
-        {"provider":"fake","id":"fake-1","name":"Fake Model One"},
-        {"provider":"openai","id":"gpt-6-base","name":"Base"},
-        {"provider":"openai","id":"gpt-6-sol","name":"Sol"}
-    ],"currentModel":"fake/fake-1"});
     let rejected = world.client().request(
         "bridge.modelScopeReply",
         json!({"token":token,"scope":scope}),
@@ -5870,7 +5893,7 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
             ]})),
             {"expect":{"type":"get_available_thinking_levels"},"emit":[
                 {"wait":levels.path()},
-                {"reply":{"success":true,"data":{"levels":["minimal","high"]}}}
+                {"reply":{"success":true,"data":{"levels":["minimal","hot","xhigh","high"]}}}
             ]},
             state_case("fixture/wire").remove(0),
             {"expect":{"type":"set_thinking_level","level":"high"},"emit":[
@@ -5898,12 +5921,15 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
     wait_shown(&mut terminal, "Show or switch the thinking level");
     terminal.send(b" ");
     let loaded = levels.wait_for_peer();
-    terminal.send(b"high\r");
+    terminal.send(b"h\r");
     wait_shown(&mut terminal, "press Enter again after loading; draft kept");
     loaded.release();
     terminal.wait_for("the read finished without running the draft", WAIT, |t| {
-        t.shown("/thinking high") && !t.shown("Loading thinking levels")
+        t.shown("/thinking h") && t.shown("Search: h") && t.shown("› hot")
     });
+    terminal.send(b"i");
+    wait_shown(&mut terminal, "Search: hi");
+    wait_shown(&mut terminal, "› high");
     assert!(
         !fs::read_to_string(&worker_log)
             .unwrap()
@@ -5966,7 +5992,7 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
         1,
         "{log}"
     );
-    assert!(!log.contains("\"message\":\"/thinking high\""), "{log}");
+    assert!(!log.contains("\"message\":\"/thinking"), "{log}");
     quit_case(&world, &mut terminal);
 }
 
