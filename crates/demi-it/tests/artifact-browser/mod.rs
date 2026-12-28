@@ -167,7 +167,14 @@ pub(super) fn journey() {
         None,
     );
     fixture(&inputs, true);
-    let second = review::request_and_revise(&world, &id, KEY, "Deployment review, revised", FILES);
+    let second = review::request_and_revise(
+        &world,
+        &shelf,
+        &first["receipt"],
+        "Deployment review",
+        "Deployment review, revised",
+        FILES,
+    );
     assert_eq!(second["created"], false);
     assert_eq!(second["receipt"]["url"], url);
     run_browser(
@@ -359,8 +366,14 @@ pub(super) fn reload_journey() {
             fs::write(&staged, reload_fixture(markdown, true)).unwrap();
             owner.ok("agents.resume", json!({"id":id}));
             owner.idle(&id);
-            let second =
-                review::request_and_revise(&world, &id, phase, "Reload review, revised", &[entry]);
+            let second = review::request_and_revise(
+                &world,
+                &shelf,
+                &first["receipt"],
+                "Threshold review",
+                "Reload review, revised",
+                &[entry],
+            );
             assert_eq!(second["created"], false);
             assert_eq!(second["receipt"]["url"], url);
             owner.ok("agents.stop", json!({"id":id,"mode":"park"}));

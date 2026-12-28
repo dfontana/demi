@@ -398,10 +398,6 @@ impl Actor {
             Cmd::Send {
                 conversation_generation,
                 ..
-            }
-            | Cmd::ArtifactFeedback {
-                conversation_generation,
-                ..
             } => *conversation_generation,
             Cmd::BeginAttachments { params, .. } => Some(params.conversation_generation),
             Cmd::SendAttachments { params, .. } => Some(params.conversation_generation),
@@ -475,9 +471,6 @@ impl Actor {
                 c,
                 Cmd::Send {
                     fenced_human: true,
-                    ..
-                } | Cmd::ArtifactFeedback {
-                    conversation_generation: Some(_),
                     ..
                 }
             );
@@ -722,7 +715,6 @@ async fn external_review_compaction_refusal_is_no_effect_and_owner_queue_still_w
         .command(Cmd::Rpc {
             command: Box::new(Cmd::ArtifactFeedback {
                 revision: None,
-                conversation_generation: None,
                 text: text.clone(),
                 reply,
             }),

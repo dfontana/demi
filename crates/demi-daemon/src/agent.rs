@@ -180,8 +180,6 @@ pub enum Cmd {
     },
     /// Explicit artifact review. Only running or parked recipients may receive it.
     ArtifactFeedback {
-        /// Present only for the direct, audience-fenced owner TUI action.
-        conversation_generation: Option<u32>,
         text: String,
         revision: Option<demi_protocol::artifact::ArtifactPublication>,
         reply: oneshot::Sender<Result<Disposition>>,
@@ -1129,7 +1127,6 @@ impl Actor {
                 text,
                 revision: Some(target),
                 reply,
-                ..
             } => {
                 self.request_revision(text, target, reply, rejected).await;
             }
@@ -1137,7 +1134,6 @@ impl Actor {
                 text,
                 revision: None,
                 reply,
-                ..
             } => {
                 // This checked viewer submission uses the existing inbound
                 // queue, recovery and transfer rules, not owner attribution.

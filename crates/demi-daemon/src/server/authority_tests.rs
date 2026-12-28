@@ -1042,7 +1042,6 @@ async fn artifact_feedback_reaches_exact_worker_under_either_handler() {
             text,
             reply,
             revision: None,
-            conversation_generation: None,
         } = *command
         else {
             panic!("feedback must not enter as generic Send")
@@ -1112,54 +1111,6 @@ async fn artifact_feedback_reaches_exact_worker_under_either_handler() {
         d.reg.require_agent(&t.sibling.id).unwrap().lifecycle,
         stopped
     );
-}
-
-#[test]
-fn artifact_revision_requires_the_owner_tui_and_its_exact_painted_audience() {
-    let (_tmp, d) = scratch_daemon();
-    let t = tree(&d);
-    let request = json!({
-        "target":{
-            "creator": t.worker.id, "key":"report",
-            "publication":{"instance":"demo","edition":1},
-            "scope":t.lead.id, "scope_kind":"subtree",
-            "lineage":[t.worker.id,t.lead.id,t.root.id],
-        },
-        "request":"Change the last paragraph.",
-        "conversation_generation":0,
-        "authority":t.fence(0),
-    });
-    let admit = |kind, caller, params: &Value| {
-        admit_rpc(
-            &d,
-            rpc_method::ARTIFACTS_REQUEST_REVISION,
-            params,
-            caller,
-            Some(kind),
-        )
-    };
-    assert!(admit(ClientKind::Tui, None, &request).is_ok());
-    for (kind, caller) in [
-        (ClientKind::Cli, None),
-        (ClientKind::Tui, Some(&t.worker.id)),
-        (ClientKind::Bridge, Some(&t.worker.id)),
-        (ClientKind::Mcp, Some(&t.root.id)),
-    ] {
-        assert!(admit(kind, caller, &request).is_err());
-    }
-    for fence in [
-        Value::Null,
-        t.fence(1),
-        json!({"leadId":t.sibling.id,"revision":0}),
-    ] {
-        let mut changed = request.clone();
-        changed["authority"] = fence;
-        assert!(admit(ClientKind::Tui, None, &changed).is_err());
-    }
-    d.reg
-        .open_request(&question("decision", &t.worker.id, 100), 1)
-        .unwrap();
-    assert!(admit(ClientKind::Tui, None, &request).is_err());
 }
 
 #[test]

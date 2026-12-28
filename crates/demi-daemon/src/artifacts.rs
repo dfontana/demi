@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use demi_protocol::artifact::{
     ArtifactListResult, ArtifactPublication, ArtifactPublishParams, ArtifactPublishResult,
-    ArtifactReceipt, ArtifactRevisionParams, ArtifactRevisionResult, ArtifactStatus,
-    ArtifactUnpublishParams, ArtifactUnpublishResult,
+    ArtifactReceipt, ArtifactStatus, ArtifactUnpublishParams, ArtifactUnpublishResult,
 };
 use demi_protocol::ids::AgentId;
 use tokio::net::TcpListener;
@@ -220,65 +219,6 @@ impl Artifacts {
         witness: demi_adapters::driver::ReviewWitness,
     ) {
         self.rounds.observe(creator, pending, witness);
-    }
-
-    /// Owner-only action, under socket admission. The request follows the
-    /// same writer gates as viewer feedback; no switch of project handling.
-    pub(crate) async fn request_revision(
-        d: Arc<Daemon>,
-        p: ArtifactRevisionParams,
-    ) -> Result<ArtifactRevisionResult> {
-        use ArtifactRevisionResult::*;
-        if p.request.trim().is_empty() || p.request.chars().count() > 4096 {
-            return Err("Enter a revision request of up to 4096 characters".into());
-        }
-        let a = &d.artifacts;
-        let Some(db) = a
-            .store
-            .clone()
-            .filter(|_| a.status == ArtifactStatus::Ready)
-        else {
-            return Ok(Unavailable);
-        };
-        let target = p.target;
-        let check = d.clone();
-        let target = tokio::task::spawn_blocking(move || {
-            let _gate = check.artifacts.mutation.lock().unwrap();
-            if check.closing() {
-                return None;
-            }
-            db.current_target(&check.reg, &target)
-                .ok()
-                .map(|current| current.then_some(target))
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(target) = target else {
-            return Ok(Unavailable);
-        };
-        let Some(target) = target else {
-            return Ok(Stale);
-        };
-        let text = format!(
-            "Revision requested for {}, edition {}.\n{}",
-            target.key, target.publication.edition, p.request
-        );
-        Ok(
-            match crate::server::deliver_review(
-                &d,
-                &target.creator,
-                text,
-                Some(target.publication),
-                Some(p.conversation_generation),
-            )
-            .await
-            {
-                "accepted" => Accepted,
-                "held" => Held,
-                _ => Unconfirmed,
-            },
-        )
     }
 
     pub(crate) async fn publish(

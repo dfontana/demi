@@ -43,8 +43,8 @@ Follow [Review artifacts](../../../docs/guide.md#review-artifacts).
 When available, stage only reviewed, sanitized files under
 `$DEMI_ARTIFACT_STAGE/<key>/`. For a single Markdown page call
 `artifact_publish({key, title, entry: "index.md", files: ["index.md"]})`.
-Check the receipt before sharing the link. Only a delivered **Request revision** for
-this edition (browser or Artifacts `r`) permits the same creator to replace
+Check the receipt before sharing the link. Only a delivered browser **Request revision**
+for this edition permits the same creator to replace
 it. Finish and check those edits before publishing once at the same key.
 Include both sides of a comparison; never use a different key to bypass a freeze.
 

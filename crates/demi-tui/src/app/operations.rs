@@ -734,7 +734,7 @@ impl App {
             }
             ConfirmationKind::Writer(plan) => plan.is_current(self),
             ConfirmationKind::Tree(job) => self.tree_job_is_current(job),
-            ConfirmationKind::Artifact(plan) => self.artifact_plan_current(plan),
+            ConfirmationKind::Artifact(plan) => self.unpublish_current(plan),
         };
         if !valid {
             if matches!(confirm.kind.accept_action(), ReviewAccept::Letter(..))
@@ -805,7 +805,7 @@ impl App {
             }
             ConfirmationKind::Artifact(plan) => {
                 if self.queue(Work::ArtifactUnpublish(plan)) {
-                    self.artifacts.fence_enter_after_artifact_action = true;
+                    self.artifacts.fence_enter_after_unpublish = true;
                 }
             }
         }
@@ -863,22 +863,12 @@ impl App {
             return false;
         }
         if let Work::ArtifactUnpublish(plan) = work
-            && (!self.drain_feed() || !self.artifact_plan_current(plan))
+            && (!self.drain_feed() || !self.unpublish_current(plan))
         {
             self.clear_mutation_progress();
             self.notice(
                 Severity::Warning,
                 "Artifact selection changed · Unpublish not attempted",
-            );
-            return false;
-        }
-        if let Work::ArtifactRevision(plan, _) = work
-            && (!self.drain_feed() || !self.artifact_revision_plan_current(plan))
-        {
-            self.clear_mutation_progress();
-            self.notice(
-                Severity::Warning,
-                "Artifact selection changed · revision request not sent",
             );
             return false;
         }

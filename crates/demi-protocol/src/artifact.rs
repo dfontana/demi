@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::AgentId;
 
-pub const ARTIFACT_REVISION_CAPABILITY: &str = "artifacts.revision.v1";
 pub const ARTIFACT_UNPUBLISH_CAPABILITY: &str = "artifacts.unpublish.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -105,29 +104,6 @@ pub struct ArtifactUnpublishParams {
 pub enum ArtifactUnpublishScope {
     General,
     Subtree,
-}
-
-/// A direct owner request is pinned exactly like Unpublish; the request
-/// text is never sufficient to identify a publication or grant a revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactRevisionParams {
-    pub target: ArtifactUnpublishParams,
-    pub request: String,
-    /// Pin the writer conversation and the owner-visible project audience.
-    pub conversation_generation: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authority: Option<crate::authority::AuthorityFence>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactRevisionResult {
-    Accepted,
-    Held,
-    Unconfirmed,
-    Stale,
-    Unavailable,
 }
 
 /// A successful reply confirms removal or explicitly establishes no effect.

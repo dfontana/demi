@@ -365,7 +365,6 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                         | rpc_method::PROJECT_HANDBACK_LIVE
                         | rpc_method::PROJECT_TAKE_ARCHIVE
                         | rpc_method::ARTIFACTS_UNPUBLISH
-                        | rpc_method::ARTIFACTS_REQUEST_REVISION
                 ))
         {
             continue;
@@ -975,8 +974,8 @@ impl Refusal for AttachReleaseError {
     }
 }
 
-/// Only checked feedback attempts and the scoped TUI revision action enter
-/// here. Never infer a target, sender or request to revise from prompt text.
+/// Only the viewer's checked feedback transaction supplies a target here.
+/// Never infer a sender or a request to revise from prompt text.
 pub(crate) async fn artifact_feedback(
     d: &Arc<Daemon>,
     id: &AgentId,
@@ -996,22 +995,9 @@ pub(crate) async fn artifact_feedback(
     let Ok(_permit) = d.reg.coordination.admit(&d.reg, None, id, action) else {
         return "held";
     };
-    deliver_review(d, id, text, revision, None).await
-}
-
-/// The TUI has already acquired Send admission under the painted project
-/// authority; the viewer uses its own narrow permit above.
-pub(crate) async fn deliver_review(
-    d: &Arc<Daemon>,
-    id: &AgentId,
-    text: String,
-    revision: Option<demi_protocol::artifact::ArtifactPublication>,
-    conversation_generation: Option<u32>,
-) -> &'static str {
     match ask(d, id, |reply| Cmd::ArtifactFeedback {
         text,
         revision,
-        conversation_generation,
         reply,
     })
     .await
@@ -1138,7 +1124,6 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         if kind == ClientKind::Tui {
             capabilities.push(demi_protocol::conversation::FRESH_CAPABILITY.into());
             capabilities.push(demi_protocol::artifact::ARTIFACT_UNPUBLISH_CAPABILITY.into());
-            capabilities.push(demi_protocol::artifact::ARTIFACT_REVISION_CAPABILITY.into());
             capabilities.push(attachment::CAPABILITY.into());
             if d.cfg.harness.supports_lightweight() {
                 capabilities.push(attachment::PROJECT_CAPABILITY.into());
@@ -1622,7 +1607,7 @@ fn require_artifact_owner_tui(
     } else {
         Err(no_effect(
             NoEffect::Refused,
-            "this artifact action is owner TUI only",
+            "artifact unpublish is owner TUI only",
         ))
     }
 }
@@ -1876,14 +1861,6 @@ async fn call(
                 .await
                 .map_err(refused)?;
             ok(demi_protocol::artifact::ArtifactRemoveResult { removed })
-        }
-        rpc_method::ARTIFACTS_REQUEST_REVISION => {
-            require_artifact_owner_tui(caller_kind, caller_id.as_ref())?;
-            ok(
-                crate::artifacts::Artifacts::request_revision(d.clone(), params(p)?)
-                    .await
-                    .map_err(refused)?,
-            )
         }
         rpc_method::ARTIFACTS_UNPUBLISH => {
             require_artifact_owner_tui(caller_kind, caller_id.as_ref())?;

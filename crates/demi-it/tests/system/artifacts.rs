@@ -351,7 +351,14 @@ fn submitted_review_reaches_the_creator_once_as_a_follow_up() {
     assert!(shelf.get(link, 200).contains("Ship today."));
     scripted.finish();
     owner.idle(&id);
-    review::request_and_revise(&world, &id, KEY, "Rollout draft", &["notes.md"]);
+    review::request_and_revise(
+        &world,
+        &shelf,
+        &first["receipt"],
+        "Ship today.",
+        "Rollout draft",
+        &["notes.md"],
+    );
     let mut stale = payload;
     stale["notes"][0]["request"] = json!("Another change.");
     submit(&stale, 409);
@@ -494,7 +501,14 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     // Same logical key, different entry and explicit file set. The old CSS
     // remains in the stage but is no longer part of the served revision.
     fs::write(inputs.join("final.html"), "<h1>Reviewed rollout</h1>").unwrap();
-    let updated = review::request_and_revise(&world, &id, KEY, "Rollout reviewed", &["final.html"]);
+    let updated = review::request_and_revise(
+        &world,
+        &shelf,
+        &first["receipt"],
+        "First rollout",
+        "Rollout reviewed",
+        &["final.html"],
+    );
     assert_eq!(updated["created"], false);
     assert_eq!(updated["receipt"]["url"], first["receipt"]["url"]);
     assert_eq!(updated["receipt"]["entry"], "final.html");
@@ -898,19 +912,16 @@ fn artifact_click_notices_follow_only_committed_bridge_publications_without_wait
     quiet_artifact_pushes(&world, &ntfy);
 
     // A requested replacement keeps the same URL and sends exactly one notice.
-    let mut revision_owner = review::owner_client(&world);
-    let target = review::revision_target(&mut revision_owner, &id, KEY);
-    let request = "Revise the synthetic review.";
-    let scripted = review::ScriptedRevision::expect(
-        &world,
-        "director",
-        &review::owner_input(KEY, 1, request),
-        "Revision ready.",
+    let mut revision_owner = world.client();
+    let current = review::edition_receipt(&mut review::tui_client(&world).0, &first["receipt"]);
+    let request = review::RevisionRequest::on_first_node(
+        &current,
+        "private artifact marker one",
+        "Revise the synthetic review.",
     );
-    assert_eq!(
-        review::request_revision(&mut revision_owner, &target, request),
-        "accepted"
-    );
+    let scripted =
+        review::ScriptedRevision::expect(&world, "director", &request.input(), "Revision ready.");
+    request.submit(&shelf);
     scripted.start(&world, &mut revision_owner, &id);
     let (result_rx, task) = publish_in_background(
         &world,

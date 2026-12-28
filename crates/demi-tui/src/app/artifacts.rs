@@ -4,16 +4,15 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{AgentRow, Role};
 use demi_protocol::artifact::{
-    ArtifactListResult, ArtifactReceipt, ArtifactRevisionParams, ArtifactRevisionResult,
-    ArtifactStatus, ArtifactUnpublishParams, ArtifactUnpublishResult, ArtifactUnpublishScope,
+    ArtifactListResult, ArtifactReceipt, ArtifactStatus, ArtifactUnpublishParams,
+    ArtifactUnpublishResult, ArtifactUnpublishScope,
 };
-use demi_protocol::authority::{AuthorityFence, ProjectAuthority, ProjectHandler};
 use demi_protocol::forest::Registration;
 use demi_protocol::ids::AgentId;
 use demi_render::theme;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use super::{
     App, ConfirmationKind, Focus, Link, OperationError, OperationResult,
@@ -24,12 +23,7 @@ use super::{
     scroll_into_view, surface,
     tree::row_forest,
 };
-use crate::{
-    editor::{Editor, draw_inline},
-    worker::Work,
-};
-
-const REVISION_REQUEST_MAX_CHARS: usize = 4096;
+use crate::worker::Work;
 
 #[derive(PartialEq, Eq)]
 struct ArtifactScope {
@@ -92,14 +86,14 @@ impl ArtifactScope {
 
 /// Immutable intent from one painted catalog receipt. Never include its URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ArtifactPlan {
+pub(crate) struct UnpublishPlan {
     pub params: ArtifactUnpublishParams,
     generation: u64,
     title: String,
     creator_name: String,
 }
 
-impl ArtifactPlan {
+impl UnpublishPlan {
     pub(super) fn review_lines(&self, width: usize) -> Vec<Line<'static>> {
         let field = |label: &str, value: &str| {
             surface::field(
@@ -123,36 +117,8 @@ impl ArtifactPlan {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ArtifactRevisionPlan {
-    pub(crate) artifact: ArtifactPlan,
-    authority: Option<ProjectAuthority>,
-    conversation_generation: u32,
-}
-
-impl ArtifactRevisionPlan {
-    pub(crate) fn params(&self, request: String) -> ArtifactRevisionParams {
-        ArtifactRevisionParams {
-            target: self.artifact.params.clone(),
-            request,
-            authority: self.authority.as_ref().map(|a| AuthorityFence {
-                lead_id: a.lead_id.clone(),
-                revision: a.revision,
-            }),
-            conversation_generation: self.conversation_generation,
-        }
-    }
-}
-
-struct RevisionDraft {
-    plan: ArtifactRevisionPlan,
-    editor: Editor,
-}
-
 #[derive(Default)]
 pub(super) struct Artifacts {
-    pub(super) revision_available: bool,
-    revision: Option<RevisionDraft>,
     scope: Option<ArtifactScope>,
     /// Native project reads may target a lead without changing the chat.
     origin: Option<AgentId>,
@@ -165,7 +131,7 @@ pub(super) struct Artifacts {
     wheel_unpainted: bool,
     painted_selection: Option<(u64, usize)>,
     last_enter: Option<Instant>,
-    pub(super) fence_enter_after_artifact_action: bool,
+    pub(super) fence_enter_after_unpublish: bool,
 }
 
 impl Artifacts {
@@ -175,7 +141,7 @@ impl Artifacts {
         }
         if key.kind == KeyEventKind::Release {
             self.last_enter = None;
-            self.fence_enter_after_artifact_action = false;
+            self.fence_enter_after_unpublish = false;
             return false;
         }
         // Byte-only terminals send the same bytes for a held key. An Enter
@@ -186,7 +152,7 @@ impl Artifacts {
             .is_some_and(|last| now.saturating_duration_since(last) < LEGACY_REVIEW_QUIET);
         let held = recent || key.kind == KeyEventKind::Repeat;
         if !held {
-            self.fence_enter_after_artifact_action = false;
+            self.fence_enter_after_unpublish = false;
         }
         held
     }
@@ -315,7 +281,7 @@ impl App {
         }
     }
 
-    fn artifact_plan(&self) -> Option<ArtifactPlan> {
+    fn unpublish_plan(&self) -> Option<UnpublishPlan> {
         let state = &self.artifacts;
         let scope = state.scope.as_ref()?;
         let receipt = state.selected_receipt()?;
@@ -358,7 +324,7 @@ impl App {
         {
             return None;
         }
-        Some(ArtifactPlan {
+        Some(UnpublishPlan {
             params: ArtifactUnpublishParams {
                 creator: receipt.creator.clone(),
                 key: receipt.key.clone(),
@@ -377,48 +343,8 @@ impl App {
         })
     }
 
-    pub(super) fn artifact_plan_current(&self, plan: &ArtifactPlan) -> bool {
-        self.artifact_plan().as_ref() == Some(plan)
-    }
-
-    fn revision_plan(&self, artifact: ArtifactPlan) -> Option<ArtifactRevisionPlan> {
-        let creator = &artifact.params.creator;
-        if !self.artifacts.revision_available || !self.conversation_row_current(creator) {
-            return None;
-        }
-        let authority = self.direct_current_send_authority(creator).ok()?;
-        let conversation_generation = self.conversation_generation(creator);
-        Some(ArtifactRevisionPlan {
-            artifact,
-            authority,
-            conversation_generation,
-        })
-    }
-
-    fn revision_recipient_current(&self, plan: &ArtifactRevisionPlan) -> bool {
-        let creator = &plan.artifact.params.creator;
-        self.artifacts.revision_available
-            && self.conversation_row_current(creator)
-            && self.conversation_generation(creator) == plan.conversation_generation
-            && self.direct_current_send_authority(creator).as_ref() == Ok(&plan.authority)
-    }
-
-    pub(super) fn artifact_revision_plan_current(&self, plan: &ArtifactRevisionPlan) -> bool {
-        self.artifact_plan_current(&plan.artifact) && self.revision_recipient_current(plan)
-    }
-
-    pub(super) fn artifact_revision_composing(&self) -> bool {
-        self.focus == Focus::Artifacts && self.artifacts.revision.is_some()
-    }
-
-    pub(super) fn artifact_revision_paste(&mut self, text: &str) {
-        if !self.drain_feed() || !self.check_artifacts_target() || self.terminal_blurred {
-            return;
-        }
-        if let Some(draft) = &mut self.artifacts.revision {
-            draft.editor.paste(text);
-            self.dirty = true;
-        }
+    pub(super) fn unpublish_current(&self, plan: &UnpublishPlan) -> bool {
+        self.unpublish_plan().as_ref() == Some(plan)
     }
 
     pub(super) fn blur_artifacts(&mut self) {
@@ -429,28 +355,19 @@ impl App {
             confirm.disarmed = Some(super::ReviewDisarmed::State);
             confirm.clear_hits();
         }
-        if let Some(work) = self.pending.take_if(|work| {
-            matches!(
-                work,
-                Work::ArtifactUnpublish(_) | Work::ArtifactRevision(..)
-            )
-        }) {
+        if self
+            .pending
+            .take_if(|work| matches!(work, Work::ArtifactUnpublish(_)))
+            .is_some()
+        {
             self.clear_mutation_progress();
-            let action = if matches!(work, Work::ArtifactRevision(..)) {
-                "revision request"
-            } else {
-                "Unpublish"
-            };
-            self.notice(
-                Severity::Warning,
-                format!("Focus changed · {action} not attempted"),
-            );
+            self.notice(Severity::Warning, "Focus changed · Unpublish not attempted");
         }
     }
 
     pub(super) fn artifact_unpublished(
         &mut self,
-        plan: ArtifactPlan,
+        plan: UnpublishPlan,
         result: OperationResult<ArtifactUnpublishResult>,
     ) {
         use ArtifactUnpublishResult as Receipt;
@@ -492,55 +409,6 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn artifact_revision_requested(
-        &mut self,
-        plan: ArtifactRevisionPlan,
-        request: String,
-        result: OperationResult<ArtifactRevisionResult>,
-    ) {
-        use ArtifactRevisionResult as Receipt;
-        if matches!(result, Ok(Receipt::Held)) {
-            // The daemon proved nothing was delivered. Recover the text only
-            // in the original, still-visible catalog visit, never send it again.
-            if self.drain_feed()
-                && self.check_artifacts_target()
-                && self.input_owner() == super::InputOwner::Pane
-                && self.artifact_revision_plan_current(&plan)
-            {
-                self.artifacts.revision = Some(RevisionDraft {
-                    plan,
-                    editor: Editor::new(&request),
-                });
-                self.artifacts.invalidate_paint();
-            }
-            self.notice(Severity::Warning, "Revision held · not delivered");
-            return;
-        }
-        match result {
-            Ok(Receipt::Accepted) => self.notice(Severity::Info, "Revision request accepted"),
-            Ok(Receipt::Held) => unreachable!("handled above"),
-            Ok(Receipt::Stale) => self.notice(Severity::Warning, "Artifact changed · not sent"),
-            Ok(Receipt::Unavailable) => self.notice(Severity::Warning, "Revision request unavailable"),
-            Err(OperationError::NotAttempted(error)) => self.notice(
-                Severity::Warning, format!("Revision request not attempted: {error}"),
-            ),
-            Err(OperationError::Refused(error)) => self.notice(
-                Severity::Warning, format!("Revision request refused: {error}"),
-            ),
-            Ok(Receipt::Unconfirmed) | Err(OperationError::Unconfirmed(_)) => self.recovery(
-                RecoveryOrigin::Mutation("revision request to", plan.artifact.params.creator.clone()),
-                Severity::Error,
-                "Request unconfirmed · check chat",
-                format!("Check {}’s chat for the revision request for {} (edition {}) before trying again. Demi did not retry.",
-                    plan.artifact.creator_name, plan.artifact.params.key, plan.artifact.params.publication.edition),
-            ),
-        }
-        if self.focus == Focus::Artifacts && self.artifacts.generation == plan.artifact.generation {
-            self.artifacts.refresh();
-        }
-        self.dirty = true;
-    }
-
     pub(super) fn check_artifacts_topology(&mut self) {
         if self.focus != Focus::Artifacts {
             return;
@@ -550,14 +418,7 @@ impl App {
             .scope
             .as_ref()
             .and_then(|scope| self.artifact_scope(&scope.root, scope.general));
-        if self.artifacts.scope != current
-            || (self.artifacts.scope.is_some()
-                && self
-                    .artifacts
-                    .revision
-                    .as_ref()
-                    .is_some_and(|draft| !self.revision_recipient_current(&draft.plan)))
-        {
+        if self.artifacts.scope != current {
             self.invalidate_artifacts();
         }
     }
@@ -567,15 +428,11 @@ impl App {
             return false;
         }
         if !self.artifact_tree_current() {
-            if self.artifact_revision_composing() {
-                self.invalidate_artifacts();
-            } else {
-                self.close_artifacts();
-                self.notice(
-                    Severity::Warning,
-                    "Artifact snapshot is offline or stale; reconnect and reopen Artifacts",
-                );
-            }
+            self.close_artifacts();
+            self.notice(
+                Severity::Warning,
+                "Artifact snapshot is offline or stale; reconnect and reopen Artifacts",
+            );
             return false;
         }
         self.check_artifacts_topology();
@@ -590,17 +447,7 @@ impl App {
     }
 
     pub(super) fn invalidate_artifacts(&mut self) {
-        if self.artifact_revision_composing() {
-            // Keep the old draft visible and disarmed until Esc. Retiring a
-            // scope must never route the next keystroke to a chat draft.
-            self.dirty |= self.artifacts.scope.take().is_some();
-            self.artifacts.due = false;
-            self.artifacts.result = None;
-            self.artifacts.invalidate_paint();
-            if self.artifacts.return_focus == Some(Focus::Input) {
-                self.artifacts.return_focus = Some(Focus::Transcript);
-            }
-        } else if self.focus == Focus::Artifacts {
+        if self.focus == Focus::Artifacts {
             self.close_artifacts();
             self.notice(
                 Severity::Warning,
@@ -655,7 +502,6 @@ impl App {
 
     pub(super) fn close_artifacts(&mut self) {
         self.artifacts.scope = None;
-        self.artifacts.revision = None;
         self.artifacts.origin = None;
         self.artifacts.due = false;
         self.artifacts.result = None;
@@ -668,17 +514,12 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn artifacts_key(&mut self, key: KeyEvent, held_enter: bool) {
+    pub(super) fn artifacts_key(&mut self, key: KeyEvent) {
         // A push can arrive while the terminal waits for this key. Apply it
         // before refreshing or copying, without routing the same key to chat
         // if the update closes the picker.
-        let feed_current = self.drain_feed();
-        let target_current = self.check_artifacts_target();
-        if self.artifact_revision_composing() {
-            self.artifact_revision_key(key, held_enter, feed_current && target_current);
-            return;
-        }
-        if !target_current {
+        self.drain_feed();
+        if !self.check_artifacts_target() {
             return;
         }
         match (key.code, key.modifiers) {
@@ -688,33 +529,13 @@ impl App {
             (KeyCode::Char('u'), KeyModifiers::NONE) if key.kind == KeyEventKind::Press => {
                 if self.mutation_pending() {
                     self.pending_submission_notice();
-                } else if let Some(plan) = self.artifact_plan() {
+                } else if let Some(plan) = self.unpublish_plan() {
                     self.open_operation_review(ConfirmationKind::Artifact(Box::new(plan)));
                 } else if self.artifacts.selected_receipt().is_some() {
                     self.notice(
                         Severity::Warning,
                         "Can't verify this publication for Unpublish",
                     );
-                }
-            }
-            (KeyCode::Char('r'), KeyModifiers::NONE) if key.kind == KeyEventKind::Press => {
-                if self.mutation_pending() {
-                    self.pending_submission_notice();
-                } else if !self.artifacts.revision_available {
-                    self.notice(Severity::Warning, "Revision requests unavailable");
-                } else if let Some(plan) = self
-                    .artifact_plan()
-                    .filter(|_| feed_current)
-                    .and_then(|artifact| self.revision_plan(artifact))
-                {
-                    self.artifacts.revision = Some(RevisionDraft {
-                        plan,
-                        editor: Editor::default(),
-                    });
-                    self.artifacts.invalidate_paint();
-                    self.review_suffix_down = Some(key.code);
-                } else if self.artifacts.selected_receipt().is_some() {
-                    self.notice(Severity::Warning, "Can't verify revision target or handler");
                 }
             }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) if key.kind == KeyEventKind::Press => {
@@ -740,66 +561,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn artifact_revision_key(&mut self, key: KeyEvent, held_enter: bool, target_current: bool) {
-        let draft = self
-            .artifacts
-            .revision
-            .as_ref()
-            .expect("revision composer open");
-        match (key.code, key.modifiers) {
-            (KeyCode::Esc, KeyModifiers::NONE) if key.kind == KeyEventKind::Press => {
-                if self.artifacts.scope.is_none() {
-                    self.close_artifacts();
-                } else {
-                    self.artifacts.revision = None;
-                    self.artifacts.invalidate_paint();
-                }
-                self.review_suffix_down = Some(key.code);
-            }
-            (KeyCode::Enter, KeyModifiers::NONE)
-                if key.kind == KeyEventKind::Press && !held_enter =>
-            {
-                if !target_current || !self.artifact_revision_plan_current(&draft.plan) {
-                    self.notice(
-                        Severity::Warning,
-                        "Can't verify revision target · request not sent",
-                    );
-                    return;
-                }
-                let request = draft.editor.text();
-                if request.trim().is_empty() {
-                    self.notice(Severity::Warning, "Describe the changes before sending");
-                    return;
-                }
-                if request.chars().count() > REVISION_REQUEST_MAX_CHARS {
-                    self.notice(
-                        Severity::Warning,
-                        "Revision request exceeds 4096 characters",
-                    );
-                    return;
-                }
-                let plan = Box::new(draft.plan.clone());
-                if self.queue(Work::ArtifactRevision(plan, request)) {
-                    self.artifacts.revision = None;
-                    self.artifacts.fence_enter_after_artifact_action = true;
-                }
-            }
-            // The draft gets editor keys only: no chat, shortcuts, or picker motion.
-            _ if key.code != KeyCode::Esc && target_current => {
-                if let Some(draft) = &mut self.artifacts.revision {
-                    draft.editor.handle_key(key);
-                }
-            }
-            _ => {}
-        }
-        self.dirty = true;
-    }
-
     pub(super) fn draw_artifacts(&mut self, frame: &mut ratatui::Frame<'_>, body: Rect) {
-        if self.artifacts.revision.is_some() {
-            self.draw_artifact_revision(frame, body);
-            return;
-        }
         let scope = self.artifacts.scope.as_ref();
 
         if body.is_empty() {
@@ -965,16 +727,11 @@ impl App {
             state.painted_selection = Some((state.generation, state.index));
         }
         if footer_rows > 0 {
-            let guarded = self.artifact_plan().filter(|_| !self.mutation_pending());
-            let revision = guarded
-                .as_ref()
-                .is_some_and(|plan| self.revision_plan(plan.clone()).is_some());
             let hint = artifact_hint(
                 usize::from(body.width),
                 self.artifacts.selected_url().is_some() && !offline,
                 !self.artifacts.receipts().is_empty(),
-                guarded.is_some(),
-                revision,
+                self.unpublish_plan().is_some() && !self.mutation_pending(),
             );
             frame.render_widget(
                 Paragraph::new(Line::styled(hint, theme::MUTED)),
@@ -1012,95 +769,6 @@ impl App {
             .collect();
         frame.render_widget(Paragraph::new(lines), rows);
     }
-
-    fn draw_artifact_revision(&mut self, frame: &mut ratatui::Frame<'_>, body: Rect) {
-        self.artifacts.invalidate_paint();
-        let border = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::ACCENT)
-            .title(" Request revision ");
-        let inner = border.inner(body);
-        frame.render_widget(border, body);
-        if inner.is_empty() {
-            return;
-        }
-        let revision = &self
-            .artifacts
-            .revision
-            .as_ref()
-            .expect("composer open")
-            .plan;
-        let plan = &revision.artifact;
-        let width = usize::from(inner.width);
-        let display_name = |label: &str, value: &str| {
-            surface::field(
-                label,
-                &clip_artifact_text(&safe_inline(value), width.saturating_sub(label.len() + 2)),
-            )
-        };
-        let scope_label = match plan.params.scope_kind {
-            ArtifactUnpublishScope::General => "General",
-            ArtifactUnpublishScope::Subtree => "Subtree",
-        };
-        let audience = revision.authority.as_ref().map(|a| match a.handler {
-            ProjectHandler::Director => {
-                Line::styled("Director may see reply + excerpt", theme::ATTENTION)
-            }
-            ProjectHandler::Owner => Line::styled("You handle · stays in project", theme::MUTED),
-        });
-        let details = surface::rows(
-            [
-                display_name("Artifact", &plan.title),
-                display_name("To creator", &plan.creator_name),
-                surface::field("Creator ID", &plan.params.creator.0),
-                surface::field(scope_label, &plan.params.scope.0),
-                surface::field("Key", &plan.params.key),
-                surface::field("Edition", &plan.params.publication.edition.to_string()),
-            ]
-            .into_iter()
-            .chain(audience),
-            inner.width,
-        );
-        let details_height = details.len().min(usize::from(inner.height - 1)) as u16;
-        frame.render_widget(
-            Paragraph::new(details),
-            Rect {
-                height: details_height,
-                ..inner
-            },
-        );
-        let field = Rect::new(
-            inner.x,
-            inner.y + details_height,
-            inner.width,
-            inner.height - details_height - 1,
-        );
-        let fits = !field.is_empty() && inner.width >= 14;
-        if fits {
-            self.artifacts.painted_selection =
-                Some((self.artifacts.generation, self.artifacts.index));
-        }
-        let draft = self.artifacts.revision.as_ref().expect("composer open");
-        let current = self.artifact_revision_plan_current(&draft.plan);
-        let hint = match (fits, current, inner.width) {
-            (true, true, 24..) => "Enter send · Esc cancel",
-            (true, true, _) => "↵ send Esc back",
-            (true, false, 27..) => "Target changed · Esc cancel",
-            _ => "Esc cancel",
-        };
-        surface::draw_row(
-            frame,
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-            Line::styled(hint, theme::MUTED),
-        );
-        let draft = self.artifacts.revision.as_mut().expect("composer open");
-        if let Some(cursor) = draw_inline(&mut draft.editor, field, frame.buffer_mut())
-            && current
-            && self.input_owner() == super::InputOwner::Pane
-        {
-            frame.set_cursor_position(cursor);
-        }
-    }
 }
 
 fn clip_artifact_text(text: &str, width: usize) -> String {
@@ -1135,28 +803,8 @@ fn clip_artifact_text(text: &str, width: usize) -> String {
     output
 }
 
-fn artifact_hint(
-    width: usize,
-    copyable: bool,
-    has_rows: bool,
-    guarded: bool,
-    revision: bool,
-) -> &'static str {
-    if guarded && revision {
-        return match (width, copyable) {
-            (81.., true) => {
-                "r Request revision · Enter/y copy URL · u Unpublish · Ctrl+r refresh · Esc close"
-            }
-            (81.., false) => "r Request revision · u Unpublish · Ctrl+r refresh · Esc close",
-            (53.., true) => "r Revise · ↵/y copy · u Unpublish ^R refresh Esc back",
-            (43.., false) => "r Request revision · u Unpublish · Esc back",
-            (38.., true) => "r Revise ↵/y copy u Unpublish Esc back",
-            (33.., false) => "r Revise · u Unpublish · Esc back",
-            (26.., true) => "r Revise ↵/y copy Esc back",
-            _ => "r Revise · Esc",
-        };
-    }
-    if guarded {
+fn artifact_hint(width: usize, copyable: bool, has_rows: bool, unpublish: bool) -> &'static str {
+    if unpublish {
         return match (width >= 60, copyable) {
             (true, true) => "Enter/y copy URL · u Unpublish · Ctrl+r refresh · Esc close",
             (false, true) => "↵/y copy u Unpublish ^R refresh Esc back",
@@ -1226,372 +874,8 @@ mod tests {
         app
     }
 
-    fn authorized_revision_fixture(handler: ProjectHandler) -> App {
-        let mut app = unpublish_fixture();
-        let mut director = row("director");
-        director.role = Role::Director;
-        app.agents[0].parent_id = Some(director.id.clone());
-        let authority = ProjectAuthority {
-            lead_id: app.agents[0].id.clone(),
-            director_id: director.id.clone(),
-            revision: 7,
-            handler,
-        };
-        for worker in &mut app.agents {
-            worker.project_authority = Some(authority.clone());
-        }
-        app.agents.push(director);
-        app.direct_snapshot(true);
-        app.direct.live_supported = true;
-        app.artifacts.scope = app.artifact_scope(&"agent-a".into(), false);
-        app
-    }
-
     fn press(app: &mut App, code: KeyCode) {
         app.key(KeyEvent::new(code, KeyModifiers::NONE));
-    }
-
-    fn release_enter(app: &mut App) {
-        app.key(KeyEvent::new_with_kind(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-            KeyEventKind::Release,
-        ));
-    }
-
-    #[test]
-    fn revision_composer_keeps_exact_target_and_one_deliberate_send_at_reference_sizes() {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        for (width, height) in [(120, 24), (54, 28), (40, 22)] {
-            let mut app = authorized_revision_fixture(ProjectHandler::Director);
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            press(&mut app, KeyCode::Char('r'));
-            assert!(
-                !app.artifact_revision_composing(),
-                "old daemon cannot start a request"
-            );
-            app.artifacts.revision_available = true;
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Char('r'));
-            assert!(
-                !app.artifact_revision_composing(),
-                "new selection hasn't been painted"
-            );
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            press(&mut app, KeyCode::Char('r'));
-            let picker_rows = app.hit_rects.artifact_rows;
-            app.mouse(
-                crossterm::event::MouseEventKind::ScrollUp,
-                picker_rows.x,
-                picker_rows.y,
-            );
-            assert_eq!(
-                app.artifacts.index, 1,
-                "wheel can't change the pinned target"
-            );
-            app.key(KeyEvent::new_with_kind(
-                KeyCode::Char('r'),
-                KeyModifiers::NONE,
-                KeyEventKind::Repeat,
-            ));
-            app.paste("Move the table\r\nand keep the original URL.");
-            press(&mut app, KeyCode::Char(' '));
-            press(&mut app, KeyCode::Char('?'));
-            assert!(
-                app.leader.is_none() && !app.help,
-                "text doesn't open global UI"
-            );
-            press(&mut app, KeyCode::Enter);
-            assert!(
-                app.pending.is_none(),
-                "can't send before the target appears"
-            );
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            let rendered: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            for text in [
-                "Request revision",
-                "Creator ID: agent-b",
-                "Subtree: agent-a",
-                "one-row",
-                "Edition: 2",
-                "To creator: same name",
-                "Director may see reply + excerpt",
-                "and keep the original URL. ?",
-                "Enter send · Esc cancel",
-            ] {
-                assert!(
-                    rendered.contains(text),
-                    "{width}x{height}: {text}: {rendered}"
-                );
-            }
-            assert!(
-                !rendered.contains("? keys"),
-                "? types into the revision request"
-            );
-            press(&mut app, KeyCode::Enter);
-            assert!(
-                app.pending.is_none(),
-                "holding Enter across paint cannot send"
-            );
-            release_enter(&mut app);
-            press(&mut app, KeyCode::Enter);
-            assert!(!app.artifact_revision_composing() && !app.artifact_review_open());
-            let work = app
-                .pending
-                .take()
-                .expect("one deliberate Enter queues the request");
-            assert!(app.allow_reviewed_dispatch(&work));
-            let Work::ArtifactRevision(plan, request) = work else {
-                panic!("only the scoped revision RPC")
-            };
-            let sent = plan.params(request.clone());
-            assert_eq!(sent.request, "Move the table\nand keep the original URL. ?");
-            assert_eq!(sent.target.creator, "agent-b".into());
-            assert_eq!(sent.target.scope, "agent-a".into());
-            assert_eq!(sent.target.scope_kind, ArtifactUnpublishScope::Subtree);
-            assert_eq!(
-                sent.target.lineage,
-                [
-                    AgentId::from("agent-b"),
-                    AgentId::from("agent-a"),
-                    AgentId::from("director")
-                ]
-            );
-            assert_eq!(sent.target.publication.instance, "instance-agent-b");
-            assert_eq!(sent.target.publication.edition, 2);
-            assert_eq!(sent.conversation_generation, 0);
-            assert_eq!(
-                sent.authority,
-                Some(AuthorityFence {
-                    lead_id: "agent-a".into(),
-                    revision: 7
-                })
-            );
-            assert_eq!(app.editor.text(), "an unsent draft");
-            assert_eq!(app.selected, Some("agent-a".into()));
-            app.artifact_revision_requested(*plan, request, Ok(ArtifactRevisionResult::Accepted));
-            assert_eq!(app.notice_text(), "Revision request accepted");
-            press(&mut app, KeyCode::Enter);
-            assert!(
-                app.pending.is_none(),
-                "refresh doesn't replay or turn Enter into another action"
-            );
-        }
-    }
-
-    #[test]
-    fn revision_composer_cancels_and_rejects_blank_or_oversized_requests() {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let mut app = unpublish_fixture();
-        app.artifacts.revision_available = true;
-        let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Char('r'));
-        app.paste("\t\r\n ");
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Enter);
-        assert!(app.pending.is_none());
-        assert!(app.notice_text().contains("Describe the changes"));
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        let footer: String = terminal.backend().buffer().content()[21 * 40..]
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(footer.contains("Describe the changes"), "{footer}");
-        app.paste(&"語".repeat(REVISION_REQUEST_MAX_CHARS));
-        release_enter(&mut app);
-        press(&mut app, KeyCode::Enter);
-        assert!(app.pending.is_none());
-        assert!(app.notice_text().contains("4096 characters"));
-        press(&mut app, KeyCode::Esc);
-        assert!(!app.artifact_revision_composing());
-        assert!(app.pending.is_none());
-        assert_eq!(app.focus, Focus::Artifacts);
-        assert_eq!(app.artifacts.index, 0);
-        assert_eq!(app.editor.text(), "an unsent draft");
-    }
-
-    #[test]
-    fn held_revision_restores_same_editable_target_without_replaying_enter() {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let mut app = unpublish_fixture();
-        app.artifacts.revision_available = true;
-        let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Char('r'));
-        app.paste("Keep this description");
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Enter);
-        let Some(Work::ArtifactRevision(plan, request)) = app.pending.take() else {
-            panic!("queued request")
-        };
-        app.artifact_revision_requested(*plan, request, Ok(ArtifactRevisionResult::Held));
-        assert_eq!(app.notice_text(), "Revision held · not delivered");
-        assert_eq!(
-            app.artifacts.revision.as_ref().unwrap().editor.text(),
-            "Keep this description"
-        );
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Enter);
-        assert!(
-            app.pending.is_none(),
-            "held legacy Enter cannot submit again"
-        );
-        app.key(KeyEvent::new_with_kind(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-            KeyEventKind::Repeat,
-        ));
-        assert!(
-            app.pending.is_none(),
-            "held typed Enter cannot submit again"
-        );
-        app.paste(" and add this note");
-        release_enter(&mut app);
-        press(&mut app, KeyCode::Enter);
-        let Some(Work::ArtifactRevision(plan, request)) = app.pending.take() else {
-            panic!("edited request")
-        };
-        assert_eq!(request, "Keep this description and add this note");
-        press(&mut app, KeyCode::Down);
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        app.artifact_revision_requested(*plan, request, Ok(ArtifactRevisionResult::Held));
-        assert!(
-            !app.artifact_revision_composing(),
-            "late receipt can't retarget picker"
-        );
-        assert_eq!(app.artifacts.index, 1);
-    }
-
-    #[test]
-    fn topology_loss_keeps_revision_buffer_disarmed_until_escape() {
-        use demi_protocol::daemon::{IdParams, Notification};
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let mut app = authorized_revision_fixture(ProjectHandler::Owner);
-        app.artifacts.revision_available = true;
-        app.artifacts.return_focus = Some(Focus::Input);
-        let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Char('r'));
-        app.paste("Edit the chart");
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        app.notify(Notification::RowRemoved(IdParams {
-            id: "agent-a".into(),
-        }));
-        assert!(app.artifact_revision_composing());
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Enter);
-        app.paste("DO NOT INSERT");
-        press(&mut app, KeyCode::Char('x'));
-        assert_eq!(
-            app.artifacts.revision.as_ref().unwrap().editor.text(),
-            "Edit the chart"
-        );
-        assert!(app.pending.is_none());
-        assert_eq!(app.selected, Some("director".into()));
-        assert!(
-            app.editor.text().is_empty(),
-            "no text went to the fallback chat"
-        );
-        press(&mut app, KeyCode::Esc);
-        assert_eq!(app.focus, Focus::Transcript);
-        assert!(!app.artifact_revision_composing());
-    }
-
-    #[test]
-    fn revision_disarms_when_creator_handler_or_conversation_changes() {
-        use demi_protocol::daemon::Notification;
-        use ratatui::{Terminal, backend::TestBackend};
-
-        for handler_changes in [true, false] {
-            let mut app = authorized_revision_fixture(ProjectHandler::Owner);
-            app.artifacts.revision_available = true;
-            let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            press(&mut app, KeyCode::Char('r'));
-            app.paste("Edit the chart");
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            let rendered: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            assert!(rendered.contains("You handle · stays in project"));
-            let mut creator = app.agents[0].clone();
-            if handler_changes {
-                let authority = creator.project_authority.as_mut().unwrap();
-                authority.revision += 1;
-                authority.handler = ProjectHandler::Director;
-            } else {
-                creator.conversation = Some(demi_protocol::conversation::Conversation {
-                    generation: 1,
-                    first_launch: 1,
-                    launch: 1,
-                    turn: 0,
-                });
-            }
-            app.notify(Notification::Row(creator));
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            press(&mut app, KeyCode::Enter);
-            assert!(
-                app.pending.is_none(),
-                "changed recipient invalidates the send"
-            );
-            assert!(
-                app.artifact_revision_composing(),
-                "draft stays visible until Esc"
-            );
-            assert!(
-                app.artifacts.scope.is_none(),
-                "can't silently re-arm against new recipient state"
-            );
-        }
-    }
-
-    #[test]
-    fn revision_revalidates_after_send_and_does_not_replay_an_uncertain_result() {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let mut app = unpublish_fixture();
-        app.artifacts.revision_available = true;
-        let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Char('r'));
-        app.paste("Please edit the diagram");
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        press(&mut app, KeyCode::Enter);
-        let work = app.pending.take().expect("valid request");
-        let Some(Ok(list)) = &mut app.artifacts.result else {
-            panic!("loaded shelf")
-        };
-        list.receipts[0].publication.as_mut().unwrap().edition += 1;
-        assert!(!app.allow_reviewed_dispatch(&work));
-        assert!(app.notice_text().contains("request not sent"));
-
-        let Work::ArtifactRevision(plan, request) = work else {
-            panic!("scoped request")
-        };
-        app.artifact_revision_requested(*plan, request, Ok(ArtifactRevisionResult::Unconfirmed));
-        assert!(app.notice_text().contains("check chat"));
-        assert!(matches!(
-            app.artifacts.take_due(),
-            Some(Work::ArtifactsList(_))
-        ));
-        assert!(app.artifacts.take_due().is_none());
-        assert!(app.pending.is_none());
     }
 
     #[test]
@@ -1886,7 +1170,10 @@ mod tests {
             entry: "index.html".into(),
             updated_at_ms: 1_700_000_000_123,
             url: Some(url.into()),
-            publication: None,
+            publication: Some(demi_protocol::artifact::ArtifactPublication {
+                instance: format!("{creator}-{key}"),
+                edition: 4,
+            }),
         };
         app.artifacts.complete(
             generation,
@@ -1920,6 +1207,7 @@ mod tests {
             "Root ID: project-lead",
             "Creator ID: project-lead",
             "Revision time (Unix ms): 1700000000123",
+            "Edition: 4",
         ] {
             assert!(display.contains(expected), "{expected}: {display}");
         }
@@ -1985,20 +1273,20 @@ mod tests {
         assert_eq!(app.artifacts.index, 1, "one report steps one artifact");
         assert!(clipboard.0.borrow().is_empty());
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        app.artifacts_key(enter, false);
+        app.artifacts_key(enter);
         assert!(clipboard.0.borrow().is_empty(), "not yet painted");
         terminal
             .draw(|frame| app.draw_artifacts(frame, frame.area()))
             .unwrap();
         assert_eq!(app.artifacts.scroll, 0, "all artifacts fit");
-        app.artifacts_key(enter, false);
+        app.artifacts_key(enter);
         assert_eq!(
             &*clipboard.0.borrow(),
             &["http://owner.invalid/review/".to_owned()]
         );
         assert_eq!(app.selected, Some(AgentId::from("agent-a")));
         assert_eq!(app.notice_text(), "Copied artifact URL");
-        app.artifacts_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false);
+        app.artifacts_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, super::super::Focus::Projects);
     }
 
@@ -2064,24 +1352,12 @@ mod tests {
         use unicode_width::UnicodeWidthStr;
 
         for width in [40, 54, 80, 120] {
-            for guarded in [false, true] {
-                for revision in [false, true] {
-                    let hint = artifact_hint(width, true, true, guarded, revision);
-                    assert!(UnicodeWidthStr::width(hint) <= width, "{width}: {hint}");
-                    assert!(
-                        hint.contains("copy") && hint.contains("Esc"),
-                        "{width}: {hint}"
-                    );
-                    if guarded && revision {
-                        assert!(
-                            hint.starts_with("r ") && hint.contains("u Unpublish"),
-                            "{width}: {hint}"
-                        );
-                    }
-                }
+            for unpublish in [false, true] {
+                let hint = artifact_hint(width, true, true, unpublish);
+                assert!(UnicodeWidthStr::width(hint) <= width, "{width}: {hint}");
             }
         }
-        assert!(artifact_hint(40, true, true, false, true).contains("copy URL"));
-        assert!(!artifact_hint(40, false, false, false, true).contains("copy URL"));
+        assert!(artifact_hint(40, true, true, false).contains("copy URL"));
+        assert!(!artifact_hint(40, false, false, false).contains("copy URL"));
     }
 }

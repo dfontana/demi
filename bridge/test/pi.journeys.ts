@@ -137,15 +137,15 @@ test("Pi gives a lead the review loop and forwards only each selected bundle for
     const description = h.session.getToolDefinition("artifact_publish")?.description ?? "";
     assert.match(description, /finished review artifact after completing investigation, adversarial review, edits, and checks privately, without waiting for approval.*one finished artifact per round/);
     assert.match(description, /owner communicates artifact approval in a comment, direct message, or through your coordinating parent/);
-    assert.match(description, /explicit current-turn request for this exact target.*browser Request revision or TUI Artifacts r/);
+    assert.match(description, /explicit current-turn request for this exact target.*Request revision in browser Comments/);
     assert.match(description, /not comments alone, ordinary chat, approval, or a link.*not owner identity or broader authorization/);
     assert.match(description, /complete selection explicitly.*including the entry.*omit private scratch/);
     assert.match(description, /same key.*Never use a new key to evade the freeze.*unchanged result means.*did not create a new edition/);
     const first = { key: "status", title: "Status report", entry: "index.md", files: ["index.md", "diagram.png"] };
     const rounds = [
       { prompt: "Prepare a report for review.", params: first },
-      { prompt: "Revision requested: status, edition 1.\nRemove the diagram.", params: { ...first, files: ["index.md"] } },
-      { prompt: "Revision requested: status, edition 2.\nClarify the title.", params: { ...first, title: "Milestones", files: ["index.md"] } },
+      { prompt: 'Review comments for status, edition 1.\nRevision requested for this edition.\n{"notes":[{"number":1,"request":"Remove the diagram."}]}', params: { ...first, files: ["index.md"] } },
+      { prompt: 'Review comments for status, edition 2.\nRevision requested for this edition.\n{"notes":[{"number":1,"request":"Clarify the title."}]}', params: { ...first, title: "Milestones", files: ["index.md"] } },
     ];
     const results: { isError?: boolean; result?: { content?: { text?: string }[] } }[] = [];
     h.session.subscribe((event) => {

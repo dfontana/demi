@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use demi_protocol::daemon::{NoEffect, RpcError};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
@@ -65,9 +66,17 @@ impl Fixture {
         stage_file(&self.world, creator, KEY, ENTRY, &format!("{title}\n"));
     }
 
-    fn revise(&self, creator: &str, title: &str) -> Value {
-        self.stage(creator, title);
-        review::request_and_revise(&self.world, creator, KEY, title, &[ENTRY])["receipt"].clone()
+    fn revise(&self, current: &Value, title: &str) -> Value {
+        self.stage(current["creator"].as_str().unwrap(), title);
+        review::request_and_revise(
+            &self.world,
+            &self.shelf,
+            current,
+            current["title"].as_str().unwrap(),
+            title,
+            &[ENTRY],
+        )["receipt"]
+            .clone()
     }
 
     fn release(&self, creator: &str, title: &str) -> Value {
@@ -254,6 +263,24 @@ fn frame(tui: &TuiPty, state: &str, ids: &[(&str, &str)]) {
     eprintln!("\n--- {state} ---\n{body}");
 }
 
+fn assert_one_clipboard_write(tui: &TuiPty, receipt: &Value) {
+    assert!(!tui.output_contains(b"\x1b]5522;"));
+    // Include teardown in the count: no OSC 52 probe, read, or retry.
+    assert_eq!(
+        tui.output()
+            .windows(5)
+            .filter(|s| *s == b"\x1b]52;")
+            .count(),
+        1
+    );
+    let url = receipt["url"].as_str().unwrap();
+    let mut payload = crate::terminal_imports::base64(url.as_bytes());
+    while !payload.len().is_multiple_of(4) {
+        payload.push('=');
+    }
+    assert!(tui.output_contains(format!("\x1b]52;c;{payload}\x07").as_bytes()));
+}
+
 #[test]
 fn artifact_url_copy_over_ssh_without_5522_is_one_unconfirmed_write() {
     let f = Fixture::new();
@@ -298,21 +325,7 @@ fn artifact_url_copy_over_ssh_without_5522_is_one_unconfirmed_write() {
         show(&mut tui, GENERAL_DRAFT);
         frame(&tui, &format!("{cols}×{rows} · Esc"), &ids);
         assert!(tui.quit().success());
-        assert!(!tui.output_contains(b"\x1b]5522;"));
-        // Include teardown in the count: no OSC 52 probe, read, or retry.
-        assert_eq!(
-            tui.output()
-                .windows(5)
-                .filter(|s| *s == b"\x1b]52;")
-                .count(),
-            1
-        );
-        let url = receipt["url"].as_str().unwrap();
-        let mut payload = crate::terminal_imports::base64(url.as_bytes());
-        while !payload.len().is_multiple_of(4) {
-            payload.push('=');
-        }
-        assert!(tui.output_contains(format!("\x1b]52;c;{payload}\x07").as_bytes()));
+        assert_one_clipboard_write(&tui, &receipt);
         f.assert_current(&receipt);
     }
 }
@@ -584,12 +597,11 @@ fn delegated_publisher_can_receive_feedback_and_revise_the_same_link_twice() {
 }
 
 #[test]
-fn owner_revision_refuses_the_old_handler_even_when_the_same_artifact_is_current() {
+fn browser_revision_still_reaches_the_publisher_after_handoff_but_old_tui_rpc_is_gone() {
     let f = Fixture::new();
     let lead = f.worker(PROJECT, Some(&f.primary));
     let first = f.release(&lead, "Atlas review");
-    let mut tui_owner = review::owner_client(&f.world);
-    let target = review::revision_target(&mut tui_owner, &lead, KEY);
+    f.link_and_asset(&first, 200);
     let mut owner = f.world.client();
     let authority = owner.ok("project.authority", json!({"leadId":lead}));
     assert_eq!(authority["authority"]["handler"], "director");
@@ -598,36 +610,53 @@ fn owner_revision_refuses_the_old_handler_even_when_the_same_artifact_is_current
     assert_eq!(take["disposition"]["status"], "applied");
     let after = owner.ok("project.authority", json!({"leadId":lead}));
     assert_eq!(after["authority"]["handler"], "owner");
-    let current = review::revision_target(&mut tui_owner, &lead, KEY);
-    assert_ne!(current, target);
-    let stale_request = "Don't send from the old handler view.";
-    let stale_params = target.params(stale_request);
-    assert_eq!(
-        current.params(stale_request)["target"],
-        stale_params["target"],
-        "edition, scope and lineage did not drift"
-    );
     f.assert_current(&first);
-    let error = tui_owner
-        .request("artifacts.requestRevision", stale_params)
-        .unwrap_err();
-    assert_eq!(error["noEffect"], "refused");
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("project authority changed"),
-        "{error}"
-    );
-    assert!(!received_feedback(
-        &mut owner,
-        &lead,
-        &review::owner_input(KEY, 1, stale_request)
-    ));
 
-    let revised = f.revise(&lead, "Atlas dated");
-    assert_eq!(revised["url"], first["url"]);
-    f.assert_current(&revised);
+    // Probe the old spelling with a well-formed, current target on a TUI
+    // connection. It must be gone, not merely unadvertised or stale.
+    let (mut tui_owner, hello) = review::tui_client(&f.world);
+    assert!(
+        !hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("artifacts.revision.v1"))
+    );
+    let current = review::edition_receipt(&mut tui_owner, &first);
+    let row = owner.row(&lead);
+    let error = tui_owner
+        .request(
+            "artifacts.requestRevision",
+            json!({
+                "target":{"creator":lead,"key":KEY,"publication":current["publication"],
+                    "scope":lead,"scope_kind":"subtree","lineage":[lead,f.primary]},
+                "request":"Do not send this legacy request.",
+                "conversation_generation":row["conversation"]["generation"].as_u64().unwrap_or(0),
+                "authority":{"leadId":lead,"revision":after["authority"]["revision"]}
+            }),
+        )
+        .unwrap_err();
+    let error: RpcError = serde_json::from_value(error).unwrap();
+    assert_eq!(error.code, RpcError::METHOD_NOT_FOUND);
+    assert_eq!(error.no_effect(), Some(NoEffect::NotAttempted));
+
+    let request = review::RevisionRequest::on_first_node(&current, "Atlas review", "Add the date.");
+    let input = request.input();
+    let scripted =
+        review::ScriptedRevision::expect(&f.world, "worker", &input, "The date is visible.");
+    request.submit(&f.shelf);
+    scripted.start(&f.world, &mut owner, &lead);
+    f.stage(&lead, "Atlas dated");
+    let revised = f.world.agent_client(&lead).ok(
+        "artifacts.publish",
+        scripted.params(KEY, "Atlas dated", &[ENTRY]),
+    );
+    scripted.finish();
+    owner.idle(&lead);
+    let receipt = &revised["receipt"];
+    assert_eq!(receipt["url"], first["url"]);
+    f.assert_current(receipt);
+    f.link_and_asset(receipt, 200);
+    assert!(!received_feedback(&mut owner, &f.primary, &input));
     assert_eq!(owner.ok("project.authority", json!({"leadId":lead})), after);
     f.world.check_script_exit(PROJECT);
 }
@@ -833,79 +862,98 @@ fn project_unpublish_revokes_nested_artifact_and_saved_feedback_not_received_inp
 }
 
 #[test]
-fn general_revision_composer_cancels_then_requests_the_selected_edition_once() {
+fn general_shelf_r_is_inert_and_y_copies_the_stable_link_after_browser_revision() {
     for (rows, cols) in [(24, 120), (28, 54), (22, 40)] {
         let f = Fixture::new();
         let first = f.release(&f.primary, "General review");
         let peer = f.release(&f.peer, "Studio review");
         let ids = [(f.primary.as_str(), PRIMARY), (f.peer.as_str(), PEER)];
-        let mut owner = review::owner_client(&f.world);
-        let request = "Add the date.";
-        let input = review::owner_input(KEY, 1, request);
+        let mut owner = f.world.client();
+        let mut tui = TuiPty::spawn(
+            &f.world,
+            rows,
+            cols,
+            &[
+                ("TERM", "xterm-256color"),
+                ("SSH_CONNECTION", "192.0.2.9 49152 192.0.2.10 22"),
+            ],
+        );
+        chat(&mut tui, PRIMARY);
+        tui.send(b"\x1b[?5522;0$y");
+        draft(&mut tui, GENERAL_DRAFT);
+        open_shelf(&mut tui, Some("General"));
+        general_scope(&mut tui, &f.primary, PRIMARY, "General review");
+        assert!(
+            !tui.shown("r Revise") && !tui.shown("Request revision"),
+            "{}",
+            tui.screen()
+        );
+        tui.key(b"r");
+        assert!(
+            tui.shown("General · Artifacts") && tui.shown("Edition: 1"),
+            "{}",
+            tui.screen()
+        );
+        assert!(!tui.shown("Request revision") && !tui.shown("Revision requests unavailable"));
+        assert!(!tui.output_contains(b"\x1b]52;"));
+        frame(
+            &tui,
+            &format!("{cols}×{rows} · r leaves the shelf unchanged"),
+            &ids,
+        );
+
+        let current = review::edition_receipt(&mut review::tui_client(&f.world).0, &first);
+        let request =
+            review::RevisionRequest::on_first_node(&current, "General review", "Add the date.");
+        let input = request.input();
         let scripted = review::ScriptedRevision::expect(
             &f.world,
             "director",
             &input,
             "The date is now visible.",
         );
-        let mut tui = f.tty(rows, cols);
-        draft(&mut tui, GENERAL_DRAFT);
-        open_shelf(&mut tui, Some("General"));
-        general_scope(&mut tui, &f.primary, PRIMARY, "General review");
-        assert!(
-            tui.shown("r Revise") || tui.shown("r Request revision"),
-            "{}",
-            tui.screen()
-        );
-        tui.key(b"r");
-        show(&mut tui, "Request revision");
-        show(&mut tui, "Edition: 1");
-        show(&mut tui, &format!("Creator ID: {}", f.primary));
-        tui.paste(b"Cancel this draft.");
-        show(&mut tui, "Cancel this draft.");
-        frame(
-            &tui,
-            &format!("{cols}×{rows} · revision target and cancel"),
-            &ids,
-        );
-        tui.key(ESC);
-        general_scope(&mut tui, &f.primary, PRIMARY, "General review");
+        let receipt = request.submit(&f.shelf);
+        assert_eq!(request.submit(&f.shelf), receipt);
         f.assert_current(&first);
-
-        tui.key(b"r");
-        show(&mut tui, "Request revision");
-        show(&mut tui, "Edition: 1");
-        tui.paste(request.as_bytes());
-        show(&mut tui, request);
-        tui.key(REPEAT_ENTER);
-        show(&mut tui, "Edition: 1");
-        assert!(!received_feedback(&mut owner, &f.primary, &input));
-        tui.key(PRESS_ENTER);
-        show(&mut tui, "Revision request accepted");
-        general_scope(&mut tui, &f.primary, PRIMARY, "General review");
-        show(&mut tui, "Edition: 1");
-        frame(
-            &tui,
-            &format!("{cols}×{rows} · receipt does not replace the file"),
-            &ids,
-        );
-        f.assert_current(&first);
-        f.assert_current(&peer);
+        f.link_and_asset(&first, 200);
         scripted.start(&f.world, &mut owner, &f.primary);
         f.stage(&f.primary, "General dated");
         let revised = f.world.agent_client(&f.primary).ok(
             "artifacts.publish",
             scripted.params(KEY, "General dated", &[ENTRY]),
         );
-        assert_eq!(revised["receipt"]["url"], first["url"]);
         scripted.finish();
         owner.idle(&f.primary);
+        let latest = &revised["receipt"];
+        assert_eq!(latest["url"], first["url"]);
+        f.assert_current(latest);
+        f.link_and_asset(latest, 200);
+
+        // The receipt painted before replacement still has the right link.
+        // Copy is neither a mutation nor a refresh to the latest edition.
+        assert!(
+            tui.shown("General review") && tui.shown("Edition: 1"),
+            "{}",
+            tui.screen()
+        );
+        tui.send(b"y");
+        show(&mut tui, "Copy sent · unconfirmed");
+        assert!(
+            tui.shown("General review") && tui.shown("Edition: 1"),
+            "{}",
+            tui.screen()
+        );
+        frame(
+            &tui,
+            &format!("{cols}×{rows} · y copies the stable link from edition 1"),
+            &ids,
+        );
         tui.key(b"\x12");
         general_scope(&mut tui, &f.primary, PRIMARY, "General dated");
         show(&mut tui, "Edition: 2");
         frame(
             &tui,
-            &format!("{cols}×{rows} · revised after explicit refresh"),
+            &format!("{cols}×{rows} · latest edition after Ctrl+r"),
             &ids,
         );
         f.assert_current(&peer);
@@ -913,17 +961,19 @@ fn general_revision_composer_cancels_then_requests_the_selected_edition_once() {
         chat(&mut tui, PRIMARY);
         show(&mut tui, GENERAL_DRAFT);
         assert!(tui.quit().success());
+        assert_one_clipboard_write(&tui, latest);
         let transcript = owner.transcript(&f.primary);
-        let entries = transcript["entries"].as_array().unwrap();
+        let prompts: Vec<_> = transcript["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["update"]["sessionUpdate"] == "user_message_chunk")
+            .map(|entry| entry["update"]["content"]["text"].as_str().unwrap())
+            .collect();
         assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| {
-                    entry["update"]["sessionUpdate"] == "user_message_chunk"
-                        && entry["update"]["content"]["text"] == input
-                })
-                .count(),
-            1
+            prompts,
+            [input.as_str()],
+            "only the browser request reached Pi"
         );
     }
 }
@@ -1008,7 +1058,7 @@ fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_editio
         tui.key(REPEAT_ENTER);
         assert!(tui.shown(REVIEW), "repeat must not accept the review");
         f.assert_current(&initial);
-        let replacement = f.revise(&f.primary, "General v2");
+        let replacement = f.revise(&initial, "General v2");
         assert!(
             replacement["url"] == initial["url"],
             "republish reuses the link"
@@ -1029,7 +1079,7 @@ fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_editio
         scope(&mut tui, &f.primary, &[(PRIMARY, "General v2")]);
         // The stale result refreshes on its own. Publish again after that
         // refresh so the explicit key must perform a separate read.
-        let latest = f.revise(&f.primary, "General v3");
+        let latest = f.revise(&replacement, "General v3");
         tui.send(b"\x12"); // Ctrl+r: refresh; never a retry of the mutation.
         scope(&mut tui, &f.primary, &[(PRIMARY, "General v3")]);
 

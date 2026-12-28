@@ -67,9 +67,6 @@ impl App {
                         self.inbox.editor.paste(text);
                         self.inbox.revision += 1;
                     }
-                    Focus::Artifacts if self.artifact_revision_composing() => {
-                        self.artifact_revision_paste(text);
-                    }
                     _ => {}
                 }
             }
@@ -243,9 +240,7 @@ impl App {
     ) {
         let Position { x, y } = at;
         if self.focus == Focus::Artifacts {
-            if !self.artifact_revision_composing()
-                && let Some(delta) = wheel.filter(|_| self.hit_rects.artifact_rows.contains(at))
-            {
+            if let Some(delta) = wheel.filter(|_| self.hit_rects.artifact_rows.contains(at)) {
                 self.artifacts.wheel(delta);
                 self.dirty = true;
             }

@@ -6,8 +6,7 @@ use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::artifact::{
-    ARTIFACT_REVISION_CAPABILITY, ARTIFACT_UNPUBLISH_CAPABILITY, ArtifactListParams,
-    ArtifactListResult, ArtifactRevisionParams, ArtifactRevisionResult, ArtifactUnpublishParams,
+    ARTIFACT_UNPUBLISH_CAPABILITY, ArtifactListParams, ArtifactListResult, ArtifactUnpublishParams,
     ArtifactUnpublishResult,
 };
 use demi_protocol::attachment::{
@@ -637,7 +636,6 @@ impl demi_tui::Host for TuiHost {
             primary_director_id: Some(primary.id),
             requests,
             notification_settings: client.notification_settings(),
-            artifact_revision_available: client.has_capability(ARTIFACT_REVISION_CAPABILITY),
             project_authority_available: require_owner_authority(client, &self.paths).is_ok(),
             quiet_handback_available: require_quiet_handback(client, &self.paths).is_ok(),
             quiet_take_available: require_quiet_take(client, &self.paths).is_ok(),
@@ -728,24 +726,6 @@ impl demi_tui::Host for TuiHost {
                 demi_protocol::daemon::method::ARTIFACTS_LIST,
                 &ArtifactListParams::default(),
                 "decode artifacts list",
-            )
-        })
-    }
-
-    fn artifact_request_revision(
-        &mut self,
-        params: ArtifactRevisionParams,
-    ) -> OperationResult<ArtifactRevisionResult> {
-        self.operation(|client| {
-            if !client.has_capability(ARTIFACT_REVISION_CAPABILITY) {
-                return Err(CallError::not_attempted(
-                    "Request revision is not supported by this daemon",
-                ));
-            }
-            client.request(
-                method::ARTIFACTS_REQUEST_REVISION,
-                &params,
-                "decode revision request receipt",
             )
         })
     }

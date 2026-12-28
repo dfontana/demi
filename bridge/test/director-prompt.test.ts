@@ -50,7 +50,7 @@ test("director and worker share scoped owner authority without sharing roles", a
   assert.match(workerReview!, /Finish investigation, internal and adversarial review, edits, and checks privately; publish one finished artifact per round without waiting for approval, never progress updates/);
   assert.match(workerReview!, /The artifact is approved when the owner says so in a comment, direct message, or through your coordinating parent/);
   assert.match(workerReview!, /that approval covers only the artifact.*landing or releasing code/);
-  assert.match(workerReview!, /Revise only after consuming an explicit current-turn request for this exact target.*browser Request revision or TUI Artifacts r/);
+  assert.match(workerReview!, /Revise only after consuming an explicit current-turn request for this exact target.*Request revision in browser Comments/);
   assert.match(workerReview!, /Comments alone, ordinary chat, approval.*not revision requests; a link is not owner identity or broader authorization/);
   assert.match(workerReview!, /Never use a new key to evade the freeze/);
   assert.match(workerReview!, /Republish revisions with the same key/);

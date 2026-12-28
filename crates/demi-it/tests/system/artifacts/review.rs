@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::common::{Client, PiGate, World, pi_text_exchange, wait};
 
-use super::publication;
+use super::{Shelf, publication};
 
 const MARKER: &str = "demi.artifact_execution.v1";
 
@@ -27,81 +27,84 @@ pub(in crate::artifacts) fn transcript_has(
         })
 }
 
-pub(crate) fn owner_client(world: &World) -> Client {
+pub(crate) fn tui_client(world: &World) -> (Client, Value) {
     let mut client = Client::connect(&world.runtime().join("demid.sock"));
     let hello = client.ok(
         "hello",
         json!({"client":"tui","protocolVersion":PROTOCOL_VERSION}),
     );
-    assert!(
-        hello["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("artifacts.revision.v1"))
-    );
-    client
+    (client, hello)
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) struct RevisionTarget {
-    pub(crate) publication: Value,
-    target: Value,
-    conversation_generation: u64,
-    authority: Option<Value>,
-}
-
-pub(crate) fn revision_target(owner: &mut Client, id: &str, key: &str) -> RevisionTarget {
-    let rows = owner.ok("artifacts.list", json!({"creator":id}));
-    let receipt = rows["receipts"]
+/// Capture the edition from the read-only TUI catalog. Publishing and normal
+/// CLI reads expose the stable URL but deliberately omit this pinned tuple.
+pub(crate) fn edition_receipt(catalog: &mut Client, receipt: &Value) -> Value {
+    let list = catalog.ok("artifacts.list", json!({"creator":receipt["creator"]}));
+    let current = list["receipts"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["key"] == key)
-        .unwrap();
-    assert!(receipt["publication"].is_object());
-    let row = owner.row(id);
-    let is_director = row["role"] == "director";
-    let conversation_generation = row["conversation"]["generation"].as_u64().unwrap_or(0);
-    let authority = row["projectAuthority"]
-        .as_object()
-        .map(|a| json!({"leadId": a["leadId"], "revision": a["revision"]}));
-    let mut lineage = vec![id.to_owned()];
-    let mut current = row;
-    while let Some(parent) = current["parentId"].as_str() {
-        lineage.push(parent.to_owned());
-        current = owner.row(parent);
-    }
-    let publication = receipt["publication"].clone();
-    let target = json!({"creator":id,"key":key,"publication":publication,"scope":id,
-        "scope_kind":if is_director {"general"} else {"subtree"},"lineage":lineage});
-    RevisionTarget {
-        publication,
-        target,
-        conversation_generation,
-        authority,
-    }
+        .find(|row| row["key"] == receipt["key"])
+        .expect("catalog receipt");
+    let mut unpinned = current.clone();
+    assert!(
+        unpinned
+            .as_object_mut()
+            .unwrap()
+            .remove("publication")
+            .is_some()
+    );
+    assert_eq!(&unpinned, receipt, "capture the exact committed receipt");
+    current.clone()
 }
 
-impl RevisionTarget {
-    pub(crate) fn params(&self, request: &str) -> Value {
-        let mut params = json!({"target":self.target,"request":request,"conversation_generation":self.conversation_generation});
-        if let Some(authority) = &self.authority {
-            params["authority"] = authority.clone();
+/// An explicit browser revision request anchored to a full selection of the
+/// first node in the *published* entry, not text already changed in staging.
+pub(crate) struct RevisionRequest<'a> {
+    receipt: &'a Value,
+    edition: u64,
+    notes: Value,
+}
+
+impl<'a> RevisionRequest<'a> {
+    pub(crate) fn on_first_node(receipt: &'a Value, quote: &str, request: &str) -> Self {
+        let edition = receipt["publication"]["edition"].as_u64().unwrap();
+        let page = receipt["entry"].as_str().unwrap();
+        let notes = json!({"notes":[{
+            "number":1, "request":request,
+            "anchor":{"page":page,"edition":edition.to_string(),"node":1,
+                "kind":"selection","label":"Selection in first block","quote":quote,
+                "source":"rendered","context":quote,"start":0,"end":quote.encode_utf16().count()}
+        }]});
+        Self {
+            receipt,
+            edition,
+            notes,
         }
-        params
     }
-}
 
-pub(crate) fn request_revision(
-    owner: &mut Client,
-    target: &RevisionTarget,
-    request: &str,
-) -> Value {
-    owner.ok("artifacts.requestRevision", target.params(request))
-}
+    pub(crate) fn input(&self) -> String {
+        browser_input(
+            self.receipt["key"].as_str().unwrap(),
+            self.edition,
+            &self.notes,
+        )
+    }
 
-pub(crate) fn owner_input(key: &str, edition: u64, request: &str) -> String {
-    format!("Revision requested for {key}, edition {edition}.\n{request}")
+    pub(crate) fn post(&self, shelf: &Shelf, status: u16) -> Vec<u8> {
+        let path = shelf.path(self.receipt["url"].as_str().unwrap());
+        let endpoint = format!("{}{}", path.replacen("/r/", "/feedback/", 1), self.edition);
+        let mut payload = self.notes.clone();
+        payload["revision"] = json!(true);
+        shelf.post_json(&endpoint, status, &payload)
+    }
+
+    pub(crate) fn submit(&self, shelf: &Shelf) -> Value {
+        let response: Value = serde_json::from_slice(&self.post(shelf, 200)).unwrap();
+        assert_eq!(response["status"], "accepted");
+        assert!(response["receipt"].as_str().is_some_and(|s| !s.is_empty()));
+        response
+    }
 }
 
 pub(crate) fn browser_input(key: &str, edition: u64, payload: &Value) -> String {
@@ -239,23 +242,25 @@ impl ScriptedRevision {
 
 pub(crate) fn request_and_revise(
     world: &World,
-    id: &str,
-    key: &str,
+    shelf: &Shelf,
+    receipt: &Value,
+    quote: &str,
     title: &str,
     files: &[&str],
 ) -> Value {
-    let mut owner = owner_client(world);
-    let target = revision_target(&mut owner, id, key);
-    let request = format!("Please revise the artifact to show {title}.");
-    let edition = target.publication["edition"].as_u64().unwrap();
-    let role = owner.row(id)["role"].as_str().unwrap().to_owned();
-    let scripted = ScriptedRevision::expect(
-        world,
-        &role,
-        &owner_input(key, edition, &request),
-        &format!("Updated {title}."),
+    let id = receipt["creator"].as_str().unwrap();
+    let key = receipt["key"].as_str().unwrap();
+    let mut owner = world.client();
+    let current = edition_receipt(&mut tui_client(world).0, receipt);
+    let request = RevisionRequest::on_first_node(
+        &current,
+        quote,
+        &format!("Please revise the artifact to show {title}."),
     );
-    assert_eq!(request_revision(&mut owner, &target, &request), "accepted");
+    let role = owner.row(id)["role"].as_str().unwrap().to_owned();
+    let scripted =
+        ScriptedRevision::expect(world, &role, &request.input(), &format!("Updated {title}."));
+    request.submit(shelf);
     scripted.start(world, &mut owner, id);
     let result = world
         .agent_client(id)

@@ -19,44 +19,33 @@ fn prompt_command(name: &str, action: CommandAction) -> AgentCommand {
 }
 
 #[tokio::test]
-async fn revision_does_not_cross_a_conversation_change_or_interrupt() {
+async fn browser_revision_does_not_cross_an_interrupt() {
     let mut world = ConnectedActor::new("review-receipts");
     let target = demi_protocol::artifact::ArtifactPublication {
         instance: "private-instance".into(),
         edition: 4,
     };
-    for generation in [1, 0] {
-        let (reply, _receipt) = oneshot::channel();
-        let (rejected, rejection) = oneshot::channel();
-        world
-            .actor
-            .command(Cmd::Rpc {
-                command: Box::new(Cmd::ArtifactFeedback {
-                    conversation_generation: Some(generation),
-                    text: "Please revise.".into(),
-                    revision: Some(target.clone()),
-                    reply,
-                }),
-                require_eligible: false,
-                rejected,
-            })
-            .await;
-        if generation != 0 {
-            assert!(matches!(
-                rejection.await,
-                Ok(AdmissionRejection::Refused(_))
-            ));
-            assert!(world.actor.receipts.reviews.is_empty());
-            assert!(world.encoded.lock().unwrap().is_empty());
-        } else {
-            assert!(rejection.await.is_err());
-        }
-    }
+    let text = "Review comments for digest, edition 4.\nRevision requested for this edition.\n{\"notes\":[]}";
+    let (reply, _receipt) = oneshot::channel();
+    let (rejected, rejection) = oneshot::channel();
+    world
+        .actor
+        .command(Cmd::Rpc {
+            command: Box::new(Cmd::ArtifactFeedback {
+                text: text.into(),
+                revision: Some(target.clone()),
+                reply,
+            }),
+            require_eligible: false,
+            rejected,
+        })
+        .await;
+    assert!(rejection.await.is_err());
     assert_eq!(world.actor.receipts.reviews.get("request-0"), Some(&target));
     assert!(
         matches!(world.encoded.lock().unwrap().as_slice(), [HarnessCommand::Send {
-        text, mode: SendMode::FollowUp, origin: Origin::Human
-    }] if text == "Please revise.")
+        text: actual, mode: SendMode::FollowUp, origin: Origin::Human
+    }] if actual == text)
     );
     world.actor.interrupt(None, false).await.unwrap();
     assert!(world.actor.receipts.reviews.is_empty());

@@ -36,7 +36,7 @@ pub(crate) const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REVIEW_INDEX_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: i64 = 500;
 const MAX_LIVE_BYTES: i64 = 512 * 1024 * 1024;
-const FROZEN_REVIEW: &str = "Published review is frozen. Use Request revision in Comments or r in Artifacts for this edition, then publish once in that follow-up.";
+const FROZEN_REVIEW: &str = "Published review is frozen. Only a Request revision submission in the browser's Comments for this edition lets you publish once in that follow-up.";
 // Single 4 KiB page database, rollback journal (not an accumulating WAL).
 // Leave room for BLOB page fragmentation and metadata beyond the live quota.
 const PAGE_BYTES: i64 = 4096;
@@ -774,42 +774,6 @@ impl Store {
             Some(0) => Stale,
             Some(_) => Removed,
         })
-    }
-
-    pub(crate) fn current_target(
-        &self,
-        registry: &Registry,
-        p: &ArtifactUnpublishParams,
-    ) -> Result<bool> {
-        if !valid_key(&p.key)
-            || !valid_notebook(&p.publication.instance)
-            || p.publication.edition <= 0
-        {
-            return Ok(false);
-        }
-        // Match unpublish's store-before-registry lock order, and retain the
-        // validated owner scope through the exact publication lookup.
-        let db = self.db()?;
-        let current = registry
-            .with_artifact_lineage(p, || {
-                let found = db
-                    .query_row(
-                        "SELECT 1 FROM items i JOIN review_editions r ON r.id = i.id
-                         WHERE i.creator = ?1 AND i.key = ?2
-                           AND r.notebook = ?3 AND r.edition = ?4",
-                        params![
-                            &p.creator.0,
-                            &p.key,
-                            &p.publication.instance,
-                            p.publication.edition
-                        ],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .optional()?;
-                Ok(found.is_some())
-            })
-            .map_err(anyhow::Error::msg)?;
-        Ok(current.unwrap_or(false))
     }
 
     pub(crate) fn reap(&self, creator: &AgentId) -> Result<StageCleanup> {

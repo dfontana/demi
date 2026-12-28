@@ -66,7 +66,6 @@ pub(super) fn authority_mutation(method: &str) -> bool {
             | rpc_method::WORKSPACES_FORGET
             | rpc_method::ARTIFACTS_REMOVE
             | rpc_method::ARTIFACTS_UNPUBLISH
-            | rpc_method::ARTIFACTS_REQUEST_REVISION
     )
 }
 
@@ -200,17 +199,6 @@ pub(super) fn admit_rpc(
             if let Some(creator) = p.creator.or_else(|| caller.cloned()) {
                 permits.push(grant(&creator, Action::Mutate)?);
             }
-        }
-        rpc_method::ARTIFACTS_REQUEST_REVISION => {
-            require_artifact_owner_tui(kind, caller)?;
-            let p: demi_protocol::artifact::ArtifactRevisionParams = params(p.clone())?;
-            permits.push(grant(
-                &p.target.creator,
-                Action::Send {
-                    fence: p.authority.as_ref(),
-                    legacy_cli: false,
-                },
-            )?);
         }
         rpc_method::ARTIFACTS_UNPUBLISH => {
             require_artifact_owner_tui(kind, caller)?;

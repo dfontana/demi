@@ -33,6 +33,7 @@ test("Pi 1.10 headless artifact tool correlates its RPC privately and reports un
     const parameters = definition.parameters as { properties?: Record<string, unknown> };
     assert.deepEqual(Object.keys(parameters.properties ?? {}).sort(), ["entry", "files", "key", "title"],
       "private execution correlation is not a model-facing tool parameter");
+    assert.match(definition.description, /Request revision in browser Comments/);
     assert.match(definition.description, /unchanged result means.*did not create a new edition/);
 
     const results: { isError?: boolean; result?: ArtifactToolResult }[] = [];
@@ -43,7 +44,7 @@ test("Pi 1.10 headless artifact tool correlates its RPC privately and reports un
     const rounds = [
       { prompt: "Publish the review.", args: ARTIFACT },
       { prompt: "Retry the exact review.", args: ARTIFACT },
-      { prompt: "Revise the review.", args: { ...ARTIFACT, title: "Revised review", files: ["index.md", "notes.md"] } },
+      { prompt: 'Review comments for review, edition 1.\nRevision requested for this edition.\n{"notes":[{"number":1,"request":"Add the notes."}]}', args: { ...ARTIFACT, title: "Revised review", files: ["index.md", "notes.md"] } },
     ];
     for (const { prompt, args } of rounds) {
       h.script.tool("artifact_publish", args);

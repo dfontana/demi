@@ -5,8 +5,8 @@ use std::thread;
 use serde_json::{Value, json};
 
 use super::review::{
-    exchange, execution_id, execution_marker, owner_client, owner_input, request_revision,
-    revision_target, transcript_has, wait_execution,
+    RevisionRequest, edition_receipt, exchange, execution_id, execution_marker, transcript_has,
+    tui_client, wait_execution,
 };
 use super::{Shelf, publication, publish, stage_file};
 use crate::common::{World, ensure_director, wait};
@@ -36,9 +36,10 @@ fn busy_revision_waits_for_consumption_then_two_publications_cannot_both_advance
     let (world, shelf, id) = launch();
     stage_file(&world, &id, KEY, ENTRY, "First edition.\n");
     let first = publish(&world, &id, KEY, "Original", &[ENTRY]);
-    let url = first["receipt"]["url"].as_str().unwrap();
-    let mut owner = owner_client(&world);
-    let target = revision_target(&mut owner, &id, KEY);
+    let mut catalog = tui_client(&world).0;
+    let receipt = edition_receipt(&mut catalog, &first["receipt"]);
+    let url = receipt["url"].as_str().unwrap();
+    let mut owner = world.client();
     let unrelated = "Prepare the meeting, without changing the review.";
     let mut busy = exchange(unrelated, "Unused", "steer");
     busy["emit"].as_array_mut().unwrap().truncate(4);
@@ -51,8 +52,8 @@ fn busy_revision_waits_for_consumption_then_two_publications_cannot_both_advance
         unrelated
     )));
 
-    let request = "Add the checkpoint.";
-    let prompt = owner_input(KEY, 1, request);
+    let request = RevisionRequest::on_first_node(&receipt, "First edition.", "Add the checkpoint.");
+    let prompt = request.input();
     let wrong = execution_id();
     let right = execution_id();
     let consume = world.pi_gate("revision is queued behind an unrelated execution");
@@ -80,7 +81,7 @@ fn busy_revision_waits_for_consumption_then_two_publications_cannot_both_advance
         "director",
         vec![json!({"expect":exchanged["expect"],"emit":events})],
     );
-    assert_eq!(request_revision(&mut owner, &target, request), "accepted");
+    let feedback_receipt = request.submit(&shelf);
     wait_execution(&world, &mut owner, &id, &wrong);
     assert!(!transcript_has(
         &mut owner,
@@ -125,16 +126,24 @@ fn busy_revision_waits_for_consumption_then_two_publications_cannot_both_advance
     };
     assert_eq!(revised["created"], false);
     assert_eq!(revised["receipt"]["url"], url);
-    let current = revision_target(&mut owner, &id, KEY);
-    assert_eq!(current.publication["edition"], 2);
+    let current = edition_receipt(&mut catalog, &revised["receipt"]);
+    assert_eq!(current["publication"]["edition"], 2);
     assert_eq!(
-        current.publication["instance"],
-        target.publication["instance"]
+        current["publication"]["instance"],
+        receipt["publication"]["instance"]
     );
-    assert_eq!(
-        request_revision(&mut owner, &target, "Do not retarget this."),
-        "stale"
-    );
+    // Existing feedback stays readable, but a new request on the old edition
+    // must not retarget. This payload would have been valid on edition one.
+    assert_eq!(request.submit(&shelf), feedback_receipt);
+    let stale = RevisionRequest::on_first_node(&receipt, "First edition.", "Do not retarget this.");
+    assert_eq!(stale.post(&shelf, 409), b"Check the review.\n");
+    assert!(!transcript_has(
+        &mut owner,
+        &id,
+        "user_message_chunk",
+        &stale.input()
+    ));
+    assert_eq!(edition_receipt(&mut catalog, &revised["receipt"]), current);
     assert!(
         shelf
             .get(shelf.path(url), 200)
@@ -150,18 +159,22 @@ fn restart_does_not_replay_a_consumed_request_or_recover_its_execution_grant() {
     let (mut world, shelf, id) = launch();
     stage_file(&world, &id, KEY, ENTRY, "Original review.\n");
     let first = publish(&world, &id, KEY, "Original", &[ENTRY]);
-    let url = first["receipt"]["url"].as_str().unwrap();
-    let mut owner = owner_client(&world);
-    let target = revision_target(&mut owner, &id, KEY);
-    let request = "Revise before the daemon restarts.";
-    let prompt = owner_input(KEY, 1, request);
+    let receipt = edition_receipt(&mut tui_client(&world).0, &first["receipt"]);
+    let url = receipt["url"].as_str().unwrap();
+    let mut owner = world.client();
+    let request = RevisionRequest::on_first_node(
+        &receipt,
+        "Original review.",
+        "Revise before the daemon restarts.",
+    );
+    let prompt = request.input();
     let execution = execution_id();
     let mut open = exchange(&prompt, "Unused", "followUp");
     let emit = open["emit"].as_array_mut().unwrap();
     emit.truncate(4);
     emit.push(execution_marker("start", &execution));
     world.expect_case("director", vec![open]);
-    assert_eq!(request_revision(&mut owner, &target, request), "accepted");
+    let feedback_receipt = request.submit(&shelf);
     wait_execution(&world, &mut owner, &id, &execution);
     assert!(transcript_has(
         &mut owner,
@@ -179,8 +192,10 @@ fn restart_does_not_replay_a_consumed_request_or_recover_its_execution_grant() {
     );
     world.restart();
     crate::common::wait_for_child_exit(first_pid);
-    let mut owner = owner_client(&world);
-    assert_eq!(revision_target(&mut owner, &id, KEY), target);
+    let mut owner = world.client();
+    let mut catalog = tui_client(&world).0;
+    assert_eq!(edition_receipt(&mut catalog, &first["receipt"]), receipt);
+    assert_eq!(request.submit(&shelf), feedback_receipt);
     assert!(
         !world.agent_dir(&id).join("events.2.log").exists(),
         "restart must not start a writer or replay the request"
@@ -221,7 +236,7 @@ fn restart_does_not_replay_a_consumed_request_or_recover_its_execution_grant() {
             .is_err()
     );
     assert!(shelf.get(shelf.path(url), 200).contains("Original review."));
-    assert_eq!(revision_target(&mut owner, &id, KEY), target);
+    assert_eq!(edition_receipt(&mut catalog, &first["receipt"]), receipt);
     finished.release();
     owner.idle(&id);
     assert!(!world.agent_dir(&id).join("events.3.log").exists());
