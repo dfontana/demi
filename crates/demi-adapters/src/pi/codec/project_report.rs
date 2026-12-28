@@ -92,48 +92,54 @@ pub(super) fn threshold_succeeded(r: &Value) -> bool {
         && result.get("details").is_none_or(Value::is_object)
 }
 
+fn nonempty(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn extension_key(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        let key = s.trim();
+        !key.is_empty()
+            && !key
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("demi"))
+    })
+}
+
 // Pi 1.10 session-format: CustomEntry persists opaque extension state;
 // CustomMessageEntry, even with display:false, adds model context instead.
+pub(super) fn non_context_entry(r: &Value) -> bool {
+    let entry = &r["entry"];
+    exact_fields(r, 2, &[])
+        && nonempty(&entry["id"])
+        && nonempty(&entry["timestamp"])
+        && entry
+            .get("parentId")
+            .is_some_and(|v| v.is_null() || nonempty(v))
+        && match entry["type"].as_str() {
+            Some("custom") => {
+                extension_key(&entry["customType"]) && exact_fields(entry, 5, &["data"])
+            }
+            Some("usage") => {
+                exact_fields(entry, 8, &["note"])
+                    && ["kind", "provider", "model"]
+                        .iter()
+                        .all(|key| entry[key].is_string())
+                    && entry["usage"].is_object()
+                    && entry.get("note").is_none_or(Value::is_string)
+            }
+            _ => false,
+        }
+}
+
 // Fire-and-forget RPC UI updates neither submit input nor need a reply.
 // Private bridge markers are handled before either verifier, never here.
 fn report_metadata(r: &Value) -> bool {
-    let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
-    let extension_key = |v: &Value| {
-        v.as_str().is_some_and(|s| {
-            let key = s.trim();
-            !key.is_empty()
-                && !key
-                    .get(..4)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("demi"))
-        })
-    };
     match r["type"].as_str() {
         Some("session_info_changed") => {
             exact_fields(r, 1, &["name"]) && r.get("name").is_none_or(Value::is_string)
         }
-        Some("entry_appended") => {
-            let entry = &r["entry"];
-            exact_fields(r, 2, &[])
-                && nonempty(&entry["id"])
-                && nonempty(&entry["timestamp"])
-                && entry
-                    .get("parentId")
-                    .is_some_and(|v| v.is_null() || nonempty(v))
-                && match entry["type"].as_str() {
-                    Some("custom") => {
-                        extension_key(&entry["customType"]) && exact_fields(entry, 5, &["data"])
-                    }
-                    Some("usage") => {
-                        exact_fields(entry, 8, &["note"])
-                            && ["kind", "provider", "model"]
-                                .iter()
-                                .all(|key| entry[key].is_string())
-                            && entry["usage"].is_object()
-                            && entry.get("note").is_none_or(Value::is_string)
-                    }
-                    _ => false,
-                }
-        }
+        Some("entry_appended") => non_context_entry(r),
         Some("extension_ui_request") if nonempty(&r["id"]) => match r["method"].as_str() {
             Some("setStatus") => {
                 exact_fields(r, 4, &["statusText"])

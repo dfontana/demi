@@ -6,7 +6,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::artifacts::{Shelf, list, open_unrooted_desk_chat, publish, stage_file};
+use crate::artifacts::{Shelf, list, open_unrooted_desk_chat, publish, review, stage_file};
 use crate::common::{Client, WAIT, World, ensure_director, pi_text_exchange, wait};
 use crate::pty::{ESC, TuiPty};
 
@@ -61,8 +61,17 @@ impl Fixture {
         id
     }
 
-    fn release(&self, creator: &str, title: &str) -> Value {
+    fn stage(&self, creator: &str, title: &str) {
         stage_file(&self.world, creator, KEY, ENTRY, &format!("{title}\n"));
+    }
+
+    fn revise(&self, creator: &str, title: &str) -> Value {
+        self.stage(creator, title);
+        review::request_and_revise(&self.world, creator, KEY, title, &[ENTRY])["receipt"].clone()
+    }
+
+    fn release(&self, creator: &str, title: &str) -> Value {
+        self.stage(creator, title);
         let receipt = publish(&self.world, creator, KEY, title, &[ENTRY])["receipt"].clone();
         assert_eq!(receipt["creator"], creator);
         assert_eq!(receipt["key"], KEY);
@@ -73,17 +82,23 @@ impl Fixture {
     // Only the lead receives the comments. The director gets the lead's
     // normal settled result, which can arrive before the test tears down.
     fn expect_lead_feedback(&self, lead: &str, turn: usize, input: &str, reply: &str) {
+        self.world
+            .expect_case("worker", vec![review::exchange(input, reply, "followUp")]);
+        self.expect_lead_result(lead, turn, reply);
+    }
+
+    fn expect_lead_result(&self, lead: &str, turn: usize, reply: &str) {
         let result = format!(
             "<agent-result id=\"{lead}\" name=\"{PROJECT}\" turn=\"{turn}\" status=\"done\">\n{reply}\n</agent-result>"
         );
-        for (role, prompt, answer) in [
-            ("worker", input, reply),
-            ("director", result.as_str(), "Result acknowledged."),
-        ] {
-            let mut exchange = pi_text_exchange(prompt, answer);
-            exchange["expect"]["streamingBehavior"] = json!("followUp");
-            self.world.expect_case(role, vec![exchange]);
-        }
+        self.world.expect_case(
+            "director",
+            vec![review::exchange(
+                &result,
+                "Result acknowledged.",
+                "followUp",
+            )],
+        );
     }
 
     fn tty(&self, rows: u16, cols: u16) -> TuiPty {
@@ -492,9 +507,12 @@ fn delegated_publisher_can_receive_feedback_and_revise_the_same_link_twice() {
             "anchor":{"page":ENTRY,"edition":edition.to_string(),"node":1,
                 "kind":"paragraph","label":"Paragraph 1","quote":title,"source":"outline"}
         }]});
-        let input = format!("Review comments for {KEY}, edition {edition}.\n{payload}");
+        let input = review::browser_input(KEY, edition as u64, &payload);
+        let mut payload = payload;
+        payload["revision"] = json!(true);
         let result_text = format!("Feedback for edition {edition} received.");
-        f.expect_lead_feedback(&lead, edition, &input, &result_text);
+        f.expect_lead_result(&lead, edition, &result_text);
+        let scripted = review::ScriptedRevision::expect(&f.world, "worker", &input, &result_text);
 
         let endpoint = format!(
             "{}{edition}",
@@ -502,15 +520,40 @@ fn delegated_publisher_can_receive_feedback_and_revise_the_same_link_twice() {
                 .path(current["url"].as_str().expect("loopback review URL"))
                 .replacen("/r/", "/feedback/", 1)
         );
-        let response: Value =
-            serde_json::from_slice(&f.shelf.post_json(&endpoint, 200, &payload)).unwrap();
-        assert_eq!(response["status"], "accepted");
+        let submit = || -> Value {
+            serde_json::from_slice(&f.shelf.post_json(&endpoint, 200, &payload)).unwrap()
+        };
+        let (response, replay) = std::thread::scope(|scope| {
+            let concurrent = scope.spawn(submit);
+            (submit(), concurrent.join().unwrap())
+        });
+        assert_eq!(
+            response["receipt"], replay["receipt"],
+            "identical simultaneous submissions share one receipt"
+        );
+        assert!(
+            [&response, &replay]
+                .iter()
+                .any(|r| r["status"] == "accepted")
+        );
+        assert!(
+            [&response, &replay]
+                .iter()
+                .all(|r| r["status"] == "accepted" || r["status"] == "received")
+        );
         let receipt = response["receipt"]
             .as_str()
             .expect("explicit feedback receipt")
             .to_owned();
         assert!(saved_feedback(&f.world, &receipt));
-        assert!(wait(|| received_feedback(&mut owner, &lead, &input)));
+        scripted.start(&f.world, &mut owner, &lead);
+        f.stage(&lead, editions[edition]);
+        let revised = f.world.agent_client(&lead).ok(
+            "artifacts.publish",
+            scripted.params(KEY, editions[edition], &[ENTRY]),
+        )["receipt"]
+            .clone();
+        scripted.finish();
         assert!(wait(|| {
             owner
                 .request("agents.result", json!({"id":f.primary}))
@@ -520,8 +563,6 @@ fn delegated_publisher_can_receive_feedback_and_revise_the_same_link_twice() {
         }));
         assert!(!received_feedback(&mut owner, &f.primary, &input));
         feedback_receipts.push(receipt);
-
-        let revised = f.release(&lead, editions[edition]);
         assert_eq!(
             revised["url"], current["url"],
             "revision reuses the same link"
@@ -540,6 +581,55 @@ fn delegated_publisher_can_receive_feedback_and_revise_the_same_link_twice() {
 
     owner.ok("agents.stop", json!({"id":lead,"mode":"park"}));
     f.world.assert_script_exit(&lead, 1);
+}
+
+#[test]
+fn owner_revision_refuses_the_old_handler_even_when_the_same_artifact_is_current() {
+    let f = Fixture::new();
+    let lead = f.worker(PROJECT, Some(&f.primary));
+    let first = f.release(&lead, "Atlas review");
+    let mut tui_owner = review::owner_client(&f.world);
+    let target = review::revision_target(&mut tui_owner, &lead, KEY);
+    let mut owner = f.world.client();
+    let authority = owner.ok("project.authority", json!({"leadId":lead}));
+    assert_eq!(authority["authority"]["handler"], "director");
+    let take = owner.ok("project.takeQuiet", json!({"leadId":lead,"directorId":f.primary,
+        "expectedRevision":authority["authority"]["revision"],"operationId":"01M9TH7A28JVDZ30P89K9R8002","expectedOpenRequestId":null}));
+    assert_eq!(take["disposition"]["status"], "applied");
+    let after = owner.ok("project.authority", json!({"leadId":lead}));
+    assert_eq!(after["authority"]["handler"], "owner");
+    let current = review::revision_target(&mut tui_owner, &lead, KEY);
+    assert_ne!(current, target);
+    let stale_request = "Don't send from the old handler view.";
+    let stale_params = target.params(stale_request);
+    assert_eq!(
+        current.params(stale_request)["target"],
+        stale_params["target"],
+        "edition, scope and lineage did not drift"
+    );
+    f.assert_current(&first);
+    let error = tui_owner
+        .request("artifacts.requestRevision", stale_params)
+        .unwrap_err();
+    assert_eq!(error["noEffect"], "refused");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("project authority changed"),
+        "{error}"
+    );
+    assert!(!received_feedback(
+        &mut owner,
+        &lead,
+        &review::owner_input(KEY, 1, stale_request)
+    ));
+
+    let revised = f.revise(&lead, "Atlas dated");
+    assert_eq!(revised["url"], first["url"]);
+    f.assert_current(&revised);
+    assert_eq!(owner.ok("project.authority", json!({"leadId":lead})), after);
+    f.world.check_script_exit(PROJECT);
 }
 
 #[test]
@@ -743,6 +833,102 @@ fn project_unpublish_revokes_nested_artifact_and_saved_feedback_not_received_inp
 }
 
 #[test]
+fn general_revision_composer_cancels_then_requests_the_selected_edition_once() {
+    for (rows, cols) in [(24, 120), (28, 54), (22, 40)] {
+        let f = Fixture::new();
+        let first = f.release(&f.primary, "General review");
+        let peer = f.release(&f.peer, "Studio review");
+        let ids = [(f.primary.as_str(), PRIMARY), (f.peer.as_str(), PEER)];
+        let mut owner = review::owner_client(&f.world);
+        let request = "Add the date.";
+        let input = review::owner_input(KEY, 1, request);
+        let scripted = review::ScriptedRevision::expect(
+            &f.world,
+            "director",
+            &input,
+            "The date is now visible.",
+        );
+        let mut tui = f.tty(rows, cols);
+        draft(&mut tui, GENERAL_DRAFT);
+        open_shelf(&mut tui, Some("General"));
+        general_scope(&mut tui, &f.primary, PRIMARY, "General review");
+        assert!(
+            tui.shown("r Revise") || tui.shown("r Request revision"),
+            "{}",
+            tui.screen()
+        );
+        tui.key(b"r");
+        show(&mut tui, "Request revision");
+        show(&mut tui, "Edition: 1");
+        show(&mut tui, &format!("Creator ID: {}", f.primary));
+        tui.paste(b"Cancel this draft.");
+        show(&mut tui, "Cancel this draft.");
+        frame(
+            &tui,
+            &format!("{cols}×{rows} · revision target and cancel"),
+            &ids,
+        );
+        tui.key(ESC);
+        general_scope(&mut tui, &f.primary, PRIMARY, "General review");
+        f.assert_current(&first);
+
+        tui.key(b"r");
+        show(&mut tui, "Request revision");
+        show(&mut tui, "Edition: 1");
+        tui.paste(request.as_bytes());
+        show(&mut tui, request);
+        tui.key(REPEAT_ENTER);
+        show(&mut tui, "Edition: 1");
+        assert!(!received_feedback(&mut owner, &f.primary, &input));
+        tui.key(PRESS_ENTER);
+        show(&mut tui, "Revision request accepted");
+        general_scope(&mut tui, &f.primary, PRIMARY, "General review");
+        show(&mut tui, "Edition: 1");
+        frame(
+            &tui,
+            &format!("{cols}×{rows} · receipt does not replace the file"),
+            &ids,
+        );
+        f.assert_current(&first);
+        f.assert_current(&peer);
+        scripted.start(&f.world, &mut owner, &f.primary);
+        f.stage(&f.primary, "General dated");
+        let revised = f.world.agent_client(&f.primary).ok(
+            "artifacts.publish",
+            scripted.params(KEY, "General dated", &[ENTRY]),
+        );
+        assert_eq!(revised["receipt"]["url"], first["url"]);
+        scripted.finish();
+        owner.idle(&f.primary);
+        tui.key(b"\x12");
+        general_scope(&mut tui, &f.primary, PRIMARY, "General dated");
+        show(&mut tui, "Edition: 2");
+        frame(
+            &tui,
+            &format!("{cols}×{rows} · revised after explicit refresh"),
+            &ids,
+        );
+        f.assert_current(&peer);
+        tui.key(ESC);
+        chat(&mut tui, PRIMARY);
+        show(&mut tui, GENERAL_DRAFT);
+        assert!(tui.quit().success());
+        let transcript = owner.transcript(&f.primary);
+        let entries = transcript["entries"].as_array().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry["update"]["sessionUpdate"] == "user_message_chunk"
+                        && entry["update"]["content"]["text"] == input
+                })
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_edition() {
     for (rows, cols) in [(24, 120), (28, 54), (22, 40)] {
         let f = Fixture::new();
@@ -822,7 +1008,7 @@ fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_editio
         tui.key(REPEAT_ENTER);
         assert!(tui.shown(REVIEW), "repeat must not accept the review");
         f.assert_current(&initial);
-        let replacement = f.release(&f.primary, "General v2");
+        let replacement = f.revise(&f.primary, "General v2");
         assert!(
             replacement["url"] == initial["url"],
             "republish reuses the link"
@@ -843,7 +1029,7 @@ fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_editio
         scope(&mut tui, &f.primary, &[(PRIMARY, "General v2")]);
         // The stale result refreshes on its own. Publish again after that
         // refresh so the explicit key must perform a separate read.
-        let latest = f.release(&f.primary, "General v3");
+        let latest = f.revise(&f.primary, "General v3");
         tui.send(b"\x12"); // Ctrl+r: refresh; never a retry of the mutation.
         scope(&mut tui, &f.primary, &[(PRIMARY, "General v3")]);
 

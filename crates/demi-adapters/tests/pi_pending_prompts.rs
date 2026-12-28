@@ -1,7 +1,7 @@
 //! Literal journal sequences exercise the adapter without Pi or a provider.
 
 use demi_adapters::{
-    driver::{Driver, Output},
+    driver::{Driver, Output, ReviewWitness},
     pi::PiCodec,
 };
 use demi_protocol::{
@@ -55,8 +55,10 @@ fn user(c: &mut PiCodec, text: &str) -> Vec<Output> {
             return out;
         }
         assert!(
-            out.iter()
-                .all(|item| matches!(item, Output::Event(AgentEvent::Queue(_)))),
+            out.iter().all(|item| matches!(
+                item,
+                Output::Event(AgentEvent::Queue(_)) | Output::Review(ReviewWitness::Input(None))
+            )),
             "a start may correct a preview but cannot prove a complete user message: {out:?}"
         );
     }

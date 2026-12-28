@@ -10,7 +10,7 @@ use super::*;
 use crate::artifacts::Endpoint;
 use crate::artifacts::http::{DENY_POLICY, READS, read_request};
 use crate::artifacts::preview::{Prepared, prepare};
-use crate::artifacts::store::{Item, Store};
+use crate::artifacts::store::{Item, PublishIntent, Store};
 use tokio::sync::Semaphore;
 
 const ENTRY: &str = "pages/entry.html";
@@ -74,8 +74,20 @@ impl Fixture {
     }
 
     fn publish(&self, prepared: Prepared) -> Item {
+        let current = self
+            .store
+            .list_publications(Some(&self.creator))
+            .unwrap()
+            .pop()
+            .and_then(|(_, publication)| publication);
         self.store
-            .publish(&self.creator, "example", TITLE, prepared)
+            .publish(
+                &self.creator,
+                "example",
+                TITLE,
+                prepared,
+                current.map_or(PublishIntent::New, PublishIntent::Revise),
+            )
             .unwrap()
             .0
     }

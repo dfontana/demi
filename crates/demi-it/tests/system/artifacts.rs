@@ -10,6 +10,9 @@ use std::time::Duration;
 #[path = "../artifact-browser/mod.rs"]
 mod artifact_browser;
 
+mod policy;
+pub(crate) mod review;
+
 use serde_json::{Value, json};
 
 use crate::daemon::push_cases;
@@ -323,29 +326,32 @@ fn submitted_review_reaches_the_creator_once_as_a_follow_up() {
             "label":"Paragraph 1","quote":"Ship today.","source":"outline"}
     }]});
     let input = format!("Review comments for rollout, edition 1.\n{payload}");
-    let mut exchange = common::pi_text_exchange(&input, "Updated rollout.");
-    exchange["expect"]["streamingBehavior"] = json!("followUp");
-    world.expect_case("director", vec![exchange]);
+    let scripted =
+        review::ScriptedRevision::expect(&world, "director", &input, "Read the comments.");
     let submit = |batch: &Value, status| shelf.post_json(&endpoint, status, batch);
     let receipt: Value = serde_json::from_slice(&submit(&payload, 200)).unwrap();
     assert_eq!(receipt["status"], "accepted");
     assert!(receipt["receipt"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(common::wait(|| {
-        owner.transcript(&id)["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| {
-                entry["update"]["sessionUpdate"] == "agent_message_chunk"
-                    && entry["update"]["content"]["text"] == "Updated rollout."
-            })
-    }));
+    scripted.start(&world, &mut owner, &id);
     // The scripted peer has no second prompt. Retrying a lost response
     // must return the original receipt without starting another turn.
     let retry: Value = serde_json::from_slice(&submit(&payload, 200)).unwrap();
     assert_eq!(retry, receipt);
     fs::write(stage.join(KEY).join("notes.md"), "Revised.\n").unwrap();
-    publish(&world, &id, KEY, "Rollout draft", &["notes.md"]);
+    assert!(
+        world
+            .agent_client(&id)
+            .request(
+                "artifacts.publish",
+                scripted.params(KEY, "Rollout draft", &["notes.md"])
+            )
+            .is_err(),
+        "comments-only input never authorizes a changed publication, even inside a marked execution"
+    );
+    assert!(shelf.get(link, 200).contains("Ship today."));
+    scripted.finish();
+    owner.idle(&id);
+    review::request_and_revise(&world, &id, KEY, "Rollout draft", &["notes.md"]);
     let mut stale = payload;
     stale["notes"][0]["request"] = json!("Another change.");
     submit(&stale, 409);
@@ -488,7 +494,7 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     // Same logical key, different entry and explicit file set. The old CSS
     // remains in the stage but is no longer part of the served revision.
     fs::write(inputs.join("final.html"), "<h1>Reviewed rollout</h1>").unwrap();
-    let updated = publish(&world, &id, KEY, "Rollout reviewed", &["final.html"]);
+    let updated = review::request_and_revise(&world, &id, KEY, "Rollout reviewed", &["final.html"]);
     assert_eq!(updated["created"], false);
     assert_eq!(updated["receipt"]["url"], first["receipt"]["url"]);
     assert_eq!(updated["receipt"]["entry"], "final.html");
@@ -871,12 +877,45 @@ fn artifact_click_notices_follow_only_committed_bridge_publications_without_wait
         );
     }
 
-    // A replacement keeps the same receipt URL and sends exactly one notice.
+    // An unchanged call is a no-op, and an unrequested changed call is refused.
+    let duplicate = publish(
+        &world,
+        &id,
+        KEY,
+        "Private publication title",
+        &["index.html"],
+    );
+    assert_eq!(duplicate["unchanged"], true);
+    assert_eq!(duplicate["receipt"], first["receipt"]);
     fs::write(&stage_file, "<h1>private artifact marker two</h1>").unwrap();
+    let params = publication(KEY, "Private replacement title", &["index.html"]);
+    assert!(
+        world
+            .agent_client(&id)
+            .request("artifacts.publish", params)
+            .is_err()
+    );
+    quiet_artifact_pushes(&world, &ntfy);
+
+    // A requested replacement keeps the same URL and sends exactly one notice.
+    let mut revision_owner = review::owner_client(&world);
+    let target = review::revision_target(&mut revision_owner, &id, KEY);
+    let request = "Revise the synthetic review.";
+    let scripted = review::ScriptedRevision::expect(
+        &world,
+        "director",
+        &review::owner_input(KEY, 1, request),
+        "Revision ready.",
+    );
+    assert_eq!(
+        review::request_revision(&mut revision_owner, &target, request),
+        "accepted"
+    );
+    scripted.start(&world, &mut revision_owner, &id);
     let (result_rx, task) = publish_in_background(
         &world,
         &id,
-        publication(KEY, "Private replacement title", &["index.html"]),
+        scripted.params(KEY, "Private replacement title", &["index.html"]),
     );
     let replacement_post = ntfy.next_held();
     let replacement_url = replacement_post.values("Click").next().unwrap().to_owned();
@@ -905,6 +944,8 @@ fn artifact_click_notices_follow_only_committed_bridge_publications_without_wait
             .contains("private artifact marker two")
     );
     assert!(terminal.inserting(private_draft));
+    scripted.finish();
+    revision_owner.idle(&id);
     terminal.quit();
     world.stop_daemon();
 }

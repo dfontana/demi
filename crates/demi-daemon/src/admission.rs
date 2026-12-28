@@ -282,6 +282,23 @@ impl Daemon {
         intent: &mut LaunchIntent,
         merge_held: bool,
     ) -> Result<bool> {
+        self.submit_inner(id, repo, intent, merge_held, true)
+    }
+
+    /// A revision must reach a live writer with its private correlation
+    /// intact. Never queue a bare prompt or a grant for a future launch.
+    pub(crate) fn reserve_review(&self, id: &AgentId, repo: Option<&Path>) -> Result<bool> {
+        self.submit_inner(id, repo, &mut LaunchIntent::default(), false, false)
+    }
+
+    fn submit_inner(
+        &self,
+        id: &AgentId,
+        repo: Option<&Path>,
+        intent: &mut LaunchIntent,
+        merge_held: bool,
+        allow_queue: bool,
+    ) -> Result<bool> {
         let _gate = self.admission.lock().unwrap();
         self.require_open()?;
         if self.writer_busy(id)? {
@@ -304,6 +321,9 @@ impl Daemon {
         }
         let admitted = self.is_primary_director(id)?
             || (self.reg.queue()?.is_empty() && self.capacity(repo)?);
+        if !admitted && !allow_queue {
+            return Ok(false);
+        }
         self.reg
             .schedule(id, repo, (!admitted).then_some(&*intent), merge_held)?;
         self.publish_row(id);
@@ -477,6 +497,28 @@ mod tests {
             d.reg.set_status(&worker.id, status).unwrap();
             assert_eq!(d.capacity(None).unwrap(), capacity_available, "{status:?}");
         }
+    }
+
+    #[test]
+    fn revision_cannot_queue_bare_input_for_a_future_writer() {
+        let (_tmp, mut d) = scratch_daemon();
+        Arc::get_mut(&mut d).unwrap().cfg.limits =
+            Arc::new(crate::config::LiveLimits::fixed(crate::config::Limits {
+                max_running: std::num::NonZeroU32::new(1).unwrap(),
+                ..crate::config::Limits::default()
+            }));
+        let mut active = record("busy".into());
+        active.lifecycle = Lifecycle::Starting;
+        d.reg.insert_agent(&active).unwrap();
+        let publisher = record("parked".into());
+        d.reg.insert_agent(&publisher).unwrap();
+        assert!(!d.reserve_review(&publisher.id, None).unwrap());
+        assert!(d.reg.queue().unwrap().is_empty());
+        assert!(d.reg.held_prompts(&publisher.id).unwrap().is_empty());
+        assert_eq!(
+            d.reg.require_agent(&publisher.id).unwrap().lifecycle,
+            publisher.lifecycle
+        );
     }
 
     #[test]

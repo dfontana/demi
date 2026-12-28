@@ -23,6 +23,9 @@ const CORRECTION: &str = "Restate your final answer now, without doing more work
 
 fn out(c: &mut PiCodec, r: Value) -> Vec<Decoded> {
     c.decode(r.to_string().as_bytes(), Timestamp(2))
+        .into_iter()
+        .filter(|out| !matches!(out, Decoded::Review(_)))
+        .collect()
 }
 
 fn set_status(key: &str, body: Value) -> Value {

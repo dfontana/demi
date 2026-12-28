@@ -524,6 +524,7 @@ mod tests {
                     warnings: vec![],
                     review: None,
                 },
+                crate::artifacts::store::PublishIntent::New,
             )
             .unwrap();
         let catalog = format!("/i/{}/", store.catalog_key());

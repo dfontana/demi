@@ -5833,6 +5833,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "execution": {
+          "description": "Private bridge invocation correlation, never proof by itself.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
@@ -5850,6 +5857,10 @@
           "$ref": "#/$defs/ArtifactReceipt"
         },
         "created": {
+          "type": "boolean"
+        },
+        "unchanged": {
+          "description": "True only for a retry of the exact current publication.",
           "type": "boolean"
         },
         "warnings": {

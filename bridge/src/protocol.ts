@@ -2346,11 +2346,15 @@ export interface ArtifactPublishParams {
   title: string;
   entry: string;
   files: string[];
+  /** Private bridge invocation correlation, never proof by itself. */
+  execution?: string | null;
 }
 
 export interface ArtifactPublishResult {
   receipt: ArtifactReceipt;
   created: boolean;
+  /** True only for a retry of the exact current publication. */
+  unchanged?: boolean;
   warnings: string[];
 }
 

@@ -4,7 +4,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import type { AgentSession, ExtensionAPI, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ExtensionContext, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext } from "@earendil-works/pi-ai";
 import { method, PROTOCOL_VERSION, SEND_BLOCKED_BY_COMPACTION, type PriorSessions, type ReportCheck, type WaitResult } from "../src/protocol.ts";
 
@@ -28,7 +28,8 @@ export class JourneyPeer {
   private readonly sockets = new Set<Socket>();
   private readonly bridges = new Set<Socket>();
   private readonly workers = new Map<string, Record<string, unknown>>();
-  private readonly artifactKeys = new Set<string>();
+  private readonly artifactPublications = new Map<string, string>();
+  onArtifactPublish?: () => void;
   private readonly server: Server;
   private readonly refusedAcks = new Set<string>();
   private nextWorkerRowOverrides: Record<string, unknown> | undefined;
@@ -172,13 +173,16 @@ export class JourneyPeer {
         return;
       }
       case "artifacts.publish": {
-        const key = String(params.key), created = !this.artifactKeys.has(key);
-        this.artifactKeys.add(key);
+        const key = String(params.key), publication = JSON.stringify([params.title, params.entry, params.files]);
+        const previous = this.artifactPublications.get(key), created = previous === undefined;
+        const unchanged = !created && previous === publication;
+        if (!unchanged) this.artifactPublications.set(key, publication);
+        this.onArtifactPublish?.();
         this.reply(socket, request, {
           receipt: {
             creator: "pi-journey-worker", key: params.key, title: params.title, entry: params.entry,
             updated_at_ms: 1, url: "http://127.0.0.1:4873/r/fixture/",
-          }, created, warnings: [],
+          }, created, ...(unchanged ? { unchanged: true } : {}), warnings: [],
         });
         return;
       }
@@ -274,9 +278,9 @@ export interface PiJourneyHarness {
 
 export async function createPiJourneyHarness(
   role: "director" | "worker" = "director",
-  { setStatus, artifactStage = false, version = PI_VERSION, launch, extend }: {
+  { setStatus, artifactStage = false, version = PI_VERSION, launch, extend, mode = "rpc" }: {
     extend?: (pi: ExtensionAPI) => void;
-    setStatus?: ExtensionUIContext["setStatus"]; artifactStage?: boolean; version?: string; launch?: number;
+    setStatus?: ExtensionUIContext["setStatus"]; artifactStage?: boolean; version?: string; launch?: number; mode?: ExtensionContext["mode"];
   } = {},
 ): Promise<PiJourneyHarness> {
   const root = await mkdtemp(join(tmpdir(), "demi-pi-journey-"));
@@ -330,7 +334,7 @@ export async function createPiJourneyHarness(
       tools: [...BRIDGE_TOOLS.filter((name) => (name !== "director_create" && name !== "prior_sessions") || role === "director"),
         ...(artifactStage ? ["artifact_publish"] : [])] })).session;
     const extensionErrors: ExtensionError[] = [];
-    await session.bindExtensions({ mode: "rpc", onError(error) { extensionErrors.push(error); },
+    await session.bindExtensions({ mode, onError(error) { extensionErrors.push(error); },
       ...(setStatus ? { uiContext: { setStatus } as ExtensionUIContext } : {}),
     });
     await waitFor(() => peer.bridgeHellos.length === 1, "installed bridge did not start");

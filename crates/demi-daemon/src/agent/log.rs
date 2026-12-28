@@ -290,6 +290,9 @@ impl Actor {
             let Decoded::Events(events) = record::decode(codec.as_mut(), record) else {
                 unreachable!("only input is reduced before writing stdin");
             };
+            if codec.take_review_boundary() {
+                self.end_review();
+            }
             // The reducer reflects the journaled input intent at its exact
             // cursor. The registry keeps the claimed answer in Answering
             // until the correlated write actually completes.
@@ -341,7 +344,12 @@ impl Actor {
             }
         };
         let events = match record::decode(codec.as_mut(), &r) {
-            Decoded::Events(events) => Display::events(events),
+            Decoded::Events(events) => {
+                if codec.take_review_boundary() {
+                    self.end_review();
+                }
+                Display::events(events)
+            }
             Decoded::Stdout(decoded) => {
                 let generation = codec.run_generation();
                 if Some(generation) != previous_run {
@@ -391,6 +399,13 @@ impl Actor {
                             unreachable!("display output was already observed")
                         }
                         Output::Probed => self.checking_idle = false,
+                        Output::Review(witness) => {
+                            self.d.artifacts.observe_review(
+                                &self.id,
+                                &mut self.receipts.reviews,
+                                witness,
+                            );
+                        }
                         Output::TurnEnded => {
                             if let Some(late) = &mut self.fresh_drain {
                                 *late = true;
@@ -405,6 +420,10 @@ impl Actor {
                         o @ (Output::Accepted { .. } | Output::Control { .. }) => receipts.push(o),
                         Output::TopicReply(witness) => topic_reply = Some(witness),
                         Output::Settled(mut settlement) => {
+                            self.end_review();
+                            self.receipts
+                                .reviews
+                                .retain(|id, _| self.pending_prompts.contains(id));
                             // An outcome is optional metadata. Losing its witness must
                             // never suppress the underlying result or its delivery.
                             settlement.report =
@@ -557,6 +576,9 @@ impl Actor {
         }
         for receipt in receipts {
             if let Output::Accepted { id, result } = receipt {
+                if result.is_err() {
+                    self.receipts.reviews.remove(&id);
+                }
                 if let Some(reply) = self.receipts.delivery.remove(&id) {
                     let _ = reply.send(result);
                 }
@@ -720,6 +742,7 @@ impl Actor {
         if self.d.reg.end_live_process(&self.id) {
             self.d.publish_row(&self.id);
         }
+        self.end_review();
         self.receipts.release_on_exit();
         if let Some(mut codec) = self.codec.take() {
             let at = self.last_at.unwrap_or_else(now);

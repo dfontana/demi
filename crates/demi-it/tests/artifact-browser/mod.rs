@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::json;
 
-use super::{Shelf, World, fs, launch, list, publish, record_stage_on_launch};
+use super::{Shelf, World, fs, launch, list, publish, record_stage_on_launch, review};
 use crate::common::{self, Client};
 
 const KEY: &str = "browser-journey";
@@ -167,7 +167,7 @@ pub(super) fn journey() {
         None,
     );
     fixture(&inputs, true);
-    let second = publish(&world, &id, KEY, "Deployment review, revised", FILES);
+    let second = review::request_and_revise(&world, &id, KEY, "Deployment review, revised", FILES);
     assert_eq!(second["created"], false);
     assert_eq!(second["receipt"]["url"], url);
     run_browser(
@@ -357,9 +357,18 @@ pub(super) fn reload_journey() {
         let mut gate = child.stdin.take().unwrap();
         if ready {
             fs::write(&staged, reload_fixture(markdown, true)).unwrap();
-            let second = publish(&world, &id, phase, "Reload review, revised", &[entry]);
+            owner.ok("agents.resume", json!({"id":id}));
+            owner.idle(&id);
+            let second =
+                review::request_and_revise(&world, &id, phase, "Reload review, revised", &[entry]);
             assert_eq!(second["created"], false);
             assert_eq!(second["receipt"]["url"], url);
+            owner.ok("agents.stop", json!({"id":id,"mode":"park"}));
+            world.assert_script_exit(&id, 2);
+            // A parked writer is eligible to wake for new input; make it
+            // explicitly stopped so the post-reload comments remain held.
+            owner.ok("agents.stop", json!({"id":id,"mode":"kill"}));
+            owner.until(&id, "stopped", |row| row["lifecycle"]["state"] == "stopped");
             let _ = gate.write_all(b"reload\n");
         }
         drop(gate);
@@ -371,8 +380,7 @@ pub(super) fn reload_journey() {
             String::from_utf8_lossy(&out.stderr)
         );
         print!("{line}");
-        assert_eq!(world.row(phase)["lifecycle"]["state"], "stopped");
-        assert!(!world.agent_dir(&id).join("events.2.log").exists());
+        assert!(!world.agent_dir(&id).join("events.3.log").exists());
     }
     world.stop_daemon();
 }
@@ -440,7 +448,7 @@ pub(super) fn feedback_journey() {
         },
         "request":FEEDBACK_REQUEST
     }]});
-    let input = format!("Review comments for {FEEDBACK_KEY}, edition 1.\n{payload}");
+    let input = review::browser_input(FEEDBACK_KEY, 1, &payload);
 
     owner.ok("agents.stop", json!({"id":lead,"mode":"kill"}));
     owner.until(&lead, "stopped", |row| {
@@ -462,9 +470,8 @@ pub(super) fn feedback_journey() {
     assert!(!received_feedback(&mut owner, &lead, &input));
     assert!(!received_feedback(&mut owner, &director, &input));
 
-    let mut exchange = common::pi_text_exchange(&input, "Synthetic feedback received.");
-    exchange["expect"]["streamingBehavior"] = json!("followUp");
-    world.expect_case("worker", vec![exchange]);
+    let scripted =
+        review::ScriptedRevision::expect(&world, "worker", &input, "Synthetic feedback received.");
     // Normal project result delivery is not a copy of the review prompt.
     let result = format!(
         "<agent-result id=\"{lead}\" name=\"{lead_name}\" turn=\"1\" status=\"done\">\nSynthetic feedback received.\n</agent-result>"
@@ -483,9 +490,24 @@ pub(super) fn feedback_journey() {
         &adapter_port,
         Some(&lead),
     );
-    assert!(common::wait(|| received_feedback(
-        &mut owner, &lead, &input
-    )));
+    scripted.start(&world, &mut owner, &lead);
+    fs::write(inputs.join(FEEDBACK_ENTRY), "Ship after Ada approves.\n").unwrap();
+    let revised = world.agent_client(&lead).ok(
+        "artifacts.publish",
+        scripted.params(
+            FEEDBACK_KEY,
+            "Browser feedback review, revised",
+            &[FEEDBACK_ENTRY],
+        ),
+    );
+    assert_eq!(revised["receipt"]["url"], url);
+    assert!(
+        shelf
+            .get(shelf.path(url), 200)
+            .contains("Ship after Ada approves.")
+    );
+    scripted.finish();
+    owner.idle(&lead);
     assert!(!received_feedback(&mut owner, &director, &input));
     assert_eq!(
         owner.ok("project.authority", json!({"leadId":lead})),

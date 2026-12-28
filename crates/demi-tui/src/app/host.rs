@@ -1,6 +1,7 @@
 use demi_protocol::agent::{AgentRow, Lifecycle};
 use demi_protocol::artifact::{
-    ArtifactListResult, ArtifactUnpublishParams, ArtifactUnpublishResult,
+    ArtifactListResult, ArtifactRevisionParams, ArtifactRevisionResult, ArtifactUnpublishParams,
+    ArtifactUnpublishResult,
 };
 use demi_protocol::attachment::{
     AttachmentBatch, AttachmentBeginParams, AttachmentDraft, AttachmentRef, AttachmentSendParams,
@@ -58,6 +59,7 @@ pub struct Snapshot {
     pub project_launch_options_available: bool,
     pub project_repository_available: bool,
     pub director_fresh_available: bool,
+    pub artifact_revision_available: bool,
     pub attachment_generation: Option<String>,
     pub project_attachments: bool,
 }
@@ -256,6 +258,14 @@ pub trait Host {
     ) -> OperationResult<ArtifactUnpublishResult> {
         Err(OperationError::NotAttempted(
             "Guarded Unpublish unavailable".into(),
+        ))
+    }
+    fn artifact_request_revision(
+        &mut self,
+        _: ArtifactRevisionParams,
+    ) -> OperationResult<ArtifactRevisionResult> {
+        Err(OperationError::NotAttempted(
+            "Revision requests unavailable".into(),
         ))
     }
     /// Fetch one bounded board view on demand; boards are never pushed.

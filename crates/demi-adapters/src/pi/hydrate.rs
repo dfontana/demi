@@ -248,14 +248,18 @@ mod tests {
                     ..
                 })
             ));
+            assert_eq!(
+                decoded[1],
+                Decoded::Review(crate::driver::ReviewWitness::Boundary)
+            );
             if record["type"] == "extension_ui_request" {
                 assert!(
-                    matches!(&decoded[1], Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(n))) if n.title == "after expiry")
+                    matches!(&decoded[2], Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(n))) if n.title == "after expiry")
                 );
             } else {
-                assert_eq!(decoded[1], Decoded::Event(AgentEvent::Raw(record)));
+                assert_eq!(decoded[2], Decoded::Event(AgentEvent::Raw(record)));
             }
-            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded.len(), 3);
             assert_eq!(values.next_deadline(), None);
             assert!(values.expire(Timestamp(12)).is_empty());
         }
@@ -272,7 +276,11 @@ mod tests {
                 Timestamp(1),
             );
             let decoded = codec.decode(line, Timestamp(11));
-            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded.len(), 3);
+            assert_eq!(
+                decoded[1],
+                Decoded::Review(crate::driver::ReviewWitness::Boundary)
+            );
             assert!(matches!(
                 &decoded[0],
                 Decoded::Event(AgentEvent::InteractionClose {
@@ -281,7 +289,7 @@ mod tests {
                 })
             ));
             assert_eq!(
-                decoded[1],
+                decoded[2],
                 Decoded::Event(AgentEvent::Raw(json!(String::from_utf8_lossy(line))))
             );
             assert_eq!(codec.next_deadline(), None);

@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use super::harness::PiSessionStats;
 use super::{RECORD_CAP_LABEL, wire};
 use crate::command::{HarnessCommand, SendMode};
+use crate::driver::ReviewWitness;
 use crate::tools::{Class, classify_pi, describe_pi, pi_dispatch_result_title};
 use serde::Deserialize;
 
@@ -39,6 +40,7 @@ mod project_reply;
 mod project_report;
 mod project_result;
 mod project_wait;
+mod review;
 use pending::PendingPrompts;
 use project_reply::{ProjectReply, ReplySource};
 use project_report::ProjectReport;
@@ -62,6 +64,7 @@ pub enum Decoded {
     Response(PiResponse),
     Settled(crate::driver::Settlement),
     TopicReply(crate::driver::TopicReplyWitness),
+    Review(ReviewWitness),
     /// A submitted prompt reached the session as a user message (a queued
     /// follow-up is consumed only here, not at its `queued` response).
     Consumed(String),
@@ -224,6 +227,7 @@ pub struct PiCodec {
     project_report: Option<ProjectReport>,
     project_witness: ProjectWitness,
     wait_sources: WaitSources,
+    review: review::Review,
     /// State requests written after all prompt receipts and the last run edge.
     idle_checks: HashSet<String>,
     idle_confirmed: bool,
@@ -330,6 +334,7 @@ impl PiCodec {
             project_report: None,
             project_witness: ProjectWitness::default(),
             wait_sources: WaitSources::default(),
+            review: review::Review::default(),
             idle_checks: HashSet::new(),
             idle_confirmed: false,
             pending_errors: Vec::new(),
@@ -406,6 +411,9 @@ impl PiCodec {
             .filter(|(_, d)| d.deadline.is_some_and(|t| t <= now))
             .map(|(id, _)| id.clone())
             .collect();
+        if !due.is_empty() {
+            self.invalidate_review_input();
+        }
         for native in due {
             // Pi times out silently; no correlated response proves how the
             // dialog ended or whether a late answer reached the tool.
@@ -442,6 +450,7 @@ impl PiCodec {
     /// Closes everything still open when the harness process is gone: tool
     /// calls fail and dialogs expire.
     pub fn finish(&mut self) -> Vec<AgentEvent> {
+        self.invalidate_review_input();
         let mut out = Vec::new();
         self.close_tools(&mut out);
         for native in std::mem::take(&mut self.dialogs).into_keys() {
@@ -476,10 +485,16 @@ impl PiCodec {
     /// The skipped record could also have been a competing prompt or witness.
     pub fn history_gap(&mut self) {
         self.history_incomplete = true;
+        self.invalidate_review_input();
         self.pending_prompts.fence();
         self.message = None;
         self.final_message_id = None;
         self.fence_project_context();
+    }
+
+    fn invalidate_review_input(&mut self) {
+        self.pending_prompts.invalidate_review();
+        self.review.invalidate_input();
     }
 
     fn fence_project_context(&mut self) {
@@ -501,9 +516,11 @@ impl PiCodec {
     pub(super) fn decode_value(&mut self, rec: Value, at: Timestamp) -> Vec<Decoded> {
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
+        self.review.flush_boundary(&mut out);
         if rec["type"].is_string() {
             self.record(&rec, at, &mut out);
         } else {
+            self.review.agent_edge(false, &mut out);
             self.pending_prompts.fence();
             self.fence_project_context();
             out.push(Decoded::Event(AgentEvent::Raw(rec)));
@@ -519,6 +536,8 @@ impl PiCodec {
         self.fence_project_context();
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
+        self.pending_prompts.invalidate_review();
+        self.review.agent_edge(false, &mut out);
         if !head.starts_with(br#"{"type":"agent_end""#) {
             self.pending_prompts.fence();
             let head = String::from_utf8_lossy(&head[..head.len().min(200)]);
@@ -540,10 +559,14 @@ impl PiCodec {
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
         let Ok(r) = serde_json::from_slice::<Value>(line) else {
+            self.invalidate_review_input();
             self.pending_prompts.fence();
             self.fence_project_context();
             return events_only(out);
         };
+        if !review::safe_input(&r) {
+            self.invalidate_review_input();
+        }
         if r["type"] == wire::GET_ENTRIES {
             self.hydrating = Some(r["since"].as_str().map(str::to_owned));
         }
@@ -666,6 +689,9 @@ impl PiCodec {
     }
 
     fn record(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
+        if self.review.marker(r, out) {
+            return;
+        }
         if self
             .project_witness
             .marker(r, &mut self.project_prompt, &mut self.project_reply)
@@ -738,6 +764,7 @@ impl PiCodec {
         let s = |k: &str| r[k].as_str();
         match s("type").unwrap_or_default() {
             "agent_start" => {
+                self.review.agent_edge(true, out);
                 self.wait_sources.clear();
                 self.open_run();
                 self.idle_confirmed = false;
@@ -753,7 +780,16 @@ impl PiCodec {
                 self.starting = false;
                 self.set_status(out, RunStatus::Thinking, None);
             }
-            "agent_settled" => self.agent_settled(r, at, out),
+            "agent_end" => {
+                if r["willRetry"] == true {
+                    self.pending_prompts.invalidate_review();
+                }
+                self.review.agent_edge(false, out);
+            }
+            "agent_settled" => {
+                self.review.agent_edge(false, out);
+                self.agent_settled(r, at, out);
+            }
             "message_start" => self.message_start(&r["message"], out),
             "message_end" => self.message_end(&r["message"], project_opening, out),
             "message_update" => self.message_update(&r["assistantMessageEvent"], out),
@@ -761,6 +797,8 @@ impl PiCodec {
             "tool_execution_update" => self.tool_update(r, out),
             "tool_execution_end" => self.tool_end(r, wait_source, out),
             "compaction_start" => {
+                self.pending_prompts.invalidate_review();
+                self.review.boundary(out);
                 self.compacting = true;
                 self.idle_confirmed = false;
                 self.compactions += 1;
@@ -774,14 +812,22 @@ impl PiCodec {
                 );
                 self.set_status(out, RunStatus::Compacting, s("reason").map(str::to_owned));
             }
-            "compaction_end" => self.compaction_end(r, out),
+            "compaction_end" => {
+                self.pending_prompts.invalidate_review();
+                self.review.boundary(out);
+                self.compaction_end(r, out);
+            }
             "auto_retry_start" => {
+                self.pending_prompts.invalidate_review();
+                self.review.boundary(out);
                 // The failed attempt is being retried, so it isn't the outcome.
                 self.pending_errors.clear();
                 let detail = s("errorMessage").map(str::to_owned);
                 self.set_status(out, RunStatus::Retrying, detail);
             }
             "auto_retry_end" => {
+                self.pending_prompts.invalidate_review();
+                self.review.boundary(out);
                 if r["success"].as_bool() == Some(true) {
                     self.set_status(out, RunStatus::Thinking, None);
                 } else {
@@ -794,6 +840,8 @@ impl PiCodec {
                 }
             }
             "extension_error" => {
+                self.pending_prompts.invalidate_review();
+                self.review.boundary(out);
                 let title = format!("extension error in {}", s("event").unwrap_or("?"));
                 let desc = format!(
                     "{}: {}",
@@ -821,21 +869,40 @@ impl PiCodec {
             }
             // The whole current queue, shown above the input. Texts Demi
             // queued carry their origin so its own pushes are labelled.
-            "queue_update" => Self::event(out, AgentEvent::Queue(self.pending_prompts.snapshot(r))),
+            "queue_update" => {
+                let (queue, malformed) = self.pending_prompts.snapshot(r);
+                if malformed {
+                    self.review.boundary(out);
+                }
+                Self::event(out, AgentEvent::Queue(queue));
+            }
             // Known records with nothing to show: run/turn edges, config changes.
             "turn_end" => {
+                self.review.turn_edge(out);
                 self.pending_prompts.turn_end();
                 out.push(Decoded::TurnEnded);
             }
-            "turn_start"
-            | "agent_end"
-            | "thinking_level_changed"
-            | "entry_appended"
+            "turn_start" => self.review.turn_edge(out),
+            "entry_appended" => {
+                // Pi 1.10 also commits model context from boundary drafts
+                // without emitting message or compaction stream edges.
+                if !project_report::non_context_entry(r) {
+                    if r["entry"]["type"] != "custom_message" {
+                        self.pending_prompts.invalidate_review();
+                    }
+                    self.review.boundary(out);
+                }
+            }
+            "thinking_level_changed"
             | "bash_execution_update"
             | "summarization_retry_scheduled"
             | "summarization_retry_attempt_start"
             | "summarization_retry_finished" => {}
-            _ => Self::event(out, AgentEvent::Raw(r.clone())),
+            _ => {
+                self.pending_prompts.invalidate_review();
+                self.review.boundary(out);
+                Self::event(out, AgentEvent::Raw(r.clone()));
+            }
         }
         // Append after legacy settlement output, preserving those events'
         // journal cursor indices when replaying across an upgrade.
@@ -864,7 +931,7 @@ impl PiCodec {
         self.running = false;
         self.starting = false;
         self.idle_checks.clear();
-        self.pending_prompts.settled();
+        self.pending_prompts.settled(r["aborted"] == false);
         // Settlements have no prompt id: another prompt can still be
         // awaiting input/auth preflight, outside this settled run.
         let aborted = r["aborted"].as_bool().unwrap_or(false);
@@ -944,6 +1011,7 @@ impl PiCodec {
                 && r["data"]["isCompacting"] != true
                 && r["data"]["pendingMessageCount"].as_u64().unwrap_or(0) == 0;
             if self.idle_confirmed {
+                self.review.agent_edge(false, out);
                 self.running = false;
                 self.starting = false;
                 if r["data"]["pendingMessageCount"].as_u64() == Some(0) {
@@ -951,16 +1019,22 @@ impl PiCodec {
                 }
             }
         }
-        if r["command"] == wire::PROMPT && self.pending_prompts.receipt(r, out) {
-            // Both acceptance (started/queued/handled) and rejection
-            // resolve preflight. Neither proves the whole session idle.
-            self.idle_confirmed = false;
-            self.idle_checks.clear();
-            // `started` means the run exists: report it now rather than at
-            // `agent_start`, which follows once Pi's request is under way.
-            if r["success"] == true && r["data"]["disposition"] == "started" && !self.running {
-                self.starting = true;
-                self.open_run();
+        if r["command"] == wire::PROMPT {
+            let opening_in_progress = self.pending_prompts.opening_user_for(r["id"].as_str());
+            let known = self.pending_prompts.receipt(r, out);
+            self.review
+                .prompt_response(r, known, opening_in_progress, out);
+            if known {
+                // Both acceptance (started/queued/handled) and rejection
+                // resolve preflight. Neither proves the whole session idle.
+                self.idle_confirmed = false;
+                self.idle_checks.clear();
+                // `started` means the run exists: report it now rather than at
+                // `agent_start`, which follows once Pi's request is under way.
+                if r["success"] == true && r["data"]["disposition"] == "started" && !self.running {
+                    self.starting = true;
+                    self.open_run();
+                }
             }
         }
         if r["command"] == wire::CLEAR_QUEUE {
@@ -977,8 +1051,12 @@ impl PiCodec {
 
     fn message_start(&mut self, m: &Value, out: &mut Vec<Decoded>) {
         if m["role"] == "user" {
+            self.review.user_start(m, out);
             self.pending_prompts.user_start(text_of(&m["content"]), out);
         } else {
+            if !matches!(m["role"].as_str(), Some("assistant" | "toolResult")) {
+                self.review.boundary(out);
+            }
             self.pending_prompts.run_edge();
         }
         if m["role"] == "assistant" {
@@ -1002,11 +1080,11 @@ impl PiCodec {
                 let id = self.next_message_id('u');
                 let text = text_of(&m["content"]);
                 let start = out.len();
-                let (origin, attachment_prompt_excerpt) = self
-                    .pending_prompts
-                    .user_end(&text, out)
-                    .unwrap_or_default();
+                let finalized = self.review.finalized_user(m);
+                let user = self.pending_prompts.user_end(&text, finalized, out);
                 ProjectReport::user_end(&mut self.project_report, m, &out[start..]);
+                self.review.user_end(user.review, out);
+                let (origin, attachment_prompt_excerpt) = user.attribution.unwrap_or_default();
                 let (project_result, topic_origin, notice) = project_opening
                     .map(|opening| {
                         let sources = (
@@ -1072,6 +1150,10 @@ impl PiCodec {
                         total.cost_usd = Some(total.cost_usd.unwrap_or(0.0) + cost);
                     }
                 }
+                if matches!(m["stopReason"].as_str(), Some("error" | "aborted")) {
+                    self.review.boundary(out);
+                    self.pending_prompts.invalidate_review();
+                }
                 if m["stopReason"] == "error" {
                     let error = m["errorMessage"]
                         .as_str()
@@ -1081,9 +1163,10 @@ impl PiCodec {
                 }
                 self.final_message_id = self.message.take().filter(|_| !self.history_incomplete);
             }
-            // The session's system prompt, tool results (covered by tool
-            // events) and extension messages are not transcript text.
-            _ => {}
+            Some("toolResult") => {}
+            // The session's system prompt and extension messages are not
+            // transcript text, but they are still competing model context.
+            _ => self.review.boundary(out),
         }
     }
 

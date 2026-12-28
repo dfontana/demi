@@ -707,7 +707,7 @@ async function exercise(cdp) {
     await click('Comments');
     await notes(requests.slice(0, 1));
     assert.deepEqual(feedbackRequests, []);
-    await click('Send to creating agent');
+    await click('Send comments only');
     await waitText('Delivery held. Check Demi before retrying.');
     assert.deepEqual(feedbackRequests, [post(1)]);
     assert.deepEqual(JSON.parse(feedbackBodies[0]), { notes: [wire(1, anchor('1', firstNodes, 1, heldQuote))] });
@@ -739,12 +739,12 @@ async function exercise(cdp) {
     assert.equal(await metaEdition(), '1', 'the open document must not silently switch editions');
     const expectedPosts = [post(1)];
     if (phase === 'reload-html') {
-      // Discover the replacement by trying Send from the old edition.
+      // Discover the replacement by trying a revision request from the old edition.
       await click('Comments');
       await notes(requests);
-      await click('Send to creating agent');
+      await click('Request revision');
       await waitText('Save or copy drafts before reloading.');
-      assert(!await shell(`Boolean(${control('Send to creating agent')})`));
+      assert(!await shell(`Boolean(${control('Request revision')})`));
       assert.deepEqual(await snapshot(), before, 'refused send must release only its own pending intent');
       expectedPosts.push(post(1));
       assert.deepEqual(feedbackRequests, expectedPosts);
@@ -781,7 +781,7 @@ async function exercise(cdp) {
     await notes(requests);
     await waitText('Cannot retry #1.');
     if (phase === 'reload-md') await waitText('Reattached 2 unsent comments to unchanged targets.');
-    await waitText('Send #2, #3 as external feedback');
+    await waitText('For #2, #3: Request revision');
     assert(!await shell(`Boolean(${control('Retry delivery')})`));
     assert(!await shell(`Boolean(${control('Reattach #1…')})`), 'held note cannot be reassigned');
     for (const number of [1, 4, 5]) {
@@ -822,8 +822,8 @@ async function exercise(cdp) {
     await click('Comments');
     assert.deepEqual(feedbackRequests, expectedPosts, 'republish, reload and reveal do not submit or retry');
     assert.deepEqual(requestProblems, []);
-    await click('Send to creating agent');
-    await waitText('Delivery held for #2, #3.');
+    await click('Send comments only');
+    await waitText('Delivery held for comments (#2, #3).');
     assert.deepEqual(feedbackRequests, [...expectedPosts, post(2)]);
     assert.deepEqual(JSON.parse(feedbackBodies.at(-1)), { notes: [wire(2, currentSelection), wire(3, currentBlock)] });
     assert.deepEqual(requestProblems, []);
@@ -933,10 +933,10 @@ async function exercise(cdp) {
       await closed();
       await click('Comments');
       await notes([comment]);
-      await until('explicit Send to creating agent action', () => shell(`Boolean(${control('Send to creating agent')})`));
+      await until('explicit revision action and comments-only alternative', () => shell(`Boolean(${control('Request revision')} && ${control('Send comments only')})`));
       const description = await shell(`document.querySelector(${JSON.stringify(popover)})?.innerText`);
-      assert(description.includes(`as external feedback to the creating agent (${expectedCreator})`), description);
-      await click('Send to creating agent');
+      assert(description.includes(`Request revision lets the creating agent (${expectedCreator}) publish a changed edition`), description);
+      await click('Request revision');
       await waitText('Delivery held. Check Demi before retrying.');
       await until('held feedback offers Retry delivery', () => shell(`Boolean(${control('Retry delivery')})`));
       const records = await readNotebook();
@@ -949,6 +949,8 @@ async function exercise(cdp) {
       assert.equal(records[0].notes[0].submitted.status, 'held');
       assert.equal(records[0].notes[0].submitted.attempt, undefined);
       assert.equal(records[0].notes[0].batchSize, 1);
+      assert.equal(records[0].notes[0].revisionRequested, true);
+      assert.equal(JSON.parse(feedbackBodies[0]).revision, true);
       assert.equal(records[0].lastSubmission.status, 'held');
       assert.equal(records[0].lastSubmission.receipt, records[0].notes[0].submitted.receipt);
       assert.deepEqual(feedbackRequests, [`${read.origin}${feedbackRoute}`]);
@@ -979,7 +981,8 @@ async function exercise(cdp) {
     assert.deepEqual(feedbackRequests, [`${read.origin}${feedbackRoute}`]);
     assert.deepEqual(requestProblems, [], 'only the known fixture retry POST is permitted');
     assert.equal(await shell(`Boolean(${control('Retry delivery')})`), false);
-    assert.equal(await shell(`Boolean(${control('Send to creating agent')})`), false);
+    assert.equal(JSON.parse(feedbackBodies[0]).revision, true, 'explicit revision intent survives Retry');
+    assert.equal(await shell(`Boolean(${control('Request revision')} || ${control('Send comments only')})`), false);
     console.log('feedback-retry: same browser-local held receipt retried after resume; accepted once; exact receipt retained; no other transport');
     return;
   }
@@ -1121,8 +1124,8 @@ async function exercise(cdp) {
     await click('Comments');
     await notes([draft, figureComment]);
     assert.deepEqual(await shell(`[...document.querySelectorAll('#demi-notebook button')]
-      .map(e => e.innerText.trim()).filter(text => /^(Send|Targets|Add note|Review report|Delete)\\b/.test(text))`),
-    ['Send to creating agent']);
+      .map(e => e.innerText.trim()).filter(text => /^(Request revision|Send|Targets|Add note|Review report|Delete)\\b/.test(text))`),
+    ['Request revision', 'Send comments only']);
     assert(await shell(`(() => {
       const pencil = ${editButton(1)};
       const row = pencil?.closest('li');

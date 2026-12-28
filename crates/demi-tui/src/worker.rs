@@ -10,7 +10,9 @@ use std::sync::{
 };
 
 use demi_protocol::agent::Lifecycle;
-use demi_protocol::artifact::{ArtifactListResult, ArtifactUnpublishResult};
+use demi_protocol::artifact::{
+    ArtifactListResult, ArtifactRevisionResult, ArtifactUnpublishResult,
+};
 use demi_protocol::authority::{AuthorityFence, ProjectAuthorityResult, TransferReceipt};
 use demi_protocol::chat::{
     ChatStateParams, ChatStateV2, SetChatBlockSeenParams, SetChatPresentationParams,
@@ -27,13 +29,13 @@ use demi_protocol::project::{
     ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectRecoverHeldParams,
 };
 
-use crate::app::UnpublishPlan;
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, DeskRead, DeskReadResult, DeskWrite,
     DeskWriteResult, ForegroundAction, Host, HostAction, OperationError, OperationResult,
     PickerKind, PreparedAction, ReadAuthority, ReceiptTransport, RemoveChoice, ResumePlan,
     Snapshot, Submission, Subscription, TransferCommand, TreeJob, TreeOperation, TreeReceipt,
 };
+use crate::app::{ArtifactPlan, ArtifactRevisionPlan};
 use crate::files::{self, Entry, Source};
 
 /// Notifications buffered between the stream reader and the UI. A UI this
@@ -65,7 +67,8 @@ pub(crate) enum Work {
     },
     DirectorRepos(u64),
     ArtifactsList(u64),
-    ArtifactUnpublish(Box<UnpublishPlan>),
+    ArtifactUnpublish(Box<ArtifactPlan>),
+    ArtifactRevision(Box<ArtifactRevisionPlan>, String),
     BoardRead {
         generation: u64,
         request: BoardRead,
@@ -167,7 +170,12 @@ pub(crate) enum Completion {
         result: OperationResult<SpawnResult>,
     },
     ArtifactsListed(u64, Result<ArtifactListResult, String>),
-    ArtifactUnpublished(Box<UnpublishPlan>, OperationResult<ArtifactUnpublishResult>),
+    ArtifactUnpublished(Box<ArtifactPlan>, OperationResult<ArtifactUnpublishResult>),
+    ArtifactRevisionRequested(
+        Box<ArtifactRevisionPlan>,
+        String,
+        OperationResult<ArtifactRevisionResult>,
+    ),
     BoardRead {
         generation: u64,
         request: BoardRead,
@@ -374,6 +382,12 @@ impl Worker {
                             host.artifact_unpublish(plan.params.clone())
                         });
                         Completion::ArtifactUnpublished(plan, result)
+                    }
+                    Work::ArtifactRevision(plan, request) => {
+                        let result = run_operation(&mut failed, || {
+                            host.artifact_request_revision(plan.params(request.clone()))
+                        });
+                        Completion::ArtifactRevisionRequested(plan, request, result)
                     }
                     Work::BoardRead {
                         generation,

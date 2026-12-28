@@ -36,6 +36,7 @@ pub(crate) const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REVIEW_INDEX_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: i64 = 500;
 const MAX_LIVE_BYTES: i64 = 512 * 1024 * 1024;
+const FROZEN_REVIEW: &str = "Published review is frozen. Use Request revision in Comments or r in Artifacts for this edition, then publish once in that follow-up.";
 // Single 4 KiB page database, rollback journal (not an accumulating WAL).
 // Leave room for BLOB page fragmentation and metadata beyond the live quota.
 const PAGE_BYTES: i64 = 4096;
@@ -95,6 +96,25 @@ pub(crate) struct Feedback {
     pub(crate) attempt: u32,
     // Only a transaction that created or claimed this attempt may offer it.
     pub(crate) prompt: Option<(AgentId, String)>,
+    // Explicit revision intent is carried only by the transaction that made
+    // this attempt available; checks and duplicate receipts never grant it.
+    pub(crate) revision: Option<ArtifactPublication>,
+}
+
+/// A missing or ended *marked* execution may still look up an exact
+/// retry. It cannot turn a revoked revision into a fresh publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PublishIntent {
+    New,
+    Revise(ArtifactPublication),
+    RetryOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishChange {
+    Created,
+    Revised,
+    Unchanged,
 }
 
 pub(crate) struct ReviewView {
@@ -199,16 +219,34 @@ impl Store {
                  attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt BETWEEN 1 AND 4294967295)
              ) WITHOUT ROWID;",
         )?;
-        // Older daemons always assign `entry` when replacing an item, even
-        // for identical content. Invalidate any existing review before the
-        // assets change. Current publishers use the same bump and install
-        // their new projection in that transaction.
+        // Keep the one edition bump for approved replacements. Current
+        // publishers install their new projection in the same transaction;
+        // the default-deny guard below blocks legacy upserts before this can
+        // turn an unapproved replacement into a hidden edition.
         tx.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS invalidate_review_on_replace
              AFTER UPDATE OF entry ON items BEGIN
                  UPDATE review_editions
                  SET edition = edition + 1, html = NULL, node_index = NULL
                  WHERE id = NEW.id;
+             END;",
+        )?;
+        // The prior daemon's upsert always assigns `entry`, but knows nothing
+        // about explicit revision intent. Keep this guard under a distinct
+        // durable trigger so an older daemon's IF NOT EXISTS setup cannot
+        // remove it. `publication_write` is enabled only inside the exact
+        // revision transaction below and always returns to deny before commit.
+        tx.execute(
+            "INSERT INTO settings (name, value) VALUES ('publication_write', 'deny')
+             ON CONFLICT(name) DO UPDATE SET value = 'deny'",
+            [],
+        )?;
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS guard_legacy_artifact_replace
+             BEFORE UPDATE OF entry ON items
+             WHEN coalesce((SELECT value FROM settings WHERE name = 'publication_write'), 'deny') <> 'allow'
+             BEGIN
+                 SELECT RAISE(ABORT, 'artifact replacement requires an explicit revision');
              END;",
         )?;
         initialize_review_editions(&tx)?;
@@ -332,7 +370,8 @@ impl Store {
         key: &str,
         title: &str,
         bundle: Prepared,
-    ) -> Result<(Item, bool)> {
+        intent: PublishIntent,
+    ) -> Result<(Item, PublishChange)> {
         ensure!(valid_creator(creator), "invalid artifact creator ID");
         ensure!(valid_key(key), "invalid artifact key");
         ensure!(
@@ -357,22 +396,36 @@ impl Store {
             );
         }
 
-        // The lead serializes the live-creator check and commit with registry removal.
+        struct Prior {
+            id: String,
+            title: String,
+            entry: String,
+            updated_at_ms: i64,
+            byte_count: i64,
+            notebook: Option<String>,
+            edition: Option<i64>,
+        }
+
+        // The caller serializes the live-creator check and commit with registry removal.
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        // A legacy writer can insert an item without an edition after open.
         let prior = tx
             .query_row(
-                "SELECT i.id, i.byte_count, r.notebook, r.edition FROM items i
-                 LEFT JOIN review_editions r ON r.id = i.id WHERE i.creator = ?1 AND i.key = ?2",
+                "SELECT i.id, i.title, i.entry, i.updated_at_ms, i.byte_count,
+                        r.notebook, r.edition
+                 FROM items i LEFT JOIN review_editions r ON r.id = i.id
+                 WHERE i.creator = ?1 AND i.key = ?2",
                 params![&creator.0, key],
                 |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                    ))
+                    Ok(Prior {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        entry: r.get(2)?,
+                        updated_at_ms: r.get(3)?,
+                        byte_count: r.get(4)?,
+                        notebook: r.get(5)?,
+                        edition: r.get(6)?,
+                    })
                 },
             )
             .optional()?;
@@ -383,7 +436,7 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let created = prior.is_none();
-        let replaced = prior.as_ref().map_or(0, |(_, bytes, _, _)| *bytes);
+        let replaced = prior.as_ref().map_or(0, |old| old.byte_count);
         ensure!(
             count + i64::from(created) <= MAX_ITEMS,
             "artifact count quota exceeded"
@@ -410,15 +463,62 @@ impl Store {
             byte_count = total;
             true
         });
-        let (id, notebook) = match prior {
-            Some((id, _, notebook, edition)) => {
-                // Report exhaustion before the trigger hits the integer CHECK.
-                ensure!(edition != Some(i64::MAX), "artifact edition exhausted");
-                (id, notebook.map_or_else(random_notebook, Ok)?)
+
+        let change = if let Some(old) = prior.as_ref() {
+            // Review HTML/index are derived projections and can change when
+            // quota or renderer state changes. Only selected publication bytes
+            // define a no-op, so retries cannot disturb a saved browser draft.
+            let exact = old.title == title
+                && old.entry == bundle.entry
+                && same_assets(&tx, &old.id, &bundle.files)?;
+            if exact {
+                let item = Item {
+                    creator: creator.clone(),
+                    key: key.to_owned(),
+                    title: old.title.clone(),
+                    id: old.id.clone(),
+                    entry: old.entry.clone(),
+                    updated_at_ms: u64::try_from(old.updated_at_ms)?,
+                };
+                tx.commit()?;
+                return Ok((item, PublishChange::Unchanged));
             }
+            let (Some(instance), Some(edition)) = (old.notebook.as_deref(), old.edition) else {
+                anyhow::bail!("{FROZEN_REVIEW}");
+            };
+            ensure!(
+                valid_notebook(instance)
+                    && edition > 0
+                    && matches!(&intent, PublishIntent::Revise(target)
+                        if target.instance == instance && target.edition == edition),
+                "{FROZEN_REVIEW}"
+            );
+            ensure!(edition != i64::MAX, "artifact edition exhausted");
+            PublishChange::Revised
+        } else {
+            ensure!(intent == PublishIntent::New, "{FROZEN_REVIEW}");
+            PublishChange::Created
+        };
+
+        let (id, notebook) = match prior.as_ref() {
+            Some(old) => (
+                old.id.clone(),
+                old.notebook
+                    .clone()
+                    .context("artifact revision notebook disappeared")?,
+            ),
             None => (random_id()?, random_notebook()?),
         };
         let updated_at_ms = crate::util::now().0;
+        if change == PublishChange::Revised {
+            ensure!(
+                tx.execute(
+                    "UPDATE settings SET value = 'allow' WHERE name = 'publication_write'",
+                    []
+                )? == 1,
+                "artifact publication write marker missing"
+            );
+        }
         tx.execute(
             "INSERT INTO items (id, creator, key, title, entry, updated_at_ms, byte_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -434,6 +534,15 @@ impl Store {
                 byte_count as i64
             ],
         )?;
+        if change == PublishChange::Revised {
+            ensure!(
+                tx.execute(
+                    "UPDATE settings SET value = 'deny' WHERE name = 'publication_write'",
+                    []
+                )? == 1,
+                "artifact publication write marker missing"
+            );
+        }
         tx.execute(
             "INSERT INTO review_editions (id, notebook, edition, html, node_index)
              VALUES (?1, ?2, 1, ?3, ?4)
@@ -445,7 +554,7 @@ impl Store {
                 projection.as_ref().map(|r| r.index.as_str())
             ],
         )?;
-        if !created {
+        if change == PublishChange::Revised {
             tx.execute("DELETE FROM assets WHERE id = ?1", [&id])?;
         }
         {
@@ -465,7 +574,7 @@ impl Store {
                 entry: bundle.entry,
                 updated_at_ms,
             },
-            created,
+            change,
         ))
     }
 
@@ -667,6 +776,42 @@ impl Store {
         })
     }
 
+    pub(crate) fn current_target(
+        &self,
+        registry: &Registry,
+        p: &ArtifactUnpublishParams,
+    ) -> Result<bool> {
+        if !valid_key(&p.key)
+            || !valid_notebook(&p.publication.instance)
+            || p.publication.edition <= 0
+        {
+            return Ok(false);
+        }
+        // Match unpublish's store-before-registry lock order, and retain the
+        // validated owner scope through the exact publication lookup.
+        let db = self.db()?;
+        let current = registry
+            .with_artifact_lineage(p, || {
+                let found = db
+                    .query_row(
+                        "SELECT 1 FROM items i JOIN review_editions r ON r.id = i.id
+                         WHERE i.creator = ?1 AND i.key = ?2
+                           AND r.notebook = ?3 AND r.edition = ?4",
+                        params![
+                            &p.creator.0,
+                            &p.key,
+                            &p.publication.instance,
+                            p.publication.edition
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                Ok(found.is_some())
+            })
+            .map_err(anyhow::Error::msg)?;
+        Ok(current.unwrap_or(false))
+    }
+
     pub(crate) fn reap(&self, creator: &AgentId) -> Result<StageCleanup> {
         let _op = lock(&self.0.stage_ops)?;
         let recorded = {
@@ -758,6 +903,29 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         updated_at_ms: u64::try_from(updated_at_ms)
             .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, updated_at_ms))?,
     })
+}
+
+fn same_assets(db: &Connection, id: &str, expected: &[super::preview::Asset]) -> Result<bool> {
+    let count: i64 = db.query_row("SELECT count(*) FROM assets WHERE id = ?1", [id], |row| {
+        row.get(0)
+    })?;
+    if count != i64::try_from(expected.len())? {
+        return Ok(false);
+    }
+    for asset in expected {
+        let present = db
+            .query_row(
+                "SELECT 1 FROM assets WHERE id = ?1 AND path = ?2 AND mime = ?3 AND bytes = ?4",
+                params![id, &asset.path, asset.mime, &asset.bytes],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !present {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn query_asset(
@@ -1101,6 +1269,39 @@ mod tests {
         (tmp, root, store)
     }
 
+    trait PublishCurrent {
+        fn publish_current(
+            &self,
+            creator: &AgentId,
+            key: &str,
+            title: &str,
+            bundle: Prepared,
+        ) -> Result<(Item, PublishChange)>;
+    }
+
+    impl PublishCurrent for Store {
+        fn publish_current(
+            &self,
+            creator: &AgentId,
+            key: &str,
+            title: &str,
+            bundle: Prepared,
+        ) -> Result<(Item, PublishChange)> {
+            let revision = self
+                .list_publications(Some(creator))?
+                .into_iter()
+                .find(|(item, _)| item.key == key)
+                .and_then(|(_, publication)| publication);
+            self.publish(
+                creator,
+                key,
+                title,
+                bundle,
+                revision.map_or(PublishIntent::New, PublishIntent::Revise),
+            )
+        }
+    }
+
     fn prepared(entry: &str, files: &[(&str, &[u8])]) -> Prepared {
         Prepared {
             entry: entry.into(),
@@ -1162,10 +1363,12 @@ mod tests {
         creator: &AgentId,
         edition: i64,
     ) -> (Item, serde_json::Value) {
-        let mut bundle = review_bundle(b"");
+        let mut bundle = review_bundle(if edition == 1 { b"" } else { b"revision" });
         bundle.review.as_mut().unwrap().index =
             r#"[{"id":1,"kind":"paragraph","text":"Example"}]"#.into();
-        let (item, _) = store.publish(creator, "report", "Draft", bundle).unwrap();
+        let (item, _) = store
+            .publish_current(creator, "report", "Draft", bundle)
+            .unwrap();
         let payload = serde_json::json!({"notes": [{
             "number": 1,
             "anchor": {"page": item.entry, "edition": edition.to_string(), "node": 1,
@@ -1232,7 +1435,7 @@ mod tests {
             )
             .unwrap();
             store
-                .publish(&creator, "report", "Review", bundle)
+                .publish_current(&creator, "report", "Review", bundle)
                 .unwrap()
                 .0
                 .id
@@ -1430,8 +1633,8 @@ mod tests {
         let (_tmp, root, store) = fixture();
         let creator = AgentId::from(OWNER);
         let other = AgentId::from(OTHER);
-        let (first, created) = store
-            .publish(
+        let (first, change) = store
+            .publish_current(
                 &creator,
                 "report",
                 "Draft",
@@ -1441,10 +1644,10 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert!(created);
+        assert_eq!(change, PublishChange::Created);
         assert!(valid_id(&first.id));
         let (other_item, _) = store
-            .publish(
+            .publish_current(
                 &other,
                 "report",
                 "Other",
@@ -1452,15 +1655,15 @@ mod tests {
             )
             .unwrap();
         assert_ne!(first.id, other_item.id);
-        let (updated, created) = store
-            .publish(
+        let (updated, change) = store
+            .publish_current(
                 &creator,
                 "report",
                 "Reviewed",
                 prepared("next.html", &[("next.html", b"new")]),
             )
             .unwrap();
-        assert!(!created);
+        assert_eq!(change, PublishChange::Revised);
         assert_eq!(first.id, updated.id);
         assert_eq!(updated.creator, creator);
         assert_eq!(updated.key, "report");
@@ -1504,7 +1707,7 @@ mod tests {
         );
         assert!(store.item(&other_item.id).unwrap().is_some());
         let (recreated, _) = store
-            .publish(
+            .publish_current(
                 &creator,
                 "report",
                 "Recreated",
@@ -1515,12 +1718,152 @@ mod tests {
     }
 
     #[test]
+    fn changed_publication_requires_exact_current_revision_and_noop_is_inert() {
+        let (_tmp, _root, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let (item, created) = store
+            .publish(
+                &creator,
+                "report",
+                "Report",
+                review_bundle(b"old styles"),
+                PublishIntent::New,
+            )
+            .unwrap();
+        assert_eq!(created, PublishChange::Created);
+        let first = store.review(&item.id, |_| true).unwrap().unwrap();
+        let target = ArtifactPublication {
+            instance: first.notebook.clone(),
+            edition: first.edition,
+        };
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE items SET updated_at_ms = 1 WHERE id = ?1",
+                [&item.id],
+            )
+            .unwrap();
+        let (same, change) = store
+            .publish(
+                &creator,
+                "report",
+                "Report",
+                review_bundle(b"old styles"),
+                PublishIntent::RetryOnly,
+            )
+            .unwrap();
+        assert_eq!(change, PublishChange::Unchanged);
+        assert_eq!(same.updated_at_ms, 1);
+
+        let frozen = store
+            .publish(
+                &creator,
+                "report",
+                "Report",
+                review_bundle(b"new styles"),
+                PublishIntent::New,
+            )
+            .unwrap_err();
+        assert!(frozen.to_string().contains(FROZEN_REVIEW));
+        let mut stale = target.clone();
+        stale.edition += 1;
+        let refused = store
+            .publish(
+                &creator,
+                "report",
+                "Report",
+                review_bundle(b"new styles"),
+                PublishIntent::Revise(stale),
+            )
+            .unwrap_err();
+        assert!(refused.to_string().contains(FROZEN_REVIEW));
+        assert_eq!(store.item(&item.id).unwrap().unwrap().updated_at_ms, 1);
+        assert_eq!(
+            store.review(&item.id, |_| true).unwrap().unwrap().edition,
+            1
+        );
+        assert_eq!(
+            store
+                .asset(&item.id, "pages/theme.CSS", false)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"old styles"
+        );
+
+        let (updated, change) = store
+            .publish(
+                &creator,
+                "report",
+                "Report",
+                review_bundle(b"new styles"),
+                PublishIntent::Revise(target.clone()),
+            )
+            .unwrap();
+        assert_eq!(change, PublishChange::Revised);
+        assert_eq!(updated.id, item.id);
+        assert_eq!(
+            store.review(&item.id, |_| true).unwrap().unwrap().edition,
+            2
+        );
+        assert_eq!(
+            store
+                .asset(&item.id, "pages/theme.CSS", false)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"new styles"
+        );
+        assert!(
+            store
+                .publish(
+                    &creator,
+                    "report",
+                    "Report",
+                    review_bundle(b"third styles"),
+                    PublishIntent::Revise(target),
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_revoked_import_cannot_recreate_an_unpublished_review() {
+        let (_tmp, _root, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let publish = |intent| {
+            store.publish(
+                &creator,
+                "report",
+                "Report",
+                review_bundle(b"entry"),
+                intent,
+            )
+        };
+        let (old, _) = publish(PublishIntent::New).unwrap();
+        let prior = store.review(&old.id, |_| true).unwrap().unwrap();
+        store.remove(&creator, "report").unwrap();
+        assert!(
+            publish(PublishIntent::Revise(ArtifactPublication {
+                instance: prior.notebook,
+                edition: prior.edition
+            }))
+            .is_err()
+        );
+        assert!(publish(PublishIntent::RetryOnly).is_err());
+        let (new, change) = publish(PublishIntent::New).unwrap();
+        assert_eq!(change, PublishChange::Created);
+        assert_ne!(new.id, old.id);
+    }
+
+    #[test]
     fn review_reads_pin_entry_and_media_to_the_current_edition() {
         let (_tmp, root, store) = fixture();
         let creator = AgentId::from(OWNER);
         let alive = |id: &AgentId| id == &creator;
         let (item, _) = store
-            .publish(&creator, "report", "Report", review_bundle(b"old styles"))
+            .publish_current(&creator, "report", "Report", review_bundle(b"old styles"))
             .unwrap();
         let first = store.review(&item.id, alive).unwrap().unwrap();
         assert_eq!(first.edition, 1);
@@ -1574,22 +1917,22 @@ mod tests {
                 );
             }
         }
-        let (same, created) = store
-            .publish(&creator, "report", "Report", review_bundle(b"old styles"))
+        let (same, change) = store
+            .publish_current(&creator, "report", "Report", review_bundle(b"old styles"))
             .unwrap();
-        assert!(!created);
+        assert_eq!(change, PublishChange::Unchanged);
         assert_eq!(same.id, item.id);
-        assert_eq!(store.review(&item.id, alive).unwrap().unwrap().edition, 2);
+        assert_eq!(store.review(&item.id, alive).unwrap().unwrap().edition, 1);
         store
-            .publish(&creator, "report", "Updated", review_bundle(b"new styles"))
+            .publish_current(&creator, "report", "Updated", review_bundle(b"new styles"))
             .unwrap();
         drop(store);
         let store = Store::open(&root).unwrap();
         let latest = store.review(&item.id, alive).unwrap().unwrap();
         assert_eq!(latest.item.title, "Updated");
-        assert_eq!(latest.edition, 3);
+        assert_eq!(latest.edition, 2);
         assert_eq!(latest.notebook, first.notebook);
-        for stale in [-1, 0, 1, 2, 4] {
+        for stale in [-1, 0, 1, 3, 4] {
             for path in [item.entry.as_str(), "pages/theme.CSS", "pages/image.jpeg"] {
                 assert!(
                     store
@@ -1600,14 +1943,14 @@ mod tests {
             }
         }
         assert!(matches!(
-            store.review_resource(&item.id, 3, "pages/theme.CSS", false, alive).unwrap(),
+            store.review_resource(&item.id, 2, "pages/theme.CSS", false, alive).unwrap(),
             Some(ReviewResource::Asset(asset)) if asset.bytes == b"new styles"
         ));
         assert!(store.remove(&creator, "report").unwrap());
         assert!(store.review(&item.id, alive).unwrap().is_none());
         assert!(
             store
-                .review_resource(&item.id, 3, &item.entry, false, alive)
+                .review_resource(&item.id, 2, &item.entry, false, alive)
                 .unwrap()
                 .is_none()
         );
@@ -1621,7 +1964,7 @@ mod tests {
             0
         );
         let (recreated, _) = store
-            .publish(
+            .publish_current(
                 &creator,
                 "report",
                 "Recreated",
@@ -1639,7 +1982,7 @@ mod tests {
         let (_tmp, root, store) = fixture();
         let creator = AgentId::from(OWNER);
         let (legacy, _) = store
-            .publish(&creator, "report", "Legacy", review_bundle(b"old styles"))
+            .publish_current(&creator, "report", "Legacy", review_bundle(b"old styles"))
             .unwrap();
         let catalog_key = store.catalog_key().to_owned();
         // The baseline schema has these same items/assets/settings tables,
@@ -1677,7 +2020,7 @@ mod tests {
         let again = store.review(&legacy.id, |_| true).unwrap().unwrap();
         assert_eq!(again.notebook, first.notebook);
         store
-            .publish(
+            .publish_current(
                 &creator,
                 "report",
                 "Republished",
@@ -1691,65 +2034,85 @@ mod tests {
     }
 
     #[test]
-    fn legacy_replacement_revokes_current_review_even_with_identical_entry_and_time() {
+    fn legacy_replacement_is_blocked_without_bumping_the_current_edition() {
         let (_tmp, root, store) = fixture();
         let creator = AgentId::from(OWNER);
         let (first, _) = store
-            .publish(&creator, "report", "Report", review_bundle(b"old styles"))
+            .publish_current(&creator, "report", "Report", review_bundle(b"old styles"))
             .unwrap();
         let previous = store.review(&first.id, |_| true).unwrap().unwrap();
         assert_eq!(previous.edition, 1);
-        {
-            let mut db = store.db().unwrap();
-            let tx = db.transaction().unwrap();
-            // The pre-annotation daemon assigns these exact columns, has no
-            // review write, and replaces all assets within this transaction.
-            tx.execute(
-                "INSERT INTO items (id, creator, key, title, entry, updated_at_ms, byte_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(creator, key) DO UPDATE SET title = excluded.title, entry = excluded.entry,
-                     updated_at_ms = excluded.updated_at_ms, byte_count = excluded.byte_count",
-                params![first.id, creator.0, first.key, first.title, first.entry, first.updated_at_ms as i64, 18],
-            ).unwrap();
-            tx.execute("DELETE FROM assets WHERE id = ?1", [&first.id])
-                .unwrap();
-            tx.execute(
-                "INSERT INTO assets (id, path, mime, bytes) VALUES (?1, ?2, ?3, ?4), (?1, ?5, ?6, ?7)",
-                params![first.id, first.entry, "text/html; charset=utf-8", b"new doc", "pages/theme.CSS", "text/css; charset=utf-8", b"new styles!"],
-            ).unwrap();
-            tx.commit().unwrap();
-        }
         drop(store);
+
+        // A pre-0.1.9 daemon's startup DDL uses IF NOT EXISTS with the same
+        // AFTER-trigger name. It must not replace the guard added by Store.
+        let legacy = Connection::open(root.join(DB_NAME)).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TRIGGER IF NOT EXISTS invalidate_review_on_replace
+                 AFTER UPDATE OF entry ON items BEGIN
+                     UPDATE review_editions SET edition = edition + 1, html = NULL, node_index = NULL
+                     WHERE id = NEW.id;
+                 END;",
+            )
+            .unwrap();
+        let blocked = legacy.execute(
+            "INSERT INTO items (id, creator, key, title, entry, updated_at_ms, byte_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(creator, key) DO UPDATE SET title = excluded.title, entry = excluded.entry,
+                 updated_at_ms = excluded.updated_at_ms, byte_count = excluded.byte_count",
+            params![
+                first.id,
+                creator.0,
+                first.key,
+                first.title,
+                first.entry,
+                first.updated_at_ms as i64,
+                18
+            ],
+        );
+        assert!(
+            blocked
+                .unwrap_err()
+                .to_string()
+                .contains("explicit revision")
+        );
+        drop(legacy);
+
         let store = Store::open(&root).unwrap();
-        let fallback = store.review(&first.id, |_| true).unwrap().unwrap();
-        assert_eq!(fallback.notebook, previous.notebook);
-        assert_eq!(fallback.edition, 2);
-        assert!(fallback.index.is_none());
-        for edition in [1, 2] {
-            for path in [first.entry.as_str(), "pages/theme.CSS"] {
-                assert!(
-                    store
-                        .review_resource(&first.id, edition, path, false, |_| true)
-                        .unwrap()
-                        .is_none()
-                );
-            }
-        }
+        let still_current = store.review(&first.id, |_| true).unwrap().unwrap();
+        assert_eq!(still_current.notebook, previous.notebook);
+        assert_eq!(still_current.edition, previous.edition);
+        assert_eq!(still_current.index, previous.index);
         assert_eq!(
             store
                 .asset(&first.id, "pages/theme.CSS", false)
                 .unwrap()
                 .unwrap()
                 .bytes,
-            b"new styles!"
+            b"old styles"
         );
-        store
-            .publish(&creator, "report", "Restored", review_bundle(b"final CSS"))
+
+        let (_, change) = store
+            .publish_current(&creator, "report", "Restored", review_bundle(b"final CSS"))
             .unwrap();
-        let restored = store.review(&first.id, |_| true).unwrap().unwrap();
-        assert_eq!(restored.notebook, previous.notebook);
-        assert_eq!(restored.edition, 3);
-        assert!(restored.index.is_some());
+        assert_eq!(change, PublishChange::Revised);
+        let revised = store.review(&first.id, |_| true).unwrap().unwrap();
+        assert_eq!(revised.notebook, previous.notebook);
+        assert_eq!(revised.edition, 2);
+        assert!(revised.index.is_some());
+        assert_eq!(
+            store
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT value FROM settings WHERE name = 'publication_write'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "deny"
+        );
     }
 
     #[test]
@@ -1783,19 +2146,29 @@ mod tests {
                 .bytes,
             b"old"
         );
-        let (item, created) = store
-            .publish(&creator, "report", "Updated", review_bundle(b"new styles"))
+        let refused = store
+            .publish_current(&creator, "report", "Updated", review_bundle(b"new styles"))
+            .unwrap_err();
+        assert!(refused.to_string().contains("Published review is frozen"));
+        assert_eq!(store.item(&id).unwrap().unwrap().title, "Old");
+        assert_eq!(
+            store
+                .asset(&id, "legacy.html", false)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"old"
+        );
+        assert!(store.review(&id, |_| true).unwrap().is_none());
+        assert!(store.remove(&creator, "report").unwrap());
+        let (replacement, change) = store
+            .publish_current(&creator, "report", "Updated", review_bundle(b"new styles"))
             .unwrap();
-        assert!(!created);
-        assert_eq!(item.id, id);
-        assert!(store.asset(&id, "legacy.html", false).unwrap().is_none());
-        let view = store.review(&id, |_| true).unwrap().unwrap();
+        assert_eq!(change, PublishChange::Created);
+        assert_ne!(replacement.id, id);
+        let view = store.review(&replacement.id, |_| true).unwrap().unwrap();
         assert_eq!(view.edition, 1);
         assert!(valid_notebook(&view.notebook));
-        assert!(matches!(
-            store.review_resource(&id, 1, &item.entry, false, |_| true).unwrap(),
-            Some(ReviewResource::Document { html, .. }) if html == "<p>review entry</p>"
-        ));
     }
 
     #[test]
@@ -1803,7 +2176,7 @@ mod tests {
         let (_tmp, _root, store) = fixture();
         let creator = AgentId::from(OWNER);
         let (item, _) = store
-            .publish(
+            .publish_current(
                 &creator,
                 "report",
                 "Draft",
@@ -1818,7 +2191,7 @@ mod tests {
             "CREATE TEMP TRIGGER simulated_failure BEFORE INSERT ON assets
              WHEN NEW.path = 'stop.html' BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END;",
         ).unwrap();
-        let result = store.publish(
+        let result = store.publish_current(
             &creator,
             "report",
             "Revision",
@@ -1919,7 +2292,7 @@ mod tests {
         symlink(&live_stage, dead_stage.join("link")).unwrap();
         fs::write(live_stage.join("keep"), b"keep").unwrap();
         let (orphan, _) = store
-            .publish(
+            .publish_current(
                 &other,
                 "report",
                 "Other",
@@ -1949,7 +2322,7 @@ mod tests {
         let marker = stage.join(STAGE_WITNESS);
         let generation = fs::read(&marker).unwrap();
         let (item, _) = store
-            .publish(
+            .publish_current(
                 &creator,
                 "report",
                 "Draft",
@@ -1977,7 +2350,7 @@ mod tests {
         fs::create_dir(&stage).unwrap();
         fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
         let (orphan, _) = store
-            .publish(
+            .publish_current(
                 &dead,
                 "report",
                 "Orphan",
@@ -1985,7 +2358,7 @@ mod tests {
             )
             .unwrap();
         let (current, _) = store
-            .publish(
+            .publish_current(
                 &live,
                 "report",
                 "Current",
@@ -2040,7 +2413,7 @@ mod tests {
         let (_tmp, _root, store) = fixture();
         let creator = AgentId::from(OWNER);
         let (item, _) = store
-            .publish(
+            .publish_current(
                 &creator,
                 "report",
                 "Draft",
@@ -2057,7 +2430,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .publish(
+                .publish_current(
                     &creator,
                     "other",
                     "Other",
@@ -2067,15 +2440,15 @@ mod tests {
                 .to_string(),
             "artifact byte quota exceeded"
         );
-        let (replacement, created) = store
-            .publish(
+        let (replacement, change) = store
+            .publish_current(
                 &creator,
                 "report",
                 "Replacement",
                 prepared("index.html", &[("index.html", b"new")]),
             )
             .unwrap();
-        assert!(!created);
+        assert_eq!(change, PublishChange::Revised);
         assert_eq!(replacement.id, item.id);
     }
 
@@ -2085,7 +2458,7 @@ mod tests {
         let creator = AgentId::from(OWNER);
         let bundle = || prepared("index.html", &[("index.html", b"new")]);
         let (item, _) = store
-            .publish(&creator, "report", "Report", bundle())
+            .publish_current(&creator, "report", "Report", bundle())
             .unwrap();
         store.db().unwrap().execute(
             "WITH RECURSIVE slots(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM slots WHERE n < ?1)
@@ -2103,15 +2476,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .publish(&creator, "other", "Other", bundle())
+                .publish_current(&creator, "other", "Other", bundle())
                 .unwrap_err()
                 .to_string(),
             "artifact count quota exceeded"
         );
-        let (replacement, created) = store
-            .publish(&creator, "report", "Updated", bundle())
+        let (replacement, change) = store
+            .publish_current(&creator, "report", "Updated", bundle())
             .unwrap();
-        assert!(!created);
+        assert_eq!(change, PublishChange::Revised);
         assert_eq!(replacement.id, item.id);
     }
 
@@ -2120,7 +2493,7 @@ mod tests {
         let (_tmp, _, store) = fixture();
         let creator = AgentId::from(OWNER);
         let (item, _) = store
-            .publish(&creator, "report", "Before", review_bundle(b"before"))
+            .publish_current(&creator, "report", "Before", review_bundle(b"before"))
             .unwrap();
         store
             .db()
@@ -2131,11 +2504,11 @@ mod tests {
             )
             .unwrap();
         store
-            .publish(&creator, "report", "Last", review_bundle(b"last"))
+            .publish_current(&creator, "report", "Last", review_bundle(b"last"))
             .unwrap();
         assert_eq!(
             store
-                .publish(&creator, "report", "Exhausted", review_bundle(b"exhausted"))
+                .publish_current(&creator, "report", "Exhausted", review_bundle(b"exhausted"))
                 .unwrap_err()
                 .to_string(),
             "artifact edition exhausted"
@@ -2157,7 +2530,8 @@ mod tests {
             ("UPDATE review_editions SET notebook = x'00'", "notebook"),
         ] {
             let (_tmp, _, store) = fixture();
-            let publish = || store.publish(&creator, "report", "Report", review_bundle(b"styles"));
+            let publish =
+                || store.publish_current(&creator, "report", "Report", review_bundle(b"styles"));
             publish().unwrap();
             store.db().unwrap().execute_batch(corrupt).unwrap();
             assert!(matches!(
@@ -2169,14 +2543,15 @@ mod tests {
     }
 
     #[test]
-    fn projection_consumes_quota_without_blocking_passive_replacement() {
+    fn derived_projection_differences_do_not_change_an_exact_publication() {
         let (_tmp, _, store) = fixture();
         let creator = AgentId::from(OWNER);
         let make_bundle =
             || with_review(prepared("index.html", &[("index.html", b"old")]), "review");
-        let (item, _) = store
-            .publish(&creator, "report", "Report", make_bundle())
+        let (item, change) = store
+            .publish_current(&creator, "report", "Report", make_bundle())
             .unwrap();
+        assert_eq!(change, PublishChange::Created);
         let view = store.review(&item.id, |_| true).unwrap().unwrap();
         let read_count = || {
             store
@@ -2191,7 +2566,7 @@ mod tests {
         };
         assert_eq!(read_count(), 11); // Three passive bytes, six review bytes, two index bytes.
         let (other, _) = store
-            .publish(&creator, "other", "Other", make_bundle())
+            .publish_current(&creator, "other", "Other", make_bundle())
             .unwrap();
         store
             .db()
@@ -2201,57 +2576,43 @@ mod tests {
                 params![MAX_LIVE_BYTES - 3, &other.id],
             )
             .unwrap();
-        store
-            .publish(&creator, "report", "Report", make_bundle())
+        let (_, change) = store
+            .publish_current(&creator, "report", "Report", make_bundle())
             .unwrap();
+        assert_eq!(change, PublishChange::Unchanged);
         let second = store.review(&item.id, |_| true).unwrap().unwrap();
-        assert_eq!(second.edition, 2);
+        assert_eq!(second.edition, 1);
         assert_eq!(second.notebook, view.notebook);
-        assert!(second.index.is_none());
-        assert_eq!(read_count(), 3);
-        for edition in [1, 2] {
-            assert!(
-                store
-                    .review_resource(&item.id, edition, &item.entry, false, |_| true)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        assert!(store.asset(&item.id, &item.entry, false).unwrap().is_some());
+        assert_eq!(second.index, view.index);
+        assert_eq!(read_count(), 11);
+        assert!(
+            store
+                .review_resource(&item.id, 1, &item.entry, false, |_| true)
+                .unwrap()
+                .is_some()
+        );
         store.remove(&creator, "other").unwrap();
+
         let mut over_index = make_bundle();
         over_index.review.as_mut().unwrap().index = "x".repeat(MAX_REVIEW_INDEX_BYTES + 1);
-        store
-            .publish(&creator, "report", "Report", over_index)
+        let (_, change) = store
+            .publish_current(&creator, "report", "Report", over_index)
             .unwrap();
-        assert!(
-            store
-                .review(&item.id, |_| true)
-                .unwrap()
-                .unwrap()
-                .index
-                .is_none()
-        );
+        assert_eq!(change, PublishChange::Unchanged);
         let mut over_doc = make_bundle();
         over_doc.review.as_mut().unwrap().html = "x".repeat(MAX_FILE_BYTES + 1);
-        store
-            .publish(&creator, "report", "Report", over_doc)
+        let (_, change) = store
+            .publish_current(&creator, "report", "Report", over_doc)
             .unwrap();
-        assert!(
-            store
-                .review(&item.id, |_| true)
-                .unwrap()
-                .unwrap()
-                .index
-                .is_none()
-        );
-        store
-            .publish(&creator, "report", "Report", make_bundle())
+        assert_eq!(change, PublishChange::Unchanged);
+        let (_, change) = store
+            .publish_current(&creator, "report", "Report", make_bundle())
             .unwrap();
+        assert_eq!(change, PublishChange::Unchanged);
         let restored = store.review(&item.id, |_| true).unwrap().unwrap();
-        assert_eq!(restored.edition, 5);
+        assert_eq!(restored.edition, 1);
         assert_eq!(restored.notebook, view.notebook);
-        assert!(restored.index.is_some());
+        assert_eq!(restored.index, view.index);
         assert_eq!(read_count(), 11);
     }
 
@@ -2263,7 +2624,7 @@ mod tests {
         let bytes = vec![1; MAX_FILE_BYTES];
         for _ in 0..2 {
             store
-                .publish(
+                .publish_current(
                     &creator,
                     "report",
                     "Report",
@@ -2274,7 +2635,7 @@ mod tests {
         let settled = fs::metadata(&db_path).unwrap().len();
         for _ in 0..8 {
             store
-                .publish(
+                .publish_current(
                     &creator,
                     "report",
                     "Report",

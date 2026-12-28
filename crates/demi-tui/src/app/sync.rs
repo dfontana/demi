@@ -163,6 +163,13 @@ impl App {
                 ProgressOwner::Pane,
                 format!("Unpublishing {}’s artifact…", name(&plan.params.creator)),
             ),
+            Work::ArtifactRevision(plan, _) => (
+                ProgressOwner::Pane,
+                format!(
+                    "Requesting revision from {}…",
+                    name(&plan.artifact.params.creator)
+                ),
+            ),
             Work::DirectorFresh { params, .. } => (
                 ProgressOwner::Pane,
                 format!("Starting a fresh conversation with {}…", params.name),
@@ -389,6 +396,9 @@ impl App {
                 let before = self.registry_address();
                 self.apply_attachment_generation(snapshot.attachment_generation.take());
                 self.fresh.available = snapshot.director_fresh_available;
+                self.dirty |=
+                    self.artifacts.revision_available != snapshot.artifact_revision_available;
+                self.artifacts.revision_available = snapshot.artifact_revision_available;
                 self.direct.quiet_supported = snapshot.quiet_handback_available;
                 self.direct.quiet_take_supported = snapshot.quiet_take_available;
                 self.direct.live_supported =
@@ -516,8 +526,9 @@ impl App {
     fn disarm_registry_retarget(&mut self) {
         self.invalidate_artifacts();
         let previous_focus = self.focus;
+        let revision_composing = self.artifact_revision_composing();
         self.dismiss_project_desk();
-        if matches!(previous_focus, Focus::Inbox | Focus::Board) {
+        if matches!(previous_focus, Focus::Inbox | Focus::Board) || revision_composing {
             self.focus = previous_focus;
         }
         if self.focus == Focus::Input {
@@ -1650,6 +1661,11 @@ impl App {
                             *plan,
                             Err(OperationError::NotAttempted(reason.into())),
                         ),
+                        Work::ArtifactRevision(plan, request) => self.artifact_revision_requested(
+                            *plan,
+                            request,
+                            Err(OperationError::NotAttempted(reason.into())),
+                        ),
                         Work::ArtifactsList(generation) => {
                             self.artifacts
                                 .complete(generation, Err("Host worker unavailable".into()));
@@ -2267,6 +2283,9 @@ impl App {
             }
             Completion::ArtifactUnpublished(plan, result) => {
                 self.artifact_unpublished(*plan, result)
+            }
+            Completion::ArtifactRevisionRequested(plan, request, result) => {
+                self.artifact_revision_requested(*plan, request, result)
             }
             Completion::ArtifactsListed(generation, result) => {
                 if self.check_artifacts_target() {

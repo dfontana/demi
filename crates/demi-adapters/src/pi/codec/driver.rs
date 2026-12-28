@@ -7,7 +7,7 @@ use demi_protocol::ids::Timestamp;
 use demi_protocol::meta::Origin;
 
 use crate::command::HarnessCommand;
-use crate::driver::{Driver, EncodedCommand, Idle, Output};
+use crate::driver::{Driver, EncodedCommand, Idle, Output, ReviewWitness};
 use crate::pi::{RECORD_CAP_LABEL, harness::control_response, hydrate_entries, wire};
 
 use super::{Decoded, PiCodec};
@@ -23,6 +23,7 @@ impl Driver for PiCodec {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
                 Decoded::TopicReply(witness) => out.push(Output::TopicReply(witness)),
+                Decoded::Review(witness) => out.push(Output::Review(witness)),
                 Decoded::Settled(s) => out.push(Output::Settled(s)),
                 Decoded::TurnEnded => out.push(Output::TurnEnded),
                 // A queued prompt is accepted only once Pi consumes it.
@@ -119,10 +120,12 @@ impl Driver for PiCodec {
         // real reason, once, instead of the generic warning.
         if self.hydrating.is_some() && contains(head, br#""command":"get_entries""#) {
             self.hydrating = None;
+            self.invalidate_review_input();
             let mut out: Vec<Output> = PiCodec::expire(self, at)
                 .into_iter()
                 .map(Output::Event)
                 .collect();
+            self.review.take_boundary();
             let reason = format!(
                 "response {:.1} MB exceeds the {RECORD_CAP_LABEL} record cap",
                 bytes as f64 / 1e6
@@ -137,6 +140,7 @@ impl Driver for PiCodec {
             out.push(Output::Event(AgentEvent::Update(SessionUpdate::Notice(
                 notice,
             ))));
+            out.push(Output::Review(ReviewWitness::Boundary));
             out.push(Output::Hydrated(Err(format!(
                 "couldn't load Pi's session after attach: {reason}"
             ))));
@@ -146,6 +150,7 @@ impl Driver for PiCodec {
             .into_iter()
             .filter_map(|d| match d {
                 Decoded::Event(e) => Some(Output::Event(e)),
+                Decoded::Review(witness) => Some(Output::Review(witness)),
                 _ => None,
             })
             .collect()
@@ -153,6 +158,10 @@ impl Driver for PiCodec {
 
     fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent> {
         PiCodec::decode_input(self, line, at)
+    }
+
+    fn take_review_boundary(&mut self) -> bool {
+        self.review.take_boundary()
     }
 
     fn expire(&mut self, now: Timestamp) -> Vec<AgentEvent> {

@@ -165,6 +165,8 @@ pub enum Output {
     TurnEnded,
     /// A manifest-proven binding, emitted immediately before its settlement.
     TopicReply(TopicReplyWitness),
+    /// Live sideband only: never project this into the transcript or UI.
+    Review(ReviewWitness),
     /// The answer to `HarnessCommand::Hydrate`. Never submit these entries to the harness.
     Hydrated(Result<Vec<TranscriptEntry>, String>),
     /// What a queue clear (interrupt or dequeue) took out of the harness's
@@ -188,6 +190,18 @@ pub enum Output {
         request_id: String,
         result: Result<ControlResponse, String>,
     },
+}
+
+/// Harness evidence, not authority. The daemon still checks the exact
+/// admitted prompt, active launch, execution and artifact edition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewWitness {
+    /// Withdraw any preceding input witness. Only a complete, correlated
+    /// user message carries a prompt ID; acceptance alone is not input.
+    Input(Option<String>),
+    Executing(String),
+    Finished(String),
+    Boundary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +241,12 @@ pub trait Driver: Send {
     fn decode_oversized(&mut self, head: &[u8], bytes: u64, at: Timestamp) -> Vec<Output>;
     /// One logged stdin line.
     fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent>;
+    /// Drain a review invalidation at a non-stdout edge (such as logged
+    /// stdin abort). Live callers must check immediately after that edge,
+    /// rather than wait for the next stdout record or transport shutdown.
+    fn take_review_boundary(&mut self) -> bool {
+        false
+    }
     /// Requests whose deadline passed by `now`.
     fn expire(&mut self, now: Timestamp) -> Vec<AgentEvent>;
     fn next_deadline(&self) -> Option<Timestamp>;

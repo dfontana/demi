@@ -54,7 +54,7 @@ pub use tree::resume_all_order;
 pub(crate) use tree_ops::TreeJob;
 
 use artifacts::Artifacts;
-pub(crate) use artifacts::UnpublishPlan;
+pub(crate) use artifacts::{ArtifactPlan, ArtifactRevisionPlan};
 use board::BoardState;
 use feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
 use help::{LeaderAnchor, LeaderState};
@@ -1081,7 +1081,7 @@ enum ConfirmationKind {
     Agent(operations::AgentPlan),
     Writer(Box<ResumePlan>),
     Tree(tree_ops::TreeJob),
-    Artifact(Box<artifacts::UnpublishPlan>),
+    Artifact(Box<ArtifactPlan>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1995,14 +1995,18 @@ impl App {
             Focus::Board => self.draw_board(frame, body),
             Focus::Artifacts => {
                 self.draw_artifacts(frame, body);
-                // Let transient notices cover the divider, not the exact scope
-                // heading or an actionable row on a phone-width terminal.
-                Rect::new(
-                    body.x,
-                    body.y.saturating_add(1),
-                    body.width,
-                    body.height.saturating_sub(1),
-                )
+                if self.artifact_revision_composing() {
+                    // Preserve the pinned target and actions in the composer.
+                    footer
+                } else {
+                    // Let notices cover the divider, not the picker heading or a row.
+                    Rect::new(
+                        body.x,
+                        body.y.saturating_add(1),
+                        body.width,
+                        body.height.saturating_sub(1),
+                    )
+                }
             }
             Focus::Inbox => {
                 let feedback = PaneFeedback::collect(self, false, self.inbox.detail_open);
@@ -2010,7 +2014,7 @@ impl App {
             }
             _ => self.draw_agent(frame, body),
         };
-        if self.focus != Focus::Inbox {
+        if self.focus != Focus::Inbox && !self.artifact_revision_composing() {
             self.draw_shell_footer(frame, footer);
         }
         self.draw_notice(frame, notice_area);

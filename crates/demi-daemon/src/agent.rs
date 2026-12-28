@@ -180,7 +180,10 @@ pub enum Cmd {
     },
     /// Explicit artifact review. Only running or parked recipients may receive it.
     ArtifactFeedback {
+        /// Present only for the direct, audience-fenced owner TUI action.
+        conversation_generation: Option<u32>,
         text: String,
+        revision: Option<demi_protocol::artifact::ArtifactPublication>,
         reply: oneshot::Sender<Result<Disposition>>,
     },
     /// Scoped owner text sent to this exact director, not to its lead.
@@ -420,6 +423,8 @@ impl Stopping {
 /// In-memory callers waiting for stdin-write or harness receipts.
 #[derive(Default)]
 struct Receipts {
+    /// Exact, live-only input correlation. Not a queue or a work receipt.
+    reviews: HashMap<String, demi_protocol::artifact::ArtifactPublication>,
     delivery: HashMap<String, oneshot::Sender<Result<()>>>,
     /// A completed stdin write is the answer receipt; persist the state only
     /// when that correlated write finishes.
@@ -448,6 +453,7 @@ impl Receipts {
 
     /// Release the waiters the harness process owned once it has exited.
     fn release_on_exit(&mut self) {
+        self.reviews.clear();
         self.delivery.clear();
         self.fail_answers("agent exited before answer receipt");
         for (_, c) in self.clearing.drain() {
@@ -935,7 +941,17 @@ impl Actor {
         self.conn = None;
     }
 
+    fn end_review(&mut self) {
+        self.d.artifacts.observe_review(
+            &self.id,
+            &mut self.receipts.reviews,
+            demi_adapters::driver::ReviewWitness::Boundary,
+        );
+    }
+
     fn stop_writer(&mut self) {
+        self.end_review();
+        self.receipts.reviews.clear();
         self.d.panels.revoke(&self.id, self.launch);
         self.rpc_live.store(false, Ordering::Relaxed);
         if let Some(conn) = self.conn.as_mut() {
@@ -1013,9 +1029,15 @@ impl Actor {
         fenced: bool,
         mut rejected: Option<oneshot::Sender<AdmissionRejection>>,
     ) {
-        // Ordinary commands have passed admission; only Send's live gate
-        // can still refuse definitively from inside its handler.
-        if !matches!(c, Cmd::Send { .. }) {
+        // These live input gates can still prove refusal before submission.
+        if !matches!(
+            c,
+            Cmd::Send { .. }
+                | Cmd::ArtifactFeedback {
+                    revision: Some(_),
+                    ..
+                }
+        ) {
             drop(rejected.take());
         }
         match c {
@@ -1103,7 +1125,20 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Cmd::SendAttachments { params, reply } => self.send_attachments(params, reply).await,
-            Cmd::ArtifactFeedback { text, reply } => {
+            Cmd::ArtifactFeedback {
+                text,
+                revision: Some(target),
+                reply,
+                ..
+            } => {
+                self.request_revision(text, target, reply, rejected).await;
+            }
+            Cmd::ArtifactFeedback {
+                text,
+                revision: None,
+                reply,
+                ..
+            } => {
                 // This checked viewer submission uses the existing inbound
                 // queue, recovery and transfer rules, not owner attribution.
                 let prompt = Prompt {

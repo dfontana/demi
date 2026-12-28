@@ -96,6 +96,15 @@ impl Actor {
         pending: PendingControl,
         policy: InputPolicy,
     ) -> Result<()> {
+        self.write_correlated(cmd, pending, policy).map(drop)
+    }
+
+    pub(super) fn write_correlated(
+        &mut self,
+        cmd: HarnessCommand,
+        pending: PendingControl,
+        policy: InputPolicy,
+    ) -> Result<String> {
         let encoded = match self.codec.as_mut() {
             Some(codec) if self.conn.is_some() => codec.encode(&cmd),
             _ => Err(AGENT_NOT_RUNNING.into()),
@@ -181,10 +190,10 @@ impl Actor {
                 // fail before staging it, not after handing it to the pipe.
                 self.fail_unwritten_control(pending, error.clone());
             } else {
-                self.write_receipt(WriteTag::Control(request_id), Err(error.clone()));
+                self.write_receipt(WriteTag::Control(request_id.clone()), Err(error.clone()));
             }
         }
-        result
+        result.map(|()| request_id)
     }
 
     fn fail_unwritten_control(&self, pending: PendingControl, error: String) {

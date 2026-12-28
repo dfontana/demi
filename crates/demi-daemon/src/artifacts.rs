@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use demi_protocol::artifact::{
     ArtifactListResult, ArtifactPublication, ArtifactPublishParams, ArtifactPublishResult,
-    ArtifactReceipt, ArtifactStatus, ArtifactUnpublishParams, ArtifactUnpublishResult,
+    ArtifactReceipt, ArtifactRevisionParams, ArtifactRevisionResult, ArtifactStatus,
+    ArtifactUnpublishParams, ArtifactUnpublishResult,
 };
 use demi_protocol::ids::AgentId;
 use tokio::net::TcpListener;
@@ -20,6 +21,7 @@ use crate::util::Result;
 mod address;
 mod http;
 mod preview;
+mod rounds;
 mod store;
 
 const UNAVAILABLE: &str = "artifact viewer unavailable; check the daemon log for store, host or port problems, then restart demid";
@@ -44,6 +46,7 @@ pub(crate) struct Artifacts {
     // not around filesystem reads or rendering.
     mutation: Mutex<()>,
     imports: Arc<Semaphore>,
+    rounds: rounds::Rounds,
 }
 
 impl Default for Artifacts {
@@ -54,6 +57,7 @@ impl Default for Artifacts {
             endpoint: None,
             mutation: Mutex::default(),
             imports: Arc::new(Semaphore::new(2)),
+            rounds: rounds::Rounds::default(),
         }
     }
 }
@@ -209,6 +213,74 @@ impl Artifacts {
         }
     }
 
+    pub(crate) fn observe_review(
+        &self,
+        creator: &AgentId,
+        pending: &mut std::collections::HashMap<String, ArtifactPublication>,
+        witness: demi_adapters::driver::ReviewWitness,
+    ) {
+        self.rounds.observe(creator, pending, witness);
+    }
+
+    /// Owner-only action, under socket admission. The request follows the
+    /// same writer gates as viewer feedback; no switch of project handling.
+    pub(crate) async fn request_revision(
+        d: Arc<Daemon>,
+        p: ArtifactRevisionParams,
+    ) -> Result<ArtifactRevisionResult> {
+        use ArtifactRevisionResult::*;
+        if p.request.trim().is_empty() || p.request.chars().count() > 4096 {
+            return Err("Enter a revision request of up to 4096 characters".into());
+        }
+        let a = &d.artifacts;
+        let Some(db) = a
+            .store
+            .clone()
+            .filter(|_| a.status == ArtifactStatus::Ready)
+        else {
+            return Ok(Unavailable);
+        };
+        let target = p.target;
+        let check = d.clone();
+        let target = tokio::task::spawn_blocking(move || {
+            let _gate = check.artifacts.mutation.lock().unwrap();
+            if check.closing() {
+                return None;
+            }
+            db.current_target(&check.reg, &target)
+                .ok()
+                .map(|current| current.then_some(target))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(target) = target else {
+            return Ok(Unavailable);
+        };
+        let Some(target) = target else {
+            return Ok(Stale);
+        };
+        let text = format!(
+            "Revision requested for {}, edition {}.\n{}",
+            target.key, target.publication.edition, p.request
+        );
+        Ok(
+            match crate::server::deliver_review(
+                &d,
+                &target.creator,
+                text,
+                Some(target.publication),
+                Some(p.conversation_generation),
+            )
+            .await
+            {
+                "accepted" => Accepted,
+                "held" => Held,
+                _ => Unconfirmed,
+            },
+        )
+    }
+
     pub(crate) async fn publish(
         d: Arc<Daemon>,
         creator: AgentId,
@@ -229,31 +301,40 @@ impl Artifacts {
             .clone()
             .try_acquire_owned()
             .map_err(|_| "artifact import busy; retry after another import finishes")?;
+        if let Some(execution) = p.execution.as_deref() {
+            a.rounds.rendezvous(&creator, execution).await;
+        }
         tokio::task::spawn_blocking({
             let d = d.clone();
             move || -> Result<_> {
                 let _permit = permit;
-                let input = db
+                let mut input = db
                     .read_stage(&creator, &p.key, &p.entry, &p.files)
                     .map_err(|e| e.to_string())?;
+                // A manifest selects paths, not a rendering order. Generated
+                // diagram ordinals and their budget must be stable as well.
+                input.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 let bundle = preview::prepare(&p.entry, input).map_err(|e| e.to_string())?;
                 let warnings = bundle.warnings.clone();
-                let (row, created) = {
+                let (row, change) = {
                     let _gate = d.artifacts.mutation.lock().unwrap();
                     d.require_open()?;
                     d.reg.require_agent(&creator)?;
-                    db.publish(&creator, &p.key, &p.title, bundle)
+                    let intent = d.artifacts.rounds.intent(&creator, p.execution.as_deref());
+                    db.publish(&creator, &p.key, &p.title, bundle, intent)
                         .map_err(|e| e.to_string())?
                 };
                 let receipt = d.artifacts.receipt(row, None);
                 // Notify only after the store commits, even if the bridge
                 // disconnects before reading its receipt. Never wait for ntfy.
-                if let Some(url) = &receipt.url {
+                let unchanged = change == store::PublishChange::Unchanged;
+                if !unchanged && let Some(url) = &receipt.url {
                     d.push.artifact_published(&d, url);
                 }
                 Ok(ArtifactPublishResult {
                     receipt,
-                    created,
+                    created: change == store::PublishChange::Created,
+                    unchanged,
                     warnings,
                 })
             }

@@ -867,7 +867,8 @@ test('verifies ranges and preserves UTF-16 offsets, line spans and blank lines',
   assert.match(await txt.copyReport(), /hello\n\nworld\n/);
 });
 
-const submitReview = 'Send to creating agent';
+const submitReview = 'Send comments only';
+const requestRevision = 'Request revision';
 const retryReview = 'Retry delivery';
 const checkReview = 'Check receipt';
 const receipt = 'r'.repeat(32);
@@ -945,10 +946,11 @@ test('a refused stale send keeps local saves available; a superseded tab can onl
   const old = review(db, 1, ['a'], options);
   await old.save('before refusal');
   old.open();
-  old.click(submitReview);
+  old.click(requestRevision);
   await tick();
   assert.match(old.text(), /Save or copy drafts before reloading/);
-  assert.ok(!old.findButton(submitReview));
+  assert.ok(!old.findButton(submitReview) && !old.findButton(requestRevision));
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].revisionRequested, undefined);
   old.outside();
   await old.save('after refusal');
   old.open();
@@ -1004,7 +1006,7 @@ test('an unconfirmed, held, accepted or edited submission never joins a carried 
     assert.deepEqual(updated.notes.filter(n => n.number === 1), prior.notes.filter(n => n.number === 1));
     assert.deepEqual(updated.lastSubmission, prior.lastSubmission);
     assert.ok([retryReview, checkReview, 'Reattach #1…'].every(label => !next.findButton(label)));
-    assert.match(next.text(), /Send #2 as external feedback/);
+    assert.match(next.text(), /For #2: Request revision/);
     next.click(submitReview);
     await tick();
     assert.deepEqual(sent, [[1], [2]]);
@@ -1138,7 +1140,7 @@ test('failed automatic persistence leaves the original comments available to cop
   assert.deepEqual(db.rows.get(NOTEBOOK), original);
 });
 
-test('local saves stay private until a single trusted submit and accepted rounds start fresh', async () => {
+test('both actions send directly on one trusted click, with only revision as primary', async () => {
   const db = storage();
   const requests = [];
   const options = {submit(body) { requests.push(JSON.parse(body)); return reply('accepted'); }};
@@ -1147,28 +1149,42 @@ test('local saves stay private until a single trusted submit and accepted rounds
   await s.save('second');
   const staged = structuredClone(db.rows.get(NOTEBOOK).notes);
   s.open();
-  assert.match(s.text(), /Send #1, #2 as external feedback to the creating agent \(creator\)/);
+  assert.match(s.text(), /Edition 1 · For #1, #2: Request revision lets the creating agent \(creator\) publish a changed edition\. Send comments only does not\./);
+  const revise = s.findButton(requestRevision), comments = s.findButton(submitReview);
+  assert.equal(revise.className, 'notebook-primary');
+  assert.notEqual(comments.className, 'notebook-primary');
+  assert.ok(s.labels().indexOf(requestRevision) < s.labels().indexOf(submitReview));
+  s.click(requestRevision, {isTrusted: false});
   s.click(submitReview, {isTrusted: false});
   await tick();
   assert.equal(requests.length, 0);
-  const send = s.findButton(submitReview);
-  s.tap(send);
-  s.tap(send);
+  s.tap(revise);
+  s.tap(revise);
+  s.tap(comments);
   await tick();
-  assert.deepEqual(requests, [{notes: staged}]);
-  assert.match(s.text(), /Sent to the agent or queued/);
+  assert.deepEqual(requests, [{notes: staged, revision: true}]);
+  assert.match(s.text(), /Revision request accepted\. Sent to the agent or queued\./);
+  s.outside();
+  s.open();
+  assert.match(s.text(), /Revision request accepted/);
   assert.deepEqual(s.saved.at(-1), []);
-  assert.equal(s.findButton(submitReview), undefined);
+  assert.ok(!s.findButton(submitReview) && !s.findButton(requestRevision));
   const reopened = shell(db, edition, paragraph, options);
   await tick();
   reopened.open();
+  assert.match(reopened.text(), /Review saved\. Sent to the agent or queued\./);
   assert.ok(reopened.text().includes(receipt));
+  assert.doesNotMatch(reopened.text(), /Revision request accepted/);
+  assert.deepEqual(db.rows.get(NOTEBOOK).lastSubmission, {receipt, status: 'accepted'});
   reopened.outside();
   await reopened.save('third');
+  const third = structuredClone(db.rows.get(NOTEBOOK).notes);
   reopened.open();
   reopened.click(submitReview);
   await tick();
-  assert.deepEqual(requests[1].notes.map(n => n.number), [3]);
+  assert.deepEqual(requests[1], {notes: third});
+  assert.deepEqual(third.map(n => n.number), [3]);
+  assert.match(reopened.text(), /Comments accepted\. Sent to the agent or queued\./);
 });
 
 test('only verified current notes are staged and an open edit must be resolved first', async () => {
@@ -1326,8 +1342,8 @@ test('edited, deleted and earlier-edition held batches never check or retry as a
   }
 });
 
-test('lost retry response can only check the same exact receipt and body, even after reopening', async () => {
-  for (const terminal of ['received', 'accepted']) {
+test('lost retry response can only check the same exact receipt, body and intent after reopening', async () => {
+  for (const [terminal, send] of [['received', requestRevision], ['accepted', submitReview]]) {
     const db = storage();
     const requests = [];
     const options = {submit(body, action) {
@@ -1339,8 +1355,12 @@ test('lost retry response can only check the same exact receipt and body, even a
     const s = shell(db, edition, paragraph, options);
     await s.save('held concern');
     s.open();
-    s.click(submitReview);
+    s.click(send);
     await tick();
+    const revised = send === requestRevision;
+    assert.equal(JSON.parse(requests[0].body).revision, revised ? true : undefined);
+    assert.equal(db.rows.get(NOTEBOOK).notes[0].revisionRequested, revised ? true : undefined);
+    assert.match(s.text(), revised ? /Delivery held for revision request/ : /Delivery held for comments/);
     s.click(retryReview);
     await tick();
     assert.match(s.text(), /Check receipt.*without sending/);
@@ -1353,9 +1373,10 @@ test('lost retry response can only check the same exact receipt and body, even a
     const body = requests[0].body;
     assert.deepEqual(requests, [{body, action: {}}, {body, action: {retry: `${receipt}:0`}},
       {body, action: {receipt}}]);
-    assert.ok([submitReview, retryReview].every(label => !reopened.findButton(label)));
+    assert.ok([submitReview, requestRevision, retryReview].every(label => !reopened.findButton(label)));
     assert.equal(Boolean(reopened.findButton(checkReview)), terminal === 'received');
     assert.equal(db.rows.get(NOTEBOOK).notes.length, terminal === 'received' ? 1 : 0);
+    if (terminal === 'accepted') assert.match(reopened.text(), /Comments accepted/);
   }
 });
 
@@ -1370,7 +1391,7 @@ test('in-progress retry stays read-only until a later exact check confirms held 
   const s = shell(db, edition, paragraph, options);
   await s.save('same concern');
   s.open();
-  for (const label of [submitReview, retryReview, checkReview]) {
+  for (const label of [requestRevision, retryReview, checkReview]) {
     s.click(label);
     await tick();
   }
@@ -1387,6 +1408,7 @@ test('in-progress retry stays read-only until a later exact check confirms held 
   const body = requests[0].body;
   assert.deepEqual(requests, [{body, action: {}}, {body, action: {retry: `${receipt}:0`}},
     {body, action: {receipt}}, {body, action: {receipt}}, {body, action: {retry: `${receipt}:1`}}]);
+  assert.match(reopened.text(), /Revision request accepted\. Sent to the agent or queued\./);
   assert.equal(db.rows.get(NOTEBOOK).notes.length, 0);
 });
 
@@ -1478,5 +1500,5 @@ test('submit size limit counts UTF-8 bytes before sending', async () => {
   for (let i = 0; i < 6; i++) await s.save('風'.repeat(4096));
   s.open();
   assert.match(s.text(), /64 KiB/);
-  assert.equal(s.findButton(submitReview), undefined);
+  assert.ok(!s.findButton(submitReview) && !s.findButton(requestRevision));
 });

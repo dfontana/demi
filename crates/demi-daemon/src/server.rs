@@ -365,6 +365,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                         | rpc_method::PROJECT_HANDBACK_LIVE
                         | rpc_method::PROJECT_TAKE_ARCHIVE
                         | rpc_method::ARTIFACTS_UNPUBLISH
+                        | rpc_method::ARTIFACTS_REQUEST_REVISION
                 ))
         {
             continue;
@@ -974,9 +975,14 @@ impl Refusal for AttachReleaseError {
     }
 }
 
-/// Only the viewer's checked publication transaction calls this, with the
-/// stored edition's exact creator. This is not owner Send or an ownership claim.
-pub(crate) async fn artifact_feedback(d: &Arc<Daemon>, id: &AgentId, text: String) -> &'static str {
+/// Only checked feedback attempts and the scoped TUI revision action enter
+/// here. Never infer a target, sender or request to revise from prompt text.
+pub(crate) async fn artifact_feedback(
+    d: &Arc<Daemon>,
+    id: &AgentId,
+    text: String,
+    revision: Option<demi_protocol::artifact::ArtifactPublication>,
+) -> &'static str {
     let Ok(authority) = d.reg.authority(id) else {
         return "held";
     };
@@ -990,7 +996,26 @@ pub(crate) async fn artifact_feedback(d: &Arc<Daemon>, id: &AgentId, text: Strin
     let Ok(_permit) = d.reg.coordination.admit(&d.reg, None, id, action) else {
         return "held";
     };
-    match ask(d, id, |reply| Cmd::ArtifactFeedback { text, reply }).await {
+    deliver_review(d, id, text, revision, None).await
+}
+
+/// The TUI has already acquired Send admission under the painted project
+/// authority; the viewer uses its own narrow permit above.
+pub(crate) async fn deliver_review(
+    d: &Arc<Daemon>,
+    id: &AgentId,
+    text: String,
+    revision: Option<demi_protocol::artifact::ArtifactPublication>,
+    conversation_generation: Option<u32>,
+) -> &'static str {
+    match ask(d, id, |reply| Cmd::ArtifactFeedback {
+        text,
+        revision,
+        conversation_generation,
+        reply,
+    })
+    .await
+    {
         Ok(_) => "accepted",
         Err(err) if err.no_effect.is_some() => "held",
         // A lost receipt isn't proof that a prompt was never consumed.
@@ -1113,6 +1138,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         if kind == ClientKind::Tui {
             capabilities.push(demi_protocol::conversation::FRESH_CAPABILITY.into());
             capabilities.push(demi_protocol::artifact::ARTIFACT_UNPUBLISH_CAPABILITY.into());
+            capabilities.push(demi_protocol::artifact::ARTIFACT_REVISION_CAPABILITY.into());
             capabilities.push(attachment::CAPABILITY.into());
             if d.cfg.harness.supports_lightweight() {
                 capabilities.push(attachment::PROJECT_CAPABILITY.into());
@@ -1593,7 +1619,7 @@ fn require_artifact_owner_tui(
     } else {
         Err(no_effect(
             NoEffect::Refused,
-            "artifact unpublish is owner TUI only",
+            "this artifact action is owner TUI only",
         ))
     }
 }
@@ -1830,6 +1856,12 @@ async fn call(
             )
         }
         rpc_method::ARTIFACTS_REMOVE => {
+            if !owner {
+                return Err(no_effect(
+                    NoEffect::Refused,
+                    "only the owner can remove a published artifact",
+                ));
+            }
             let p: demi_protocol::artifact::ArtifactRemoveParams = params(p)?;
             let creator = artifact_scope(d, caller_kind, caller_id.as_ref(), p.creator)?
                 .ok_or_else(|| refused("specify the artifact creator"))?;
@@ -1837,6 +1869,14 @@ async fn call(
                 .await
                 .map_err(refused)?;
             ok(demi_protocol::artifact::ArtifactRemoveResult { removed })
+        }
+        rpc_method::ARTIFACTS_REQUEST_REVISION => {
+            require_artifact_owner_tui(caller_kind, caller_id.as_ref())?;
+            ok(
+                crate::artifacts::Artifacts::request_revision(d.clone(), params(p)?)
+                    .await
+                    .map_err(refused)?,
+            )
         }
         rpc_method::ARTIFACTS_UNPUBLISH => {
             require_artifact_owner_tui(caller_kind, caller_id.as_ref())?;
@@ -2733,10 +2773,14 @@ mod tests {
         }
 
         let second = rpc(&mut bridge, publish()).await.result.unwrap();
-        assert!(
-            first["receipt"]["url"] == second["receipt"]["url"],
-            "replacement preserves URL"
-        );
+        assert_eq!(second["unchanged"], true);
+        assert_eq!(first["receipt"], second["receipt"]);
+        let mut changed = publish();
+        changed["params"]["title"] = json!("Changed");
+        assert!(rpc(&mut bridge, changed.clone()).await.error.is_some());
+        changed["params"]["execution"] = json!("2bcd8927-83fb-4a0f-9554-7af1725e97d5");
+        assert!(rpc(&mut bridge, changed).await.error.is_some());
+        target.publication.edition += 1;
         assert_eq!(
             rpc(&mut owner, unpublish(&target)).await.result.unwrap(),
             json!("stale")
@@ -2748,7 +2792,7 @@ mod tests {
             current.instance == first_publication.instance,
             "replacement preserves instance"
         );
-        assert_eq!(current.edition, first_publication.edition + 1);
+        assert_eq!(current, first_publication);
         assert!(
             !second["receipt"]["url"]
                 .as_str()
@@ -2861,10 +2905,22 @@ mod tests {
             rpc(&mut owner, unpublish(&new_scope)).await.result.unwrap(),
             json!("removed")
         );
-        assert_eq!(
+        assert!(
             rpc(
                 &mut bridge,
                 req(rpc_method::ARTIFACTS_REMOVE, json!({"key":"test"}))
+            )
+            .await
+            .error
+            .is_some()
+        );
+        assert_eq!(
+            rpc(
+                &mut owner,
+                req(
+                    rpc_method::ARTIFACTS_REMOVE,
+                    json!({"key":"test", "creator":worker.id})
+                )
             )
             .await
             .result

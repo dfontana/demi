@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type as TypeBox } from "typebox";
@@ -346,23 +347,39 @@ function registerArtifactTool(pi: ExtensionAPI, client: BridgeClient): void {
   pi.registerTool({
     name: "artifact_publish",
     label: "Publish artifact",
-    description: "Publish a review artifact or revision without waiting for approval. Stage only files intended for anyone with the link under $DEMI_ARTIFACT_STAGE/<key>/. List the complete selection explicitly, including the entry, relative to that directory. Reuse reviewed files already there; omit private scratch. Each publication replaces the bundle. The same creator must reuse the key to update the same link. Cite the returned URL. Removing the creator unpublishes its artifacts.",
-    promptSnippet: "Publish selected files for owner review; revise and republish at the same link when comments call for changes.",
+    description: "Publish a finished review artifact after completing investigation, adversarial review, edits, and checks privately, without waiting for approval; publish one finished artifact per round, never progress updates. The owner communicates artifact approval in a comment, direct message, or through your coordinating parent; that does not authorize other actions. Revise only after consuming an explicit current-turn request for this exact target (browser Request revision or TUI Artifacts r), not comments alone, ordinary chat, approval, or a link. Reuse the same key; the same creator must keep it for the same link. Never use a new key to evade the freeze. A link is not owner identity or broader authorization. Stage only files intended for anyone with the link under $DEMI_ARTIFACT_STAGE/<key>/. List the complete selection explicitly, including the entry, relative to that directory. Reuse reviewed files already there; omit private scratch. Each publication replaces the bundle. An unchanged result means the selected effective content, entry, and title already match; it did not create a new edition. Cite the returned URL. Removing the creator unpublishes its artifacts.",
+    promptSnippet: "Publish one finished review artifact without waiting for approval; revise the same key only for a consumed current request, never comments or progress.",
     parameters: TypeBox.Object({
       key: TypeBox.String({ description: "Stable logical key and name of the stage subdirectory" }),
       title: TypeBox.String({ description: "Owner-visible title" }),
       entry: TypeBox.String({ description: "Entry file relative to the key directory" }),
       files: TypeBox.Array(TypeBox.String(), { minItems: 1, description: "Exact files to publish, relative to the key directory; includes the entry" }),
     }, { additionalProperties: false }),
-    async execute(_toolCallId, { key, title, entry, files }, signal) {
-      const result = await client.callWith(method.ARTIFACTS_PUBLISH, { key, title, entry, files }, {
-        signal, deadline: Date.now() + 30_000,
-      });
+    async execute(_toolCallId, { key, title, entry, files }, signal, _onUpdate, ctx) {
+      const execution = ctx.mode === "rpc" ? randomUUID() : undefined;
+      if (execution) markArtifactExecution(ctx, "start", execution);
+      let result;
+      try {
+        result = await client.callWith(method.ARTIFACTS_PUBLISH, {
+          key, title, entry, files, ...(execution === undefined ? {} : { execution }),
+        }, {
+          signal, deadline: Date.now() + 30_000,
+        });
+      } finally {
+        if (execution) markArtifactExecution(ctx, "end", execution);
+      }
       const link = result.receipt.url ?? "(no viewer link)";
-      const summary = [`${result.created ? "Published" : "Updated"} ${result.receipt.key}: ${link}`, ...result.warnings];
+      const change = result.created ? "Published" : result.unchanged ? "Unchanged" : "Updated";
+      const summary = [`${change} ${result.receipt.key}: ${link}`, ...result.warnings];
       return { content: [{ type: "text", text: summary.join("\n") }], details: result };
     },
   });
+}
+
+const ARTIFACT_EXECUTION_STATUS = "demi.artifact_execution.v1";
+
+function markArtifactExecution(ctx: { ui: { setStatus(key: string, text: string): void } }, kind: "start" | "end", id: string): void {
+  ctx.ui.setStatus(ARTIFACT_EXECUTION_STATUS, JSON.stringify({ kind, id }));
 }
 
 function starting(row: AgentRow): boolean {

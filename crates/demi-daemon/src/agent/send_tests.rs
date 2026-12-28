@@ -19,6 +19,50 @@ fn prompt_command(name: &str, action: CommandAction) -> AgentCommand {
 }
 
 #[tokio::test]
+async fn revision_does_not_cross_a_conversation_change_or_interrupt() {
+    let mut world = ConnectedActor::new("review-receipts");
+    let target = demi_protocol::artifact::ArtifactPublication {
+        instance: "private-instance".into(),
+        edition: 4,
+    };
+    for generation in [1, 0] {
+        let (reply, _receipt) = oneshot::channel();
+        let (rejected, rejection) = oneshot::channel();
+        world
+            .actor
+            .command(Cmd::Rpc {
+                command: Box::new(Cmd::ArtifactFeedback {
+                    conversation_generation: Some(generation),
+                    text: "Please revise.".into(),
+                    revision: Some(target.clone()),
+                    reply,
+                }),
+                require_eligible: false,
+                rejected,
+            })
+            .await;
+        if generation != 0 {
+            assert!(matches!(
+                rejection.await,
+                Ok(AdmissionRejection::Refused(_))
+            ));
+            assert!(world.actor.receipts.reviews.is_empty());
+            assert!(world.encoded.lock().unwrap().is_empty());
+        } else {
+            assert!(rejection.await.is_err());
+        }
+    }
+    assert_eq!(world.actor.receipts.reviews.get("request-0"), Some(&target));
+    assert!(
+        matches!(world.encoded.lock().unwrap().as_slice(), [HarnessCommand::Send {
+        text, mode: SendMode::FollowUp, origin: Origin::Human
+    }] if text == "Please revise.")
+    );
+    world.actor.interrupt(None, false).await.unwrap();
+    assert!(world.actor.receipts.reviews.is_empty());
+}
+
+#[tokio::test]
 async fn reserved_panel_send_refused_before_live_preflight_and_after_staged_catalogue() {
     let mut world = ConnectedActor::new("panel-send");
     world.actor.d.panels.test_discovered(&world.actor.id);

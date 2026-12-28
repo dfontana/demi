@@ -152,7 +152,8 @@ pub(super) async fn submit(
         if let Some((creator, text)) = batch.prompt.take() {
             let status = match recipient.upgrade() {
                 Some(d) if !d.closing() => {
-                    crate::server::artifact_feedback(&d, &creator, text).await
+                    crate::server::artifact_feedback(&d, &creator, text, batch.revision.take())
+                        .await
                 }
                 _ => "held",
             };
@@ -337,6 +338,7 @@ mod tests {
                 status: status.to_owned(),
                 attempt,
                 prompt: None,
+                revision: None,
             });
             let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
             let expected = if (status, attempt) == ("held", 4) {

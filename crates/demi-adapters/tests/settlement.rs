@@ -40,6 +40,7 @@ fn settlement_uses_first_matching_rate_limit_error_for_all_outputs() {
     }
     let output = decode(&mut c, json!({"type":"agent_settled", "aborted":false}));
     let [
+        Decoded::Review(demi_adapters::driver::ReviewWitness::Boundary),
         Decoded::Settled(settlement),
         Decoded::Event(AgentEvent::Status { status, detail }),
         Decoded::Event(AgentEvent::Update(SessionUpdate::Notice(notice))),

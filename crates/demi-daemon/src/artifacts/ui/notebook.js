@@ -86,14 +86,17 @@
     ['received', 'accepted', 'held'].includes(r.status) && (!Object.hasOwn(r, 'attempt') ||
       (r.status === 'held' && Number.isSafeInteger(r.attempt) && r.attempt >= 0 && r.attempt <= MAX_ATTEMPT));
 
-  function receiptText({receipt, status}) {
+  function receiptText({receipt, status}, revisionRequested) {
+    const kind = status === 'accepted' && typeof revisionRequested === 'boolean'
+      ? (revisionRequested ? 'Revision request accepted.' : 'Comments accepted.') : 'Review saved.';
     const outcome = status === 'accepted' ? 'Sent to the agent or queued.' :
       status === 'held' ? 'Delivery held. Check Demi before retrying.' :
         'Delivery unconfirmed. Check Demi; do not resend.';
-    return `Review saved. ${outcome} Receipt ${receipt}`;
+    return `${kind} ${outcome} Receipt ${receipt}`;
   }
 
   function validDelivery(note) {
+    if (Object.hasOwn(note, 'revisionRequested') && (note.revisionRequested !== true || unsent(note))) return false;
     if (Object.hasOwn(note, 'submitted') && !validReceipt(note.submitted)) return false;
     if (Object.hasOwn(note, 'batchSize') && (!['held', 'received'].includes(note.submitted?.status) ||
         !positive(note.batchSize) || note.batchSize > MAX_NOTES)) return false;
@@ -114,7 +117,8 @@
         value.notes.length > MAX_NOTES) throw unreadable();
     let previous = 0;
     for (const n of value.notes) {
-      if (!hasKeys(n, ['number', 'anchor', 'request'], ['original', 'submitted', 'batchSize', 'delivery', 'proof']) ||
+      if (!hasKeys(n, ['number', 'anchor', 'request'],
+          ['original', 'submitted', 'batchSize', 'delivery', 'proof', 'revisionRequested']) ||
           ('proof' in n && (!hasKeys(n.proof, ['kind', 'binding']) || !KINDS.has(n.proof.kind) ||
             !bounded(n.proof.binding, 2048))) ||
           !positive(n.number) || !validDelivery(n) ||
@@ -303,6 +307,9 @@
     let popup, backdrop, invoker, inertFrameHost, showingList = false;
     let draft, reattach, warned = false, editorMarked = false;
     let reveal, referenceButtons = [], submissionMessage = '', needsReload = false;
+    // Only the page that observed acceptance knows the action. Receipt
+    // records and the HTTP response stay unchanged for old notebooks.
+    let acceptedHere;
     const changed = () => Boolean(draft && draft.request !== draft.initial);
     const notifySaved = () => savedChanged(snapshot.notes.map(note => note.anchor));
     function clearEditorMark(force = false) {
@@ -631,7 +638,7 @@
       return control;
     }
 
-    async function reconcileBatch(sent, receipt, kind) {
+    async function reconcileBatch(sent, receipt, kind, revisionRequested) {
       // Snapshot was committed before the request. Order receipts by that
       // intent, not response arrival or the edition open in another tab.
       const intent = snapshot.revision;
@@ -646,6 +653,7 @@
           delete next.delivery;
           delete next.batchSize;
           if (receipt) next.submitted = receipt;
+          else delete next.revisionRequested; // definitive refusal of a new send
           // A known held batch may be checked while its retry is still in
           // flight. Keep its exact membership so a later check can finish.
           if (receipt?.status === 'held' || (receipt?.status === 'received' && n.submitted)) {
@@ -670,33 +678,55 @@
         return readRecord(result, id);
       });
       if (newer(snapshot, meta)) failure = conflict().message;
-      if (receipt && !matched) submissionMessage = `${receiptText(receipt)} Local comments were changed in another tab.`;
-      else if (receipt && snapshot.lastSubmission?.receipt !== receipt.receipt) submissionMessage = receiptText(receipt);
+      if (receipt) {
+        const latest = snapshot.lastSubmission?.receipt === receipt.receipt && snapshot.lastSubmission.status === receipt.status;
+        const text = receiptText(receipt, revisionRequested);
+        if (latest && receipt.status === 'accepted') acceptedHere = {receipt: receipt.receipt, revisionRequested};
+        if (!matched && !latest) submissionMessage = `${text} Local comments were changed in another tab.`;
+        else if (!matched) submissionMessage = 'Local comments were changed in another tab.';
+        else if (!latest) submissionMessage = text;
+      }
       notifySaved();
     }
 
     function batchControl(listed, batch, description, kind) {
       const known = kind !== 'send' ? batch[0].submitted : null;
       const attempt = known?.attempt ?? 0;
-      const body = JSON.stringify({notes: batch.map(({number, anchor, request}) => ({number, anchor, request}))});
-      if (new TextEncoder().encode(body).length > 64 * 1024) {
-        popup.append(feedback('Review exceeds 64 KiB. Use Copy all before shortening or deleting comments.'));
-        return;
-      }
+      const notes = batch.map(({number, anchor, request}) => ({number, anchor, request}));
       const numbers = new Set(batch.map(n => n.number));
-      const intent = kind !== 'check' && {...listed, revision: listed.revision + 1,
-        notes: listed.notes.map(n => !numbers.has(n.number) ? n :
-          {...n, delivery: kind === 'retry' ? 'checking' : 'unconfirmed'})};
-      if (intent && remaining(intent) < 0) {
-        popup.append(feedback('Not enough room to save a receipt. Use Copy all before shortening or deleting comments.'));
-        return;
-      }
       const result = feedback();
-      const label = kind === 'retry' ? 'Retry delivery' : kind === 'check' ? 'Check receipt' : 'Send to creating agent';
-      const control = (kind === 'send' ? primaryAction : action)(label, async () => {
+      const limits = new Set();
+      // Both initial actions use the same exact notes, but different intent.
+      // Recovery must use the journaled intent (legacy absence = comments only).
+      const alternatives = kind === 'send' ? [true, false] : [batch[0].revisionRequested === true];
+      const controls = [];
+      for (const revisionRequested of alternatives) {
+        const body = JSON.stringify({notes, ...(revisionRequested && {revision: true})});
+        if (new TextEncoder().encode(body).length > 64 * 1024) {
+          limits.add('Review exceeds 64 KiB. Use Copy all before shortening or deleting comments.');
+          continue;
+        }
+        const intent = kind !== 'check' && {...listed, revision: listed.revision + 1,
+          notes: listed.notes.map(n => !numbers.has(n.number) ? n :
+            {...n, delivery: kind === 'retry' ? 'checking' : 'unconfirmed',
+              ...(revisionRequested && {revisionRequested: true})})};
+        if (intent && remaining(intent) < 0) {
+          limits.add('Not enough room to save a receipt. Use Copy all before shortening or deleting comments.');
+          continue;
+        }
+        const label = kind === 'retry' ? 'Retry delivery' : kind === 'check' ? 'Check receipt' :
+          revisionRequested ? 'Request revision' : 'Send comments only';
+        const control = (kind === 'send' && revisionRequested ? primaryAction : action)(
+          label, () => deliver(control, body, intent, revisionRequested));
+        controls.push(control);
+      }
+      if (controls.length) popup.append(element('p', `Edition ${meta.edition} · ${description}`), actions(...controls), result);
+      for (const reason of limits) popup.append(feedback(reason));
+
+      async function deliver(control, body, intent, revisionRequested) {
         if (!control.isConnected || listed !== snapshot || needsReload) return;
         busy = true;
-        control.disabled = true;
+        for (const button of controls) button.disabled = true;
         warnOnClose();
         result.textContent = kind === 'check' ? 'Checking receipt…' : 'Sending feedback…';
         submissionMessage = '';
@@ -738,9 +768,9 @@
           }
           // Clear only exact accepted notes. Never overwrite a local edit or
           // pull another draft into the accepted/held/unconfirmed batch.
-          try { await reconcileBatch(sent, receipt, kind); }
+          try { await reconcileBatch(sent, receipt, kind, revisionRequested); }
           catch {
-            failure = `${receiptText(receipt)} Could not update local comments. Check Demi before sending again.`;
+            failure = `${receiptText(receipt, revisionRequested)} Could not update local comments. Check Demi before sending again.`;
           }
         } catch {
           if (!needsReload) submissionMessage = kind === 'send' ?
@@ -751,8 +781,7 @@
           warnOnClose();
           if (popup && showingList) list();
         }
-      });
-      popup.append(element('p', description), actions(control), result);
+      }
     }
 
     function submitControls(listed) {
@@ -769,25 +798,26 @@
       for (const batch of recoverable.values()) {
         const first = batch[0], attempt = first.submitted.attempt ?? 0;
         const inProgress = first.submitted.status === 'received';
+        const review = `${first.revisionRequested ? 'revision request' : 'comments'} (${numbers(batch)})`;
         const eligible = batch.every(n => current(n) && n.delivery !== 'changed' &&
           n.submitted.status === first.submitted.status && n.batchSize === first.batchSize &&
-          (n.submitted.attempt ?? 0) === attempt) &&
+          n.revisionRequested === first.revisionRequested && (n.submitted.attempt ?? 0) === attempt) &&
           (!first.batchSize || first.batchSize === batch.length);
         if (!eligible) {
           popup.append(feedback(`Cannot retry ${numbers(batch)}. Retry requires all the unchanged comments from the current edition. Check Demi or use Copy all.`));
         } else if (inProgress) {
           batchControl(listed, batch,
-            `Delivery unconfirmed for ${numbers(batch)}. Check the receipt again without sending feedback.`, 'check');
+            `Delivery unconfirmed for ${review}. Check the receipt again without sending feedback.`, 'check');
         } else if (!first.batchSize || batch.some(n => n.delivery === 'checking')) {
           // Legacy data has no batch count. Verify with the read-only exact
           // receipt endpoint before allowing Retry, just as for a lost reply.
           const description = first.batchSize ?
-            `Last retry unconfirmed for ${numbers(batch)}. Check the receipt without sending feedback again.` :
+            `Last retry unconfirmed for ${review}. Check the receipt without sending feedback again.` :
             `Older held review (${numbers(batch)}). Check the receipt to verify the original batch before you retry. This won't send feedback.`;
           batchControl(listed, batch, description, 'check');
         } else if (attempt < MAX_ATTEMPT) {
           batchControl(listed, batch,
-            `Delivery held for ${numbers(batch)}. Check Demi for the creating agent (${meta.creator}): ` +
+            `Delivery held for ${review}. Check Demi for the creating agent (${meta.creator}): ` +
             'resolve an open decision or held input, resume a stopped agent, or wait for compaction, an active attach, or a ' +
             'coordination change to finish. Then retry this exact batch as external feedback.', 'retry');
         } else {
@@ -796,7 +826,8 @@
       }
       const pending = listed.notes.filter(n => unsent(n) && current(n));
       if (pending.length) batchControl(listed, pending,
-        `Send ${numbers(pending)} as external feedback to the creating agent (${meta.creator}) for follow-up.`, 'send');
+        `For ${numbers(pending)}: Request revision lets the creating agent (${meta.creator}) publish a changed edition. ` +
+        'Send comments only does not.', 'send');
     }
 
     function list(message = '', focusClear = false) {
@@ -807,7 +838,10 @@
       const unsaved = changed() && draft.request.trim() ? draft : null;
       if (snapshot.notes.length || unsaved) copyControls(header, snapshot.notes, unsaved);
       if (message) popup.append(feedback(message));
-      if (snapshot.lastSubmission) popup.append(feedback(receiptText(snapshot.lastSubmission)));
+      if (snapshot.lastSubmission) {
+        const intent = acceptedHere?.receipt === snapshot.lastSubmission.receipt ? acceptedHere.revisionRequested : undefined;
+        popup.append(feedback(receiptText(snapshot.lastSubmission, intent)));
+      }
       if (submissionMessage) popup.append(feedback(submissionMessage));
       if (failure) popup.append(feedback(withDraftHelp(failure)));
       if (draft) {

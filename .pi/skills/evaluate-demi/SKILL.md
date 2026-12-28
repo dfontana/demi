@@ -9,7 +9,9 @@ Read the request, [UX guidance](../../../docs/UX.md) and the evidence from
 [experience-demi](../experience-demi/SKILL.md). Start from what the owner can
 see and do. Use implementation details to investigate a finding afterward.
 For an internal critique, report findings inline without editing or publishing.
-For an owner-facing review artifact, publish it without waiting for approval.
+Stage privately. Finish the investigation, internal reviews, checks and
+edits before publishing one finished owner-facing artifact per round.
+Do not wait for approval or republish to add progress.
 
 ## Decide what needs another pass
 
@@ -41,9 +43,10 @@ Follow [Review artifacts](../../../docs/guide.md#review-artifacts).
 When available, stage only reviewed, sanitized files under
 `$DEMI_ARTIFACT_STAGE/<key>/`. For a single Markdown page call
 `artifact_publish({key, title, entry: "index.md", files: ["index.md"]})`.
-Check the receipt before sharing the link. When comments call for changes,
-have the same creator revise and republish with the same key. Include both
-sides of a comparison because publication replaces the previous bundle.
+Check the receipt before sharing the link. Only a delivered **Request revision** for
+this edition (browser or Artifacts `r`) permits the same creator to replace
+it. Finish and check those edits before publishing once at the same key.
+Include both sides of a comparison; never use a different key to bypass a freeze.
 
 If hosting or the tool is unavailable, give the review inline and state the
 limitation. Do not change daemon settings. Apply feedback the owner sends,

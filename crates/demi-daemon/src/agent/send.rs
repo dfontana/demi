@@ -102,6 +102,10 @@ impl Actor {
         })();
         match admitted {
             Ok(id) => {
+                if !requeue {
+                    self.end_review();
+                    self.receipts.reviews.clear();
+                }
                 self.receipts.clearing.insert(
                     id,
                     Clearing {
@@ -617,6 +621,77 @@ impl Actor {
         }
         self.d.publish_row(&self.id);
         result
+    }
+
+    /// Follow-up like Send, but never start from a dormant queue, drain
+    /// held work, or persist revision authority. Only the exact correlated
+    /// input of this writer can open a round. The text is always wrapped
+    /// by Demi, so no slash command preflight is appropriate here.
+    pub(super) async fn request_revision(
+        &mut self,
+        text: String,
+        target: demi_protocol::artifact::ArtifactPublication,
+        reply: oneshot::Sender<Result<Disposition>>,
+        rejected: Option<oneshot::Sender<AdmissionRejection>>,
+    ) {
+        let ready = async {
+            self.d.panels.check_prompt(&self.id, &text)?;
+            self.validate_prompt(&text)?;
+            if self.stopping.is_some() || self.receipts.reviews.len() >= 128 {
+                return Err("review recipient unavailable".to_owned());
+            }
+            if self.conn.is_none() {
+                let rec = self.record()?;
+                if !matches!(rec.lifecycle, Lifecycle::Parked { .. }) {
+                    return Err(AGENT_NOT_RUNNING.into());
+                }
+                let repo = self.d.writer_repo(&rec).await?;
+                if !self.d.reserve_review(&self.id, repo.as_deref())? {
+                    return Err("no writer slot available for revision".into());
+                }
+                if let Err(error) = self
+                    .execute_launch(LaunchIntent::default(), LaunchPrompts::PreserveHeld)
+                    .await
+                {
+                    self.fail(error.clone());
+                    return Err(error);
+                }
+                Ok((Disposition::Relaunched, InputPolicy::Staged))
+            } else {
+                if !matches!(self.send_probe(self.launch), SendProbe::Ready) {
+                    return Err("review recipient not ready".into());
+                }
+                if self.runtime().ready_for_new_turn() {
+                    self.prepare_workspace_for_turn().await?;
+                }
+                Ok((Disposition::Sent, InputPolicy::Direct))
+            }
+        }
+        .await;
+        let (disposition, policy) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                if let Some(rejected) = rejected {
+                    let _ =
+                        rejected.send(AdmissionRejection::Refused("revision request was not sent"));
+                }
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        drop(rejected);
+        let command = HarnessCommand::Send {
+            text,
+            mode: SendMode::FollowUp,
+            origin: Origin::Human,
+        };
+        let pending = PendingControl::Prompt {
+            reply: Some(reply),
+            disposition,
+        };
+        if let Ok(id) = self.write_correlated(command, pending, policy) {
+            self.receipts.reviews.insert(id, target);
+        }
     }
 
     /// A send to a stopped agent relaunches it; one interrupted mid-turn

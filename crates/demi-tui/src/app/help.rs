@@ -726,6 +726,7 @@ impl App {
                 &[
                     ("j k", "Select or scroll"),
                     ("Enter/y", "Copy review URL"),
+                    ("r", "Request revision (when available)"),
                     ("u", "Review Unpublish (when available)"),
                     ("Ctrl+r", "Refresh"),
                     ("Esc", "Back"),

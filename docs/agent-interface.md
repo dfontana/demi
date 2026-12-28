@@ -35,7 +35,9 @@ The [role prompt](../bridge/src/director-prompt.ts) identifies you and your pare
 | `director_create` | `name, task?` | Director only, on explicit owner request. Returns an independent director’s ID and name. |
 | `prior_sessions` | `before?` | Director only. Lists its own archived Pi session paths, not contents. |
 
-Publish artifacts for owner review without waiting for approval. Have the retained project lead publish the first edition. When comments call for changes, the same creator revises and republishes with the same key and shares the returned link. The owner can approve the artifact in a comment, by direct message or through the coordinating parent. This does not authorize landing or releasing code.
+Finish investigation, internal review, checks and edits privately. Have the retained lead publish **one finished artifact per review round**, without waiting for approval. Never republish to add progress or use a new key to evade a freeze. Retrying an identical publication returns its receipt without a new edition or notification.
+
+Only a follow-up actually receiving **Request revision** from the browser or the owner's Artifacts list (`r`) can replace that edition. In that follow-up, make and check the requested changes first, then publish once as the same creator with the same key. Share the returned link. Comments alone, chat and approval don't unlock a revision. Anyone with the link may request changes to this artifact; the link is not proof of owner identity or authority to land, release or perform unrelated work.
 
 ## Dispatch and shared state
 

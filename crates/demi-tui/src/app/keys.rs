@@ -144,9 +144,9 @@ impl App {
                 self.cancel_copies("Paste canceled");
             }
         }
-        if held_enter && self.artifacts.fence_enter_after_unpublish {
+        if held_enter && self.artifacts.fence_enter_after_artifact_action {
             // A byte-only terminal can repeat Enter as a fresh-looking press.
-            // Never let the tail of confirmation copy the next link or reach chat.
+            // Never let the tail of an artifact action copy the next link or reach chat.
             return None;
         }
         if key.kind == KeyEventKind::Press {
@@ -253,7 +253,7 @@ impl App {
                 }
             }
             InputOwner::Leader => return self.leader_key(key),
-            InputOwner::Pane => self.pane_key(key, original_kind != key.kind),
+            InputOwner::Pane => self.pane_key(key, original_kind != key.kind, held_enter),
             InputOwner::Confirmation => unreachable!(),
         }
         if review_enter
@@ -279,7 +279,11 @@ impl App {
         }
     }
 
-    fn pane_key(&mut self, key: KeyEvent, inferred_arrow: bool) {
+    fn pane_key(&mut self, key: KeyEvent, inferred_arrow: bool, held_enter: bool) {
+        if self.artifact_revision_composing() {
+            self.artifacts_key(key, held_enter);
+            return;
+        }
         if self.try_open_leader(key) {
             return;
         }
@@ -304,7 +308,7 @@ impl App {
             Focus::Inbox => self.inbox_key(key, inferred_arrow),
             Focus::Input => self.input_key(key),
             Focus::Board => self.board_key(key),
-            Focus::Artifacts => self.artifacts_key(key),
+            Focus::Artifacts => self.artifacts_key(key, held_enter),
             _ if self.shared_key(key) => {}
             Focus::Transcript => {
                 if !self.handle_direct_context_key(key) {

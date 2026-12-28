@@ -688,19 +688,22 @@ test('only the shell builds the exact same-origin feedback endpoint', async () =
   const requests = [];
   const app = harness(metadata([node(1, 'review')]), {fetch(url, init) { requests.push({url, init}); }});
   assert.equal(requests.length, 0);
-  const body = '{"notes":[]}';
-  await app.notebook.submit(body);
+  const comments = '{"notes":[]}';
+  const revision = '{"notes":[],"revision":true}';
+  await app.notebook.submit(comments);
+  await app.notebook.submit(revision);
   const base = {
     url: `/feedback/${TOKEN}/9007199254740993`,
     init: {method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error', referrerPolicy: 'origin',
-      headers: {'Content-Type': 'application/json'}, body},
+      headers: {'Content-Type': 'application/json'}, body: comments},
   };
   const receipt = 'r'.repeat(32);
-  await app.notebook.submit(body, {retry: `${receipt}:0`});
-  await app.notebook.submit(body, {receipt});
-  assert.throws(() => app.notebook.submit(body, {retry: `${receipt}:0`, receipt}), /separate actions/);
+  await app.notebook.submit(revision, {retry: `${receipt}:0`});
+  await app.notebook.submit(revision, {receipt});
+  assert.throws(() => app.notebook.submit(revision, {retry: `${receipt}:0`, receipt}), /separate actions/);
   assert.deepEqual(JSON.parse(JSON.stringify(requests)), [base,
-    {url: `${base.url}/retry`, init: {...base.init, headers: {...base.init.headers, 'X-Demi-Feedback-Retry': `${receipt}:0`}}},
-    {url: `${base.url}/receipt`, init: {...base.init, headers: {...base.init.headers, 'X-Demi-Feedback-Receipt': receipt}}},
+    {...base, init: {...base.init, body: revision}},
+    {url: `${base.url}/retry`, init: {...base.init, body: revision, headers: {...base.init.headers, 'X-Demi-Feedback-Retry': `${receipt}:0`}}},
+    {url: `${base.url}/receipt`, init: {...base.init, body: revision, headers: {...base.init.headers, 'X-Demi-Feedback-Receipt': receipt}}},
   ]);
 });

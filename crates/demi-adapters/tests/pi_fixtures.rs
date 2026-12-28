@@ -10,8 +10,11 @@ use demi_adapters::pi::{Decoded, PiCodec};
 use demi_protocol::ids::{AgentId, Timestamp};
 use serde_json::{Value, json};
 
-fn normalized(d: &Decoded) -> Value {
-    match d {
+fn normalized(d: &Decoded) -> Option<Value> {
+    Some(match d {
+        // Review witnesses are sideband only; the recorded display and
+        // receipt snapshots retain their original projection.
+        Decoded::Review(_) => return None,
         Decoded::Event(e) => json!({"event": e}),
         Decoded::Settled(s) => {
             // Workspace feature unification enables serde_json float_roundtrip;
@@ -43,7 +46,7 @@ fn normalized(d: &Decoded) -> Value {
         Decoded::QueueClearFailed { request_id, error } => {
             json!({"queueClearFailed": {"id": request_id, "error": error}})
         }
-    }
+    })
 }
 
 #[test]
@@ -91,8 +94,10 @@ fn fixtures_match_snapshots() {
                 if matches!(d, Decoded::Event(demi_protocol::event::AgentEvent::Raw(_))) {
                     raw += 1;
                 }
-                out.push_str(&normalized(&d).to_string());
-                out.push('\n');
+                if let Some(normalized) = normalized(&d) {
+                    out.push_str(&normalized.to_string());
+                    out.push('\n');
+                }
             }
         }
         let name = path.file_name().unwrap();

@@ -951,7 +951,7 @@ mod tests {
         let reply = br#"{"type":"response","command":"get_entries","id":"d41","success":true,"data":{"entries":[{"type":"message","id":"new","parentId":"leaf","message":{"role":"user","content":"attached"}}],"leafId":"new"}}"#;
         assert!(matches!(
             &d.decode(reply, Timestamp(3))[..],
-            [Output::Hydrated(Ok(entries))] if entries.len() == 1
+            [Output::Review(crate::driver::ReviewWitness::Boundary), Output::Hydrated(Ok(entries))] if entries.len() == 1
         ));
     }
 
@@ -962,11 +962,14 @@ mod tests {
         // Pi's own field order.
         let head =
             br#"{"id":"d1","type":"response","command":"get_entries","success":true,"data":{"#;
+        use crate::driver::ReviewWitness;
+
+        let boundary = Output::Review(ReviewWitness::Boundary);
         let is_notice = |o: &Output, title: &str| matches!(o, Output::Event(AgentEvent::Update(SessionUpdate::Notice(n))) if n.title == title);
-        // Unrequested: just the generic warning.
+        // Unrequested: a boundary and the generic warning.
         let out = d.decode_oversized(head, 9_400_000, Timestamp(2));
         assert!(
-            matches!(&out[..], [o] if is_notice(o, "dropped an oversized Pi record")),
+            matches!(&out[..], [edge, o] if *edge == boundary && is_notice(o, "dropped an oversized Pi record")),
             "{out:?}"
         );
         let input = d
@@ -984,14 +987,15 @@ mod tests {
         ] {
             let out = d.decode_oversized(unrelated, 9_400_000, Timestamp(2));
             assert!(
-                matches!(&out[..], [o] if is_notice(o, "dropped an oversized Pi record")),
+                matches!(&out[..], [edge, o] if *edge == boundary && is_notice(o, "dropped an oversized Pi record")),
                 "{out:?}"
             );
         }
         let out = d.decode_oversized(head, 9_400_000, Timestamp(2));
-        let [notice, Output::Hydrated(Err(e))] = &out[..] else {
+        let [notice, edge, Output::Hydrated(Err(e))] = &out[..] else {
             panic!("{out:?}");
         };
+        assert_eq!(*edge, boundary);
         assert!(
             is_notice(notice, "couldn't load Pi's session after attach"),
             "{notice:?}"
@@ -1000,9 +1004,9 @@ mod tests {
             e,
             "couldn't load Pi's session after attach: response 9.4 MB exceeds the 8 MiB record cap"
         );
-        // A huge agent_end is silent.
+        // A huge agent_end is display-silent, but still closes review.
         let end = br#"{"type":"agent_end","messages":[{"role":"user""#;
-        assert!(d.decode_oversized(end, 9 << 20, Timestamp(3)).is_empty());
+        assert_eq!(d.decode_oversized(end, 9 << 20, Timestamp(3)), [boundary]);
     }
 
     #[test]
@@ -1073,7 +1077,7 @@ mod tests {
         let reply = r#"{"type":"response","id":"d1","command":"prompt","success":true,"data":{"disposition":"handled"}}"#;
         assert!(matches!(
             &d.decode(reply.as_bytes(), Timestamp(2))[..],
-            [Output::Control {
+            [Output::Review(crate::driver::ReviewWitness::Boundary), Output::Control {
                 result: Ok(ControlResponse::Prompt { handled: true, started: false }),
                 ..
             }, Output::Accepted { id, result: Ok(()) }] if id == "d1"
@@ -1104,7 +1108,7 @@ mod tests {
                 json!({"type":"response","id":id,"command":"prompt","success":true,"data":data});
             let result = d.decode(reply.to_string().as_bytes(), Timestamp(2));
             assert!(
-                matches!(result.first(), Some(Output::Control { request_id, result: Ok(ControlResponse::Prompt { started, .. }) }) if request_id == id && *started == (data["disposition"] == "started")),
+                matches!(result.iter().find(|o| matches!(o, Output::Control { .. })), Some(Output::Control { request_id, result: Ok(ControlResponse::Prompt { started, .. }) }) if request_id == id && *started == (data["disposition"] == "started")),
                 "{result:?}"
             );
         }
@@ -1128,6 +1132,7 @@ mod tests {
             assert_eq!(
                 d.decode(&serde_json::to_vec(&reply).unwrap(), Timestamp(2)),
                 [
+                    Output::Review(crate::driver::ReviewWitness::Boundary),
                     Output::Event(AgentEvent::Update(SessionUpdate::Notice(notice))),
                     Output::Control {
                         request_id: "d41".into(),
@@ -1162,7 +1167,7 @@ mod tests {
                 "data":{"isStreaming": false, "model":{"provider":provider,"id":id}, "thinkingLevel":"low"}});
             assert!(matches!(
                 driver.decode(reply.to_string().as_bytes(), Timestamp(2)).as_slice(),
-                [Output::Probed, Output::Control {result: Ok(ControlResponse::SessionState {model, thinking, ..}), ..}]
+                [Output::Review(crate::driver::ReviewWitness::Boundary), Output::Probed, Output::Control {result: Ok(ControlResponse::SessionState {model, thinking, ..}), ..}]
                 if model.as_deref() == expected && thinking.as_deref() == Some("low")
             ));
         }
@@ -1189,13 +1194,16 @@ mod tests {
         d.decode_input(probe.as_bytes(), Timestamp(1));
         let reply = r#"{"type":"response","id":"d1","command":"get_state","success":true,"data":{"isStreaming":false}}"#;
         let out = d.decode(reply.as_bytes(), Timestamp(2));
-        assert!(matches!(out.first(), Some(Output::Probed)));
         assert!(matches!(
-            out.get(1),
-            Some(Output::Control {
-                result: Ok(ControlResponse::SessionState { .. }),
-                ..
-            })
+            out.as_slice(),
+            [
+                Output::Review(crate::driver::ReviewWitness::Boundary),
+                Output::Probed,
+                Output::Control {
+                    result: Ok(ControlResponse::SessionState { .. }),
+                    ..
+                }
+            ]
         ));
         assert_eq!(d.idle(), Idle::Confirmed);
 
@@ -1227,12 +1235,15 @@ mod tests {
         let cleared = r#"{"type":"response","id":"d9","command":"clear_queue","success":true,"data":{"steering":["s1"],"followUp":["f1","f2"]}}"#;
         assert_eq!(
             d.decode(cleared.as_bytes(), Timestamp(2)),
-            [Output::QueueCleared {
-                request_id: "d9".into(),
-                owner: vec!["s1".into(), "f1".into(), "f2".into()],
-                others: Vec::new(),
-                warning: None,
-            }]
+            [
+                Output::Review(crate::driver::ReviewWitness::Boundary),
+                Output::QueueCleared {
+                    request_id: "d9".into(),
+                    owner: vec!["s1".into(), "f1".into(), "f2".into()],
+                    others: Vec::new(),
+                    warning: None,
+                }
+            ]
         );
 
         // What an agent or the director queued never goes to the owner; the

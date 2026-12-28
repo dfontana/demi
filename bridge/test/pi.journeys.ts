@@ -51,7 +51,7 @@ test("Pi injects owner authority for a worker without director capabilities", as
     assert.ok(!h.session.getAllTools().some(({ name }) => name === "director_create"));
     assert.ok(!h.session.getAllTools().some(({ name }) => name === "prior_sessions"));
     assert.ok(!h.session.getAllTools().some(({ name }) => name === "artifact_publish"), "no stage, no tool");
-    assert.match(systemPrompt, /If publication is unavailable, share the review inline and say why/);
+    assert.match(systemPrompt, /If publication is unavailable, share the finished review inline and say why/);
     assert.deepEqual(h.extensionErrors, []);
     h.assertOffline();
   } finally {
@@ -131,17 +131,21 @@ test("prior_sessions is director-only and maps bounded pages as compact JSON", a
 });
 
 test("Pi gives a lead the review loop and forwards only each selected bundle for publication", async () => {
-  const h = await createPiJourneyHarness("worker", { artifactStage: true });
+  const h = await createPiJourneyHarness("worker", { artifactStage: true, setStatus() {} });
   try {
     assert.ok(h.session.getActiveToolNames().includes("artifact_publish"));
     const description = h.session.getToolDefinition("artifact_publish")?.description ?? "";
-    assert.match(description, /without waiting for approval.*complete selection explicitly.*including the entry/);
-    assert.match(description, /omit private scratch.*same creator must reuse the key/);
+    assert.match(description, /finished review artifact after completing investigation, adversarial review, edits, and checks privately, without waiting for approval.*one finished artifact per round/);
+    assert.match(description, /owner communicates artifact approval in a comment, direct message, or through your coordinating parent/);
+    assert.match(description, /explicit current-turn request for this exact target.*browser Request revision or TUI Artifacts r/);
+    assert.match(description, /not comments alone, ordinary chat, approval, or a link.*not owner identity or broader authorization/);
+    assert.match(description, /complete selection explicitly.*including the entry.*omit private scratch/);
+    assert.match(description, /same key.*Never use a new key to evade the freeze.*unchanged result means.*did not create a new edition/);
     const first = { key: "status", title: "Status report", entry: "index.md", files: ["index.md", "diagram.png"] };
     const rounds = [
       { prompt: "Prepare a report for review.", params: first },
-      { prompt: "Review comments for status, edition 1.\nRemove the diagram.", params: { ...first, files: ["index.md"] } },
-      { prompt: "Review comments for status, edition 2.\nClarify the title.", params: { ...first, title: "Milestones", files: ["index.md"] } },
+      { prompt: "Revision requested: status, edition 1.\nRemove the diagram.", params: { ...first, files: ["index.md"] } },
+      { prompt: "Revision requested: status, edition 2.\nClarify the title.", params: { ...first, title: "Milestones", files: ["index.md"] } },
     ];
     const results: { isError?: boolean; result?: { content?: { text?: string }[] } }[] = [];
     h.session.subscribe((event) => {
@@ -154,10 +158,15 @@ test("Pi gives a lead the review loop and forwards only each selected bundle for
       await h.session.prompt(prompt, NO_EXPANSION);
       const systemPrompt = h.script.systemPrompts.at(-1) ?? "";
       assert.match(systemPrompt, /Your parent is the director, Demi/);
-      assert.match(systemPrompt, /When comments call for changes, revise and republish at the same link/);
+      assert.match(systemPrompt, /Finish investigation, internal and adversarial review, edits, and checks privately; publish one finished artifact per round without waiting for approval/);
+      assert.match(systemPrompt, /Revise only after consuming an explicit current-turn request for this exact target/);
     }
-    assert.deepEqual(h.peer.calls.filter(({ method }) => method === "artifacts.publish"),
-      rounds.map(({ params }) => ({ method: "artifacts.publish", params })));
+    const publications = h.peer.calls.filter(({ method }) => method === "artifacts.publish");
+    assert.deepEqual(publications.map(({ method, params }) => {
+      const { execution, ...publicParams } = params;
+      assert.equal(typeof execution, "string", "headless publication carries its private execution correlation");
+      return { method, params: publicParams };
+    }), rounds.map(({ params }) => ({ method: "artifacts.publish", params })));
     assert.deepEqual(results.map((r) => r.isError), [false, false, false]);
     assert.deepEqual(results.map((r) => r.result?.content?.[0]?.text),
       ["Published", "Updated", "Updated"].map((verb) => `${verb} status: http://127.0.0.1:4873/r/fixture/`));

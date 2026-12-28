@@ -989,7 +989,13 @@ fn rejected_commands_and_malformed_records() {
     ] {
         let d = c.decode(bad, Timestamp(0));
         assert!(
-            matches!(d.as_slice(), [Decoded::Event(AgentEvent::Raw(_))]),
+            matches!(
+                d.as_slice(),
+                [
+                    Decoded::Review(demi_adapters::driver::ReviewWitness::Boundary),
+                    Decoded::Event(AgentEvent::Raw(_))
+                ]
+            ),
             "{bad:?} -> {d:?}"
         );
     }

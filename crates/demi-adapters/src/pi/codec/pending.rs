@@ -9,6 +9,7 @@ use demi_protocol::{
 };
 use serde_json::Value;
 
+use super::review::{self, Disposition, UserPrompt};
 use super::{Decoded, PiCodec, wire};
 
 const UNATTRIBUTED_CLEAR: &str =
@@ -37,6 +38,12 @@ enum Location {
     Finished,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewScope {
+    CurrentRun,
+    NewOpeningOnly,
+}
+
 struct Prompt {
     text: Option<String>,
     origin: Option<Origin>,
@@ -45,6 +52,15 @@ struct Prompt {
     follow_up: Option<bool>,
     receipt: Receipt,
     location: Location,
+    /// Old queue rows remain useful to display/clear, not to review. An
+    /// unseen preflight may survive settlement only as a new run opener.
+    review: Option<ReviewScope>,
+}
+
+#[derive(Default)]
+pub(super) struct UserEnd {
+    pub attribution: Option<(Option<Origin>, Option<String>)>,
+    pub review: Option<UserPrompt>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +159,8 @@ impl PendingPrompts {
                 },
                 receipt: Receipt::Pending,
                 location: Location::Unseen,
+                review: (review::plain_prompt(r) && !self.fenced && !self.prompts.contains_key(id))
+                    .then_some(ReviewScope::CurrentRun),
             },
         );
     }
@@ -183,6 +201,11 @@ impl PendingPrompts {
             self.invalidate_other_appends(lane, Some(id));
         }
         let p = self.prompts.get_mut(id).unwrap();
+        // The modern SDK emits the append before its queued disposition.
+        // Tolerate other orders for the ordinary queue, not review proof.
+        if disposition == Some("queued") && p.location == Location::Unseen {
+            p.review = None;
+        }
         if success
             && disposition == Some("queued")
             && p.location == Location::UserSeen
@@ -232,6 +255,13 @@ impl PendingPrompts {
     pub(super) fn fence(&mut self) {
         self.fenced = true;
         self.run_edge();
+        self.invalidate_review();
+    }
+
+    pub(super) fn invalidate_review(&mut self) {
+        for p in self.prompts.values_mut() {
+            p.review = None;
+        }
     }
 
     pub(super) fn confirm_empty(&mut self) {
@@ -251,6 +281,12 @@ impl PendingPrompts {
         self.phase = Phase::Opening;
     }
 
+    pub(super) fn opening_user_for(&self, id: Option<&str>) -> bool {
+        self.phase == Phase::Opening
+            && id
+                .is_some_and(|id| self.started.as_ref().and_then(|(_, p)| p.as_deref()) == Some(id))
+    }
+
     pub(super) fn assistant_start(&mut self) {
         self.phase = Phase::InTurn;
     }
@@ -260,18 +296,27 @@ impl PendingPrompts {
         self.phase = Phase::BetweenTurns;
     }
 
-    pub(super) fn settled(&mut self) {
+    pub(super) fn settled(&mut self, clean_boundary: bool) {
         self.turn_end();
-        // An expanded started prompt must not attribute a later run. Queued
-        // prompts, and independent requests still in preflight, survive.
-        self.prompts
-            .retain(|_, p| matches!(p.receipt, Receipt::Pending | Receipt::Queued));
+        // Pi defers prompt() received while emitting the previous
+        // agent_settled hook until after the native settlement. An unseen
+        // preflight can still prove a *new* opening by its own started
+        // receipt and complete user pair. Never carry a queue observation,
+        // started request, or ambiguous/cancelled identity to a new run.
+        self.prompts.retain(|_, p| {
+            p.review = (p.review == Some(ReviewScope::CurrentRun)
+                && clean_boundary
+                && p.receipt == Receipt::Pending
+                && p.location == Location::Unseen)
+                .then_some(ReviewScope::NewOpeningOnly);
+            matches!(p.receipt, Receipt::Pending | Receipt::Queued)
+        });
     }
 
-    pub(super) fn snapshot(&mut self, r: &Value) -> Vec<QueuedMessage> {
+    pub(super) fn snapshot(&mut self, r: &Value) -> (Vec<QueuedMessage>, bool) {
         let Some(texts) = parse_rows(r) else {
             self.fence();
-            return Vec::new();
+            return (Vec::new(), true);
         };
         let previous = std::mem::take(&mut self.queue);
         let mut changed = false;
@@ -330,7 +375,7 @@ impl PendingPrompts {
                 });
             }
         }
-        self.preview()
+        (self.preview(), false)
     }
 
     fn removal(&mut self, row: Row, steering: bool) -> Removal {
@@ -463,33 +508,85 @@ impl PendingPrompts {
     pub(super) fn user_end(
         &mut self,
         text: &str,
+        finalized: bool,
         out: &mut Vec<Decoded>,
-    ) -> Option<(Option<Origin>, Option<String>)> {
-        if self.phase == Phase::Opening {
+    ) -> UserEnd {
+        let opening = self.phase == Phase::Opening;
+        if opening {
             self.phase = Phase::InTurn;
         }
+        let had_start = self.started.is_some();
         let id = match self.started.take() {
             Some((started, id)) if started == text => id,
             Some(_) => None,
             None => self.user_candidate(text, out),
-        }?;
-        let p = self.prompts.get(&id)?;
+        };
+        let Some((id, p)) = id.and_then(|id| self.prompts.get(&id).map(|p| (id, p))) else {
+            return UserEnd::default();
+        };
         if !matches!(p.location, Location::Unseen | Location::Observed) || self.fenced {
-            return None;
+            return UserEnd::default();
         }
+        let review = if finalized
+            && had_start
+            && p.review.is_some()
+            && self.clearing.is_empty()
+            && self.before_empty.is_none()
+        {
+            self.review_prompt(&id, p, opening, text)
+        } else {
+            None
+        };
         let attribution = (p.origin, p.attachment_prompt_excerpt.clone());
         // The started/legacy response already accepted its prompt. For a
         // queued delivery require both halves of the evidence, in either
         // order. An early user event alone does not resolve preflight.
         if p.receipt == Receipt::Pending && p.location == Location::Observed {
             self.prompts.get_mut(&id).unwrap().location = Location::UserSeen;
-            return None;
+            return UserEnd {
+                attribution: None,
+                review,
+            };
         }
         if p.receipt == Receipt::Queued {
             out.push(Decoded::Consumed(id.clone()));
         }
         self.finish_prompt(&id);
-        Some(attribution)
+        UserEnd {
+            attribution: Some(attribution),
+            review,
+        }
+    }
+
+    fn review_prompt(&self, id: &str, p: &Prompt, opening: bool, text: &str) -> Option<UserPrompt> {
+        let disposition = match (opening, p.location, p.receipt) {
+            // A different unresolved preflight could have rewritten its
+            // input to the same opening even if its submitted text differed.
+            (true, Location::Unseen, Receipt::Started | Receipt::Pending)
+                if self.prompts.iter().all(|(other, p)| {
+                    other == id
+                        || p.receipt == Receipt::Queued
+                        || matches!(p.location, Location::Finished | Location::UserSeen)
+                }) =>
+            {
+                Disposition::Started
+            }
+            // An observed row can only get here through an attributed
+            // removal latched at user start. Equal remaining rows make
+            // text-based removals insufficient for the stronger witness.
+            (false, Location::Observed, Receipt::Queued | Receipt::Pending)
+                if p.review == Some(ReviewScope::CurrentRun)
+                    && self.queue.iter().flatten().all(|row| row.text != text) =>
+            {
+                Disposition::Queued
+            }
+            _ => return None,
+        };
+        Some(UserPrompt {
+            id: id.to_owned(),
+            disposition,
+            awaiting_receipt: p.receipt == Receipt::Pending,
+        })
     }
 
     fn user_candidate(&mut self, text: &str, out: &mut Vec<Decoded>) -> Option<String> {

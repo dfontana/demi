@@ -1014,7 +1014,7 @@ async fn artifact_feedback_reaches_exact_worker_under_either_handler() {
     async fn outcome(d: &Arc<Daemon>, id: &AgentId, text: &str) -> &'static str {
         tokio::time::timeout(
             Duration::from_secs(5),
-            artifact_feedback(d, id, text.into()),
+            artifact_feedback(d, id, text.into(), None),
         )
         .await
         .expect("feedback did not return a status")
@@ -1030,7 +1030,7 @@ async fn artifact_feedback_reaches_exact_worker_under_either_handler() {
     ) {
         let (d, id) = (d.clone(), id.clone());
         let delivery =
-            tokio::spawn(async move { artifact_feedback(&d, &id, "review".into()).await });
+            tokio::spawn(async move { artifact_feedback(&d, &id, "review".into(), None).await });
         let Cmd::Rpc { command, .. } = tokio::time::timeout(Duration::from_secs(5), mailbox.recv())
             .await
             .expect("feedback did not reach the publisher")
@@ -1038,7 +1038,13 @@ async fn artifact_feedback_reaches_exact_worker_under_either_handler() {
         else {
             panic!("missing actor admission")
         };
-        let Cmd::ArtifactFeedback { text, reply } = *command else {
+        let Cmd::ArtifactFeedback {
+            text,
+            reply,
+            revision: None,
+            conversation_generation: None,
+        } = *command
+        else {
             panic!("feedback must not enter as generic Send")
         };
         assert_eq!(text, "review");
@@ -1106,6 +1112,54 @@ async fn artifact_feedback_reaches_exact_worker_under_either_handler() {
         d.reg.require_agent(&t.sibling.id).unwrap().lifecycle,
         stopped
     );
+}
+
+#[test]
+fn artifact_revision_requires_the_owner_tui_and_its_exact_painted_audience() {
+    let (_tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    let request = json!({
+        "target":{
+            "creator": t.worker.id, "key":"report",
+            "publication":{"instance":"demo","edition":1},
+            "scope":t.lead.id, "scope_kind":"subtree",
+            "lineage":[t.worker.id,t.lead.id,t.root.id],
+        },
+        "request":"Change the last paragraph.",
+        "conversation_generation":0,
+        "authority":t.fence(0),
+    });
+    let admit = |kind, caller, params: &Value| {
+        admit_rpc(
+            &d,
+            rpc_method::ARTIFACTS_REQUEST_REVISION,
+            params,
+            caller,
+            Some(kind),
+        )
+    };
+    assert!(admit(ClientKind::Tui, None, &request).is_ok());
+    for (kind, caller) in [
+        (ClientKind::Cli, None),
+        (ClientKind::Tui, Some(&t.worker.id)),
+        (ClientKind::Bridge, Some(&t.worker.id)),
+        (ClientKind::Mcp, Some(&t.root.id)),
+    ] {
+        assert!(admit(kind, caller, &request).is_err());
+    }
+    for fence in [
+        Value::Null,
+        t.fence(1),
+        json!({"leadId":t.sibling.id,"revision":0}),
+    ] {
+        let mut changed = request.clone();
+        changed["authority"] = fence;
+        assert!(admit(ClientKind::Tui, None, &changed).is_err());
+    }
+    d.reg
+        .open_request(&question("decision", &t.worker.id, 100), 1)
+        .unwrap();
+    assert!(admit(ClientKind::Tui, None, &request).is_err());
 }
 
 #[test]
