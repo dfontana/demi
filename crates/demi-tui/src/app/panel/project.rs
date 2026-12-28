@@ -5,7 +5,7 @@ use crate::literal::safe_inline;
 use demi_protocol::{
     agent::McpSel,
     mcp::McpTransport,
-    project::{ProjectMcpCatalog, ProjectMcpCatalogParams, ProjectMcpSelection},
+    project::{ProjectMcpCatalog, ProjectMcpCatalogParams, ProjectMcpEntry, ProjectMcpSelection},
 };
 
 pub(super) struct ProjectSheet {
@@ -22,49 +22,26 @@ impl ProjectSheet {
     }
 }
 
-pub(super) fn row_prefix(row: &PanelRow) -> String {
-    row.state
-        .as_ref()
-        .map_or_else(String::new, |state| format!("{state} · "))
-}
-
-pub(super) fn focused_detail(
-    row: Option<&PanelRow>,
-    width: usize,
-    budget: usize,
-) -> (Vec<Line<'static>>, bool) {
-    let Some(row) = row else {
-        return (vec![], true);
-    };
-    let Some(source) = row.details.first() else {
+// A named default runs in the private lead directory. Never silently
+// substitute a same-name repository server, or drop a missing default.
+fn defaults(catalog: &ProjectMcpCatalog) -> (Vec<ProjectMcpEntry>, bool) {
+    let McpSel::Names(names) = &catalog.default else {
         return (vec![], false);
     };
-    if budget == 0 {
-        return (vec![], false);
-    }
-    // Selectable names are printable ASCII, including internal spaces. Hard
-    // wrap the exact text so repeated spaces aren't elided at a word break.
-    let mut lines = Vec::new();
-    let clipped = row_prefix(row).width() + row.label.width() > width;
-    let selectable = row
-        .actions
+    let rows: Vec<_> = catalog
+        .servers
         .iter()
-        .any(|action| action.direct && action.disabled_reason.is_none());
-    if clipped && selectable && row.label.is_ascii() {
-        lines.extend(row.label.as_bytes().chunks(width).map(|chunk| {
-            Line::styled(
-                std::str::from_utf8(chunk).expect("ASCII name").to_owned(),
-                theme::OWNER,
-            )
-        }));
-    }
-    let complete = (!clipped || !lines.is_empty()) && lines.len() < budget;
-    lines.truncate(budget.saturating_sub(1));
-    let prefix = format!("{} · ", source.label);
-    let tail =
-        super::super::inbox::compact_tail(&source.value, width.saturating_sub(prefix.width()));
-    lines.push(Line::styled(format!("{prefix}{tail}"), theme::MUTED));
-    (lines, complete)
+        .filter(|entry| {
+            entry.repository_id.is_none()
+                && entry.transport != McpTransport::Invalid
+                && names.contains(&entry.name)
+        })
+        .cloned()
+        .collect();
+    let missing = names
+        .iter()
+        .any(|name| !rows.iter().any(|entry| &entry.name == name));
+    (rows, missing)
 }
 
 fn valid_offered(catalog: &ProjectMcpCatalog) -> usize {
@@ -97,6 +74,19 @@ impl App {
             .sheet
             .as_ref()
             .is_some_and(|s| s.project.is_some())
+    }
+
+    pub(in crate::app) fn project_mcp_default_counts(&self) -> Option<(usize, usize)> {
+        let catalog = self
+            .panels
+            .sheet
+            .as_ref()?
+            .project
+            .as_ref()?
+            .catalog
+            .as_ref()?;
+        let (enabled, missing) = defaults(catalog);
+        (!missing).then(|| (enabled.len(), valid_offered(catalog)))
     }
 
     pub(in crate::app) fn open_project_mcp(&mut self, slash: bool) {
@@ -250,9 +240,11 @@ impl App {
                 else {
                     return;
                 };
-                if let Some((previous, false)) = self.project_mcp_choice(&params) {
-                    servers.clone_from(&previous.servers);
-                }
+                servers = match self.project_mcp_choice(&params) {
+                    Some((previous, false)) => previous.servers.clone(),
+                    Some((_, true)) => return,
+                    None => defaults(catalog).0,
+                };
                 match servers.binary_search_by(|row| row.name.cmp(&entry.name)) {
                     Ok(i) => {
                         servers.remove(i);
@@ -277,116 +269,95 @@ impl App {
         let s = self.panels.sheet.as_ref().expect("project sheet");
         let project = s.project.as_ref().expect("project sheet");
         let choice = self.project_mcp_choice(&project.params);
-        let reset = PanelAction {
-            action_ref: "default".into(),
-            label: "Use default".into(),
-            key: Some("D".into()),
-            direct: false,
-            disabled_reason: None,
-        };
         let mut view = PanelView {
             instance: "project-mcp".into(),
             rev: s.view.as_ref().map_or(0, |view| view.rev.wrapping_add(1)),
-            title: "/mcp · New project".into(),
+            title: "/mcp".into(),
             summary: None,
             rows: vec![],
-            actions: if choice.is_some() {
-                vec![reset]
-            } else {
-                vec![]
-            },
+            actions: vec![],
             job: None,
         };
+        let mut notice = s.notice.clone();
+        let mut action = choice.map(|_| ("default", "Defaults", "D"));
         if let Some(catalog) = &project.catalog {
-            view.actions.push(PanelAction {
-                action_ref: "none".into(),
-                label: "Disable all".into(),
-                key: Some("N".into()),
-                direct: false,
-                disabled_reason: None,
-            });
-            view.summary = Some(match choice {
-                Some((_, true)) => "MCP changed · review exact choices".into(),
-                Some((selection, false)) if selection.servers.is_empty() => {
-                    "Exact: None · this draft only".into()
+            let (enabled, blocked) = match choice {
+                Some((selection, stale)) => (selection.servers.clone(), stale),
+                None => defaults(catalog),
+            };
+            notice = match (blocked, choice.is_some()) {
+                (true, true) if enabled.is_empty() => {
+                    action = Some(("none", "Keep off", "N"));
+                    "MCP changed · N to keep off"
                 }
-                Some((selection, false)) => format!(
-                    "Exact: {} selected · this draft only",
-                    selection.servers.len()
-                ),
-                None => match catalog.default {
-                    McpSel::None => "Default: Off · this draft only".into(),
-                    McpSel::Inherit => "Default: Inherit · this draft only".into(),
-                    McpSel::Names(_) => "Default: Named · this draft only".into(),
-                },
-            });
+                (true, true) => "MCP changed · D to reset",
+                (true, false) => "A default is missing or shadowed",
+                _ => "",
+            }
+            .into();
+            if choice.is_none() && (blocked || valid_offered(catalog) == 0) {
+                action = Some(("none", "Disable all", "N"));
+            }
             for (i, entry) in catalog.servers.iter().enumerate() {
-                let transport = match entry.transport {
-                    McpTransport::Stdio => "stdio",
-                    McpTransport::Http => "http",
-                    McpTransport::Invalid => "invalid",
-                };
-                let selected = choice.is_some_and(|(selection, _)| {
-                    selection.servers.iter().any(|row| row.name == entry.name)
-                });
-                let stale = choice.is_some_and(|(_, stale)| stale);
-                let source = if entry.repository_id.is_some() {
-                    "Repo"
-                } else {
-                    "Global"
-                };
-                let default = choice.is_none()
-                    && source == "Global"
-                    && matches!(&catalog.default, McpSel::Names(names) if names.contains(&entry.name));
-                let state = if entry.transport == McpTransport::Invalid {
+                let selected = enabled.contains(entry);
+                let invalid = entry.transport == McpTransport::Invalid;
+                let state = if invalid {
                     "Invalid"
-                } else if stale && selected {
-                    "Previous"
                 } else if selected {
-                    "On"
-                } else if default {
-                    "Named"
-                } else if choice.is_none() || stale {
-                    "Available"
+                    "Enabled"
                 } else {
                     "Off"
                 };
-                let mut disabled_reason = None;
-                let caption = if entry.transport == McpTransport::Invalid {
-                    disabled_reason = Some("invalid definition".into());
-                    "Select"
-                } else if choice.is_none() || stale {
-                    "Select only this"
-                } else if selected {
-                    "Disable"
-                } else {
-                    if choice.is_some_and(|(selection, _)| selection.servers.len() >= MAX_ROWS) {
-                        disabled_reason = Some("selection full".into());
-                    }
-                    "Enable"
-                };
                 view.rows.push(PanelRow {
-                    id: format!("server-{i}"),
+                    // Invalid overlong definitions can share a truncated label.
+                    id: if invalid {
+                        format!("i:{i}")
+                    } else {
+                        format!("s:{}", entry.name)
+                    },
                     label: safe_inline(&entry.name),
-                    group: Some(source.into()),
+                    group: None,
                     state: Some(state.into()),
-                    details: vec![PanelDetail {
-                        label: format!("{source} · {transport}"),
-                        value: safe_inline(&entry.source),
-                    }],
-                    actions: vec![PanelAction {
-                        action_ref: format!("toggle-{i}"),
-                        label: caption.into(),
-                        disabled_reason,
-                        direct: true,
-                        key: None,
-                    }],
+                    details: vec![],
+                    actions: if blocked || invalid {
+                        vec![]
+                    } else {
+                        vec![PanelAction {
+                            action_ref: format!("toggle-{i}"),
+                            label: if selected {
+                                "Disable"
+                            } else if entry.repository_id.is_some() {
+                                "Enable (repo)"
+                            } else {
+                                "Enable"
+                            }
+                            .into(),
+                            disabled_reason: None,
+                            direct: true,
+                            key: None,
+                        }]
+                    },
                 });
             }
+            if view.rows.is_empty() && !blocked {
+                notice = "No configured servers".into();
+            }
+        }
+        if let Some((action_ref, label, key)) = action {
+            view.actions.push(PanelAction {
+                action_ref: action_ref.into(),
+                label: label.into(),
+                key: Some(key.into()),
+                direct: false,
+                disabled_reason: None,
+            });
         }
         let s = self.panels.sheet.as_mut().expect("project sheet");
+        s.notice = notice;
         s.view = Some(view);
-        s.select(0);
+        if s.project.as_ref().is_some_and(|p| p.catalog.is_some()) {
+            s.select(0);
+        }
         s.visible = None;
         self.dirty = true;
     }

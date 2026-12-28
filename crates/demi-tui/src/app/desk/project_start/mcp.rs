@@ -13,8 +13,12 @@ pub(super) struct Choice {
 }
 
 impl Choice {
+    fn same_repository(&self, repository: Option<&str>) -> bool {
+        self.repository.as_deref().map(Path::new) == repository.map(Path::new)
+    }
+
     fn needs_review(&self, repository: Option<&str>) -> bool {
-        self.changed || self.repository.as_deref() != repository
+        self.changed || !self.same_repository(repository)
     }
 }
 
@@ -44,7 +48,7 @@ impl App {
         if !self.desk.lightweight.mcp_supported {
             Some("MCP unavailable · draft kept")
         } else if mcp.needs_review(draft.repository.as_deref()) {
-            Some("Review MCP before sending · draft kept")
+            Some("MCP changed · review with /mcp")
         } else {
             None
         }
@@ -59,12 +63,14 @@ impl App {
         let clickable =
             self.input_owner() == InputOwner::Desk && self.project_mcp_controls_available();
         let status = match &draft.mcp {
-            None if clickable || self.project_mcp_panel_active() => "default".into(),
+            None if clickable || self.project_mcp_panel_active() => self
+                .project_mcp_default_counts()
+                .map_or_else(|| "default".into(), |(n, total)| format!("{n}/{total}")),
             None => return None,
             Some(mcp) if mcp.needs_review(draft.repository.as_deref()) => "review".into(),
             Some(mcp) => format!("{}/{}", mcp.selection.servers.len(), mcp.offered),
         };
-        Some((format!("mcp {status} · draft"), clickable))
+        Some((format!("mcp {status}"), clickable))
     }
 
     pub(in crate::app) fn project_mcp_context(&self) -> Option<(ProjectMcpCatalogParams, u64)> {
@@ -121,7 +127,7 @@ impl App {
     ) {
         if let Some(draft) = self.desk.lightweight.drafts.get_mut(&params.director_id)
             && let Some(mcp) = &mut draft.mcp
-            && mcp.repository == params.repository
+            && mcp.same_repository(params.repository.as_deref())
         {
             mcp.changed |= mcp.selection.global_sha256 != catalog.global_sha256
                 || !mcp
@@ -142,7 +148,7 @@ impl App {
             .drafts
             .get_mut(&params.director_id)
             .and_then(|draft| draft.mcp.as_mut())
-            && mcp.repository == params.repository
+            && mcp.same_repository(params.repository.as_deref())
         {
             mcp.changed = true;
         }

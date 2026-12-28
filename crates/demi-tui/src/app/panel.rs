@@ -927,7 +927,7 @@ impl App {
             .map(|s| {
                 // Reserve title cells for list controls even with long names.
                 if s.project.is_some() {
-                    "New project".into()
+                    "Draft".into()
                 } else {
                     self.agent_label(&s.id, width.saturating_sub(22).max(4))
                 }
@@ -1054,11 +1054,6 @@ impl App {
                     ));
                 }
                 status
-            } else if s.project.is_some() {
-                v.summary
-                    .iter()
-                    .map(|summary| Line::styled(brief_label(summary, width), theme::MUTED))
-                    .collect()
             } else {
                 Vec::new()
             };
@@ -1068,23 +1063,27 @@ impl App {
                     width,
                 );
             }
-            if s.project.is_some() {
-                let limit = if s.notice.is_empty() {
-                    usize::from(slots >= 3)
-                } else {
-                    slots.saturating_sub(1).clamp(1, 2).min(slots)
-                };
-                status.truncate(limit);
-            } else {
-                status.truncate(slots);
+            status.truncate(slots);
+            // Two long draft names can share every visible cell. Keep Space
+            // unbound unless the complete focused name is also visible.
+            let mut row_reviewed = true;
+            if s.project.is_some()
+                && let Some(row) = s.row()
+                && row.label.len() >= width
+                && row.label.is_ascii()
+                && !row.actions.is_empty()
+            {
+                row_reviewed = row.label.len().div_ceil(width) + 2 <= slots;
+                if row_reviewed {
+                    status.extend(row.label.as_bytes().chunks(width).map(|part| {
+                        Line::styled(
+                            std::str::from_utf8(part).expect("ASCII").to_owned(),
+                            theme::OWNER,
+                        )
+                    }));
+                }
             }
-            let (detail, row_reviewed) = if s.project.is_some() {
-                let budget = slots.saturating_sub(status.len() + 1 + usize::from(!editing));
-                project::focused_detail(s.row(), width, budget)
-            } else {
-                (vec![], true)
-            };
-            let max_hints = slots.saturating_sub(1 + status.len() + detail.len()).min(3);
+            let max_hints = slots.saturating_sub(1 + status.len()).min(3);
             let mut bindings = vec![];
             let hints = if editing || s.blocked || s.possible_effect() || s.refresh_after_apply {
                 vec![]
@@ -1092,7 +1091,7 @@ impl App {
                 s.hints(v, width, max_hints, row_reviewed, &mut bindings)
             };
             let rows = s.matches();
-            let row_slots = slots.saturating_sub(status.len() + hints.len() + detail.len());
+            let row_slots = slots.saturating_sub(status.len() + hints.len());
             // Leave one transcript line above the popup when we can do so
             // without losing the filter, status, action hints or last result.
             let room = (row_slots - usize::from(row_slots > 1)).min(POPUP_ROWS);
@@ -1100,12 +1099,8 @@ impl App {
                 .iter()
                 .position(|r| Some(&r.id) == s.selected.as_ref())
                 .unwrap_or_default();
-            if rows.is_empty() && room > 0 {
-                if s.project.is_none() || !v.rows.is_empty() {
-                    lines.push(Line::styled("No matching rows", theme::MUTED));
-                } else if v.summary.is_some() {
-                    lines.push(Line::styled("No configured servers", theme::MUTED));
-                }
+            if rows.is_empty() && room > 0 && (s.project.is_none() || !v.rows.is_empty()) {
+                lines.push(Line::styled("No matching rows", theme::MUTED));
             }
             rows_start = lines.len() as u16;
             for r in rows
@@ -1114,17 +1109,8 @@ impl App {
                 .take(room)
             {
                 let mut line = Line::default();
-                if s.project.is_some() {
-                    let prefix = project::row_prefix(r);
-                    let room = width.saturating_sub(prefix.width());
-                    line.push_span(Span::styled(prefix, theme::MUTED));
-                    line.push_span(Span::styled(brief_label(&r.label, room), theme::ACCENT));
-                    line.push_span(Span::raw(" "));
-                } else {
-                    line.push_span(Span::styled(format!("{} ", r.label), theme::ACCENT));
-                }
-                let inline_state = r.state.as_ref().filter(|_| s.project.is_none());
-                for text in [inline_state, r.group.as_ref()].into_iter().flatten() {
+                line.push_span(Span::styled(format!("{} ", r.label), theme::ACCENT));
+                for text in [r.state.as_ref(), r.group.as_ref()].into_iter().flatten() {
                     line.push_span(Span::styled(format!("· {text} "), theme::MUTED));
                 }
                 if Some(&r.id) == s.selected.as_ref() {
@@ -1134,7 +1120,6 @@ impl App {
                 rows_height += 1;
             }
             s.cancel_shown = cancel_line.is_some_and(|line| line < status.len());
-            lines.extend(detail);
             lines.extend(status);
             lines.extend(hints);
             if room > 0 && width > 2 && !editing {

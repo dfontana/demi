@@ -470,7 +470,7 @@ fn project_mcp_draft_keeps_general_untouched_and_gates_the_opening_at_all_widths
     const TEXT: &str = "Keep  this exact opening";
     const REPLY: &str = "The selected server is ready.";
     for (rows, cols) in [(22, 40), (28, 54), (24, 120)] {
-        let world = world("");
+        let world = world_with_mcp("'inherit'", "");
         let mut owner = world.client();
         let director = ensure_director(&mut owner);
         let agent_dir = world.path("home/.pi/agent");
@@ -494,19 +494,30 @@ fn project_mcp_draft_keeps_general_untouched_and_gates_the_opening_at_all_widths
             t.shown("selected") && !t.shown("Repository path") && !t.shown("Repository · none")
         });
         tui.key(b"/mcp\r");
-        show(&mut tui, "Available · alpha");
-        assert!(tui.shown("Repo") && tui.shown("http"), "{}", tui.screen());
+        show(&mut tui, "alpha · Off");
+        for text in [
+            "/mcp · Draft · ↑/↓ choose · / filter",
+            "beta · Off",
+            "gamma · Off",
+            "Space: Enable (repo)",
+            "mcp 0/3",
+        ] {
+            assert!(tui.shown(text), "{text}: {}", tui.screen());
+        }
+        assert_eq!(tui.shown("r refresh"), cols >= 54, "{}", tui.screen());
+        assert!(!tui.shown(".mcp.json") && !tui.shown("N: Disable all"));
         tui.key(b" ");
-        show(&mut tui, "On · alpha");
+        show(&mut tui, "alpha · Enabled");
+        assert!(tui.shown("Space: Disable · D: Defaults"));
         tui.key(ESC);
-        show(&mut tui, "mcp 1/3 · draft");
+        show(&mut tui, "mcp 1/3");
         tui.paste(TEXT.as_bytes());
         show(&mut tui, TEXT);
         tui.key(&[ESC, b" cp"].concat());
-        show(&mut tui, "On · alpha");
+        show(&mut tui, "alpha · Enabled");
         tui.key(ESC);
         tui.wait_for("unchanged exact draft", WAIT, |t| {
-            t.shown(TEXT) && t.shown("mcp 1/3 · draft")
+            t.shown(TEXT) && t.shown("mcp 1/3")
         });
         assert_eq!(
             owner.ok(AGENTS_LIST, json!({})).as_array().unwrap().len(),

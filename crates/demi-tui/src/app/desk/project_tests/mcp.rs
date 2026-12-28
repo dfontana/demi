@@ -15,7 +15,7 @@ fn draft() -> App {
 pub(super) fn catalog() -> ProjectMcpCatalog {
     ProjectMcpCatalog {
         global_sha256: Some("b".repeat(64)),
-        default: McpSel::Names(vec!["wiki".into()]),
+        default: McpSel::Inherit,
         servers: vec![
             ProjectMcpEntry {
                 name: "files".into(),
@@ -76,22 +76,38 @@ fn existing_sheet_controls_pin_only_explicit_rows_and_keep_the_prompt() {
         finish(&mut app, Some("/fixture/shared project"), catalog());
         let view = paint(&mut app, width, height);
         for expected in [
-            "/mcp · New project",
-            "Available · files",
-            "stdio",
-            ".mcp.json",
-            "Space: Select only this",
+            "/mcp · Draft · ↑/↓ choose · / filter",
+            "files · Off",
+            "wiki · Off",
+            "broken · Invalid",
+            "Space: Enable (repo)",
             "Esc panel close",
+            "mcp 0/2",
         ] {
             assert!(
                 view.contains(expected),
                 "missing {expected:?} at {width}x{height}:\n{view}"
             );
         }
-        assert!(!view.contains("Enter send"));
-        assert!(view.contains("Invalid · broken"));
-        keys(&mut app, " ");
-        assert!(paint(&mut app, width, height).contains("On · files"));
+        assert_eq!(view.contains("r refresh"), width >= 54, "{view}");
+        for clutter in [
+            "Enter send",
+            "· draft",
+            ".mcp.json",
+            "stdio",
+            "D:",
+            "N:",
+            "Restart",
+            "Re-authenticate",
+        ] {
+            assert!(!view.contains(clutter), "{clutter}: {view}");
+        }
+        keys(&mut app, "RA ");
+        let enabled = paint(&mut app, width, height);
+        assert!(
+            enabled.contains("files · Enabled") && enabled.contains("Space: Disable · D: Defaults"),
+            "{enabled}"
+        );
         keys(&mut app, "jj"); // invalid definition cannot be enabled
         paint(&mut app, width, height);
         keys(&mut app, " ");
@@ -105,7 +121,7 @@ fn existing_sheet_controls_pin_only_explicit_rows_and_keep_the_prompt() {
         );
         assert!(app.pending.is_none());
         assert_eq!(app.editor.text(), "Unrelated General draft");
-        assert!(paint(&mut app, width, height).contains("mcp 2/2 · draft"));
+        assert!(paint(&mut app, width, height).contains("mcp 2/2"));
         let (params, key) = create(&mut app, "");
         assert_eq!(params.text, "Plan the fixture, not General");
         assert_eq!(params.mcp.as_ref().unwrap().servers, catalog().servers[..2]);
@@ -121,11 +137,61 @@ fn existing_sheet_controls_pin_only_explicit_rows_and_keep_the_prompt() {
             Err(OperationError::Unconfirmed("No correlated receipt".into())),
         );
         let held = paint(&mut app, width, height);
-        assert!(held.contains("Start not confirmed") && held.contains("mcp 2/2 · draft"));
+        assert!(held.contains("Start not confirmed") && held.contains("mcp 2/2"));
         assert!(held.contains("Plan the fixture, not General"));
         keys(&mut app, " cp");
         assert!(!app.project_mcp_panel_active());
         assert!(app.panel_work().is_none());
+    }
+}
+
+#[test]
+fn toggling_pins_other_named_globals_but_never_substitutes_a_repository_winner() {
+    let mut app = draft();
+    app.set_project_repository_argument("/fixture/shared project");
+    app.open_project_mcp(false);
+    let mut named = catalog();
+    named.default = McpSel::Names(vec!["wiki".into()]);
+    finish(&mut app, Some("/fixture/shared project"), named.clone());
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("wiki · Enabled") && view.contains("mcp 1/2"),
+        "{view}"
+    );
+    keys(&mut app, " ");
+    assert!(paint(&mut app, 40, 22).contains("mcp 2/2"));
+    esc(&mut app);
+    let (params, _) = create(&mut app, "Keep the named global.");
+    assert_eq!(params.mcp.unwrap().servers, named.servers[..2]);
+
+    for hidden in ["files", "missing"] {
+        let mut app = draft();
+        app.set_project_repository_argument("/fixture/shared project");
+        app.open_project_mcp(false);
+        let mut inventory = named.clone();
+        inventory.default = McpSel::Names(vec![hidden.into()]);
+        finish(&mut app, Some("/fixture/shared project"), inventory);
+        let view = paint(&mut app, 40, 22);
+        assert!(
+            view.contains("mcp default") && view.contains("N: Disable all"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("mcp 0/2") && !view.contains("Space: Enable"),
+            "{view}"
+        );
+        keys(&mut app, " ");
+        assert!(paint(&mut app, 40, 22).contains("mcp default"));
+        keys(&mut app, "N");
+        let view = paint(&mut app, 40, 22);
+        assert!(
+            view.contains("Space: Enable (repo)") && view.contains("mcp 0/2"),
+            "{view}"
+        );
+        keys(&mut app, " ");
+        esc(&mut app);
+        let (params, _) = create(&mut app, "Choose the repository winner.");
+        assert_eq!(params.mcp.unwrap().servers, [named.servers[0].clone()]);
     }
 }
 
@@ -146,7 +212,7 @@ fn slash_and_footer_use_one_local_sheet_with_explicit_empty_and_reset() {
     keys(&mut app, "N");
     esc(&mut app);
     assert_eq!(app.project_draft_editor().unwrap().0.text(), "");
-    assert!(paint(&mut app, 40, 22).contains("mcp 0/0 · draft"));
+    assert!(paint(&mut app, 40, 22).contains("mcp 0/0"));
     let hit = app
         .desk
         .hits
@@ -157,7 +223,7 @@ fn slash_and_footer_use_one_local_sheet_with_explicit_empty_and_reset() {
     app.mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y);
     app.mouse(MouseEventKind::Up(MouseButton::Left), hit.x, hit.y);
     finish(&mut app, None, empty);
-    assert!(paint(&mut app, 40, 22).contains("D: Use default"));
+    assert!(paint(&mut app, 40, 22).contains("D: Defaults"));
     keys(&mut app, "D");
     esc(&mut app);
     let (params, _) = create(&mut app, "Use unchanged defaults.");
@@ -176,6 +242,21 @@ fn slash_and_footer_use_one_local_sheet_with_explicit_empty_and_reset() {
     let selection = params.mcp.expect("explicit empty is not absent");
     assert!(selection.servers.is_empty());
     assert_eq!(selection.global_sha256, catalog().global_sha256);
+}
+
+#[test]
+fn identical_truncated_invalid_rows_never_trap_navigation() {
+    let mut app = draft();
+    let mut inventory = catalog();
+    let mut invalid = inventory.servers.pop().unwrap();
+    invalid.name = format!("{}…", "a".repeat(96));
+    inventory.servers.splice(..0, [invalid.clone(), invalid]);
+    app.open_project_mcp(false);
+    finish(&mut app, None, inventory);
+    paint(&mut app, 40, 22);
+    keys(&mut app, "jj");
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("Space: Enable (repo)"), "{view}");
 }
 
 #[test]
@@ -208,14 +289,11 @@ fn long_focused_names_are_reviewable_before_enabling_either_definition() {
         } else {
             assert!(view.contains(&first));
         }
-        assert!(
-            view.contains("Repo · stdio") && view.contains("Space: Select only this"),
-            "{view}"
-        );
+        assert!(view.contains("Space: Enable"), "{view}");
         keys(&mut app, "j");
         let view = paint(&mut app, width, height);
         assert!(
-            view.contains("-Bravo") && view.contains("Global · http"),
+            view.contains("-Bravo") && view.contains("Space: Enable"),
             "{view}"
         );
         keys(&mut app, " ");
@@ -223,6 +301,38 @@ fn long_focused_names_are_reviewable_before_enabling_either_definition() {
         let (params, _) = create(&mut app, "");
         assert_eq!(params.mcp.unwrap().servers[0].name, second);
     }
+}
+
+#[test]
+fn stale_explicit_empty_can_stay_off_without_enabling_named_defaults() {
+    let mut app = draft();
+    let mut named = catalog();
+    named.default = McpSel::Names(vec!["wiki".into()]);
+    app.open_project_mcp(false);
+    finish(&mut app, None, named.clone());
+    keys(&mut app, "j");
+    assert!(paint(&mut app, 40, 22).contains("Space: Disable"));
+    keys(&mut app, " r");
+    named.global_sha256 = Some("e".repeat(64));
+    named.servers[1].sha256 = "e".repeat(64);
+    finish(&mut app, None, named.clone());
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("MCP changed · N to keep off") && view.contains("N: Keep off"),
+        "{view}"
+    );
+    assert!(!view.contains("D: Defaults") && !view.contains("wiki · Enabled"));
+    keys(&mut app, "DN");
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("mcp 0/2") && view.contains("D: Defaults"),
+        "{view}"
+    );
+    esc(&mut app);
+    let (params, _) = create(&mut app, "Keep MCP off.");
+    let selection = params.mcp.unwrap();
+    assert!(selection.servers.is_empty());
+    assert_eq!(selection.global_sha256, named.global_sha256);
 }
 
 #[test]
@@ -242,7 +352,7 @@ fn known_stale_refusal_blocks_start_until_explicit_review() {
         app.project_create_done(key, Err(OperationError::Refused(reason.into())));
         let view = paint(&mut app, 40, 22);
         assert!(
-            view.contains("mcp review · draft") && view.contains("Retain the refusable opening."),
+            view.contains("mcp review") && view.contains("Retain the refusable opening."),
             "{view}"
         );
         assert!(!view.contains("Enter send"), "{view}");
@@ -252,7 +362,7 @@ fn known_stale_refusal_blocks_start_until_explicit_review() {
         finish(&mut app, None, catalog());
         let view = paint(&mut app, 40, 22);
         assert!(
-            view.contains("Esc panel close") && view.contains("mcp review · draft"),
+            view.contains("Esc panel close") && view.contains("mcp review"),
             "{view}"
         );
         keys(&mut app, "D");
@@ -282,17 +392,17 @@ fn failed_catalog_names_the_source_without_exposing_error_details_and_marks_revi
         app.open_project_mcp(false);
         finish(&mut app, None, catalog());
         paint(&mut app, 40, 22);
-        keys(&mut app, "N");
+        keys(&mut app, " ");
         keys(&mut app, "r");
         let request = read(&mut app, None);
         app.desk_read_done(request, Err(error.into()));
         let view = paint(&mut app, 40, 22);
         assert!(
-            view.contains(summary) && view.contains("mcp review · draft"),
+            view.contains(summary) && view.contains("mcp review"),
             "{view}"
         );
         assert!(
-            view.contains("D: Use default") && !view.contains("internal details"),
+            view.contains("D: Defaults") && !view.contains("internal details"),
             "{view}"
         );
         assert!(
@@ -316,16 +426,16 @@ fn footer_counts_all_valid_definitions_not_filtered_rows_or_general() {
     enter(&mut app);
     let filtered = paint(&mut app, 40, 22);
     assert!(
-        filtered.contains("wiki") && !filtered.contains("· files"),
+        filtered.contains("wiki") && !filtered.contains("files ·"),
         "{filtered}"
     );
     keys(&mut app, " ");
-    assert!(paint(&mut app, 40, 22).contains("mcp 1/3 · draft"));
-    keys(&mut app, "N");
+    assert!(paint(&mut app, 40, 22).contains("mcp 1/3"));
+    keys(&mut app, " ");
     esc(&mut app);
-    assert!(paint(&mut app, 40, 22).contains("mcp 0/3 · draft"));
+    assert!(paint(&mut app, 40, 22).contains("mcp 0/3"));
     app.dismiss_project_desk();
-    assert!(!paint(&mut app, 40, 22).contains("mcp 0/3 · draft"));
+    assert!(!paint(&mut app, 40, 22).contains("mcp 0/3"));
 }
 
 #[test]
@@ -344,16 +454,22 @@ fn stale_catalog_after_cancel_refresh_and_source_switch_cannot_rebind() {
         app.desk_read_done(bad, Ok(DeskReadResult::ProjectMcpCatalog(catalog())));
         let view = paint(&mut app, 40, 22);
         assert!(view.contains("Reading MCP definitions"), "{view}");
-        assert!(!view.contains("Select only this"), "{view}");
+        assert!(!view.contains("Space: Enable"), "{view}");
     }
     app.desk_read_done(current, Ok(DeskReadResult::ProjectMcpCatalog(catalog())));
     paint(&mut app, 40, 22);
     keys(&mut app, " ");
     esc(&mut app);
+    app.set_project_repository_argument("/before/./");
+    let equivalent = paint(&mut app, 40, 22);
+    assert!(
+        equivalent.contains("mcp 1/2") && !equivalent.contains("MCP changed"),
+        "{equivalent}"
+    );
     app.set_project_repository_argument("/after");
     app.paste("The source changed.");
     let page = paint(&mut app, 40, 22);
-    assert!(page.contains("Review MCP before sending"), "{page}");
+    assert!(page.contains("MCP changed · review with /mcp"), "{page}");
     assert!(!page.contains("Enter send"));
     enter(&mut app);
     assert!(app.pending.is_none());
@@ -363,15 +479,21 @@ fn stale_catalog_after_cancel_refresh_and_source_switch_cannot_rebind() {
     finish(&mut app, Some("/after"), shifted.clone());
     let view = paint(&mut app, 40, 22);
     assert!(
-        view.contains("Previous · files") && view.contains("Space: Select only this"),
+        view.matches("MCP changed").count() == 1
+            && view.contains("MCP changed · D to reset")
+            && view.contains("D: Defaults")
+            && !view.contains("Space: Enable"),
         "{view}"
     );
+    keys(&mut app, " "); // no implicit replacement by name
     esc(&mut app);
-    assert!(paint(&mut app, 40, 22).contains("mcp review · draft"));
+    assert!(paint(&mut app, 40, 22).contains("mcp review"));
     app.open_project_mcp(false);
     finish(&mut app, Some("/after"), shifted.clone());
     paint(&mut app, 40, 22);
-    keys(&mut app, " "); // confirm the new definition rather than following its name silently
+    keys(&mut app, "D");
+    assert!(paint(&mut app, 40, 22).contains("Space: Enable"));
+    keys(&mut app, " ");
     esc(&mut app);
     let (params, _) = create(&mut app, "");
     assert_eq!(params.mcp.unwrap().servers, [shifted.servers[0].clone()]);

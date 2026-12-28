@@ -1659,7 +1659,7 @@ impl App {
         } else if stale_choices {
             Some(("Launch choices unavailable · draft kept", theme::ATTENTION))
         } else if let Some(reason) = mcp_block {
-            Some((reason, theme::ATTENTION))
+            (!panel).then_some((reason, theme::ATTENTION))
         } else if let Some((error, _)) = draft.error.as_ref() {
             Some((*error, theme::ATTENTION))
         } else if !current {
@@ -1767,6 +1767,7 @@ impl App {
                 )
             });
             if let Some(notice) = feedback.or(reset).or(notice)
+                && mcp_block.is_none()
                 && area.height >= 5
             {
                 let lines = demi_render::wrap::wrap_line(notice, usize::from(area.width));

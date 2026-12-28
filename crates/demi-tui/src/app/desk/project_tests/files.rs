@@ -110,13 +110,15 @@ fn files_share_the_stashed_and_uncertain_mcp_draft() {
     app.open_project_mcp(false);
     super::mcp::finish(&mut app, None, super::mcp::catalog());
     paint(&mut app, 40, 22);
-    keys(&mut app, "N");
+    keys(&mut app, " ");
+    paint(&mut app, 40, 22);
+    keys(&mut app, " ");
     esc(&mut app);
     app.stash_project_prompt();
     assert!(!app.project_has_files());
-    assert!(!paint(&mut app, 40, 22).contains("mcp 0/2 · draft"));
+    assert!(!paint(&mut app, 40, 22).contains("mcp 0/2"));
     app.stash_project_prompt();
-    assert!(paint(&mut app, 40, 22).contains("mcp 0/2 · draft"));
+    assert!(paint(&mut app, 40, 22).contains("mcp 0/2"));
     let (params, key) = create(&mut app, "Use this file.");
     assert_eq!(params.files.as_ref().unwrap().draft, *draft(&target));
     assert!(params.mcp.as_ref().unwrap().servers.is_empty());
@@ -126,7 +128,7 @@ fn files_share_the_stashed_and_uncertain_mcp_draft() {
     );
     let held = paint(&mut app, 40, 22);
     assert!(
-        held.contains("mcp 0/2 · draft") && held.contains("1 file in first prompt"),
+        held.contains("mcp 0/2") && held.contains("1 file in first prompt"),
         "{held}"
     );
     release(&mut app);
