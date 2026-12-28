@@ -1,6 +1,5 @@
 {
   "title": "Artifacts · Atlas subtree",
-  "working_tree": true,
   "caption": "Static hand-edited project-scope example, not a capture or live publication. Entries may have different creators; navigation scope never implies publication ownership.",
   "note": "The exact project list can include registered child publishers; a worker chat scopes to that worker’s subtree. An artifact published by the director in General is not in the Atlas project scope, even if a worker prepared it. Enter opens on the TUI host (the remote machine over SSH). Use y instead to copy the link through your terminal. If a scope is empty or stale, the list never broadens. The examples below show Copy and Unpublish in the separate worker list.",
   "actions": [

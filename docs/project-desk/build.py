@@ -384,7 +384,7 @@ def echo_png(cells):
     return b"".join(chunks)
 
 
-CURRENT_VERSION = "v0.1.8"
+CURRENT_VERSION = "v0.1.9"
 CURRENT_ILLUSTRATION = f"{CURRENT_VERSION} illustration"
 WORKING_ILLUSTRATION = "Current working-tree illustration · unreleased"
 
@@ -883,7 +883,7 @@ def keyref():
     out += rule(
         "The big changes",
         "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>Space q</b> quits a clean TUI immediately; only a nonempty unsent local draft or the exact TUI-local ID needed to inspect an unsettled handoff/operation opens <b>Quit Demi?</b>. An empty New project composer, other active agents, or an attached Pi alone do not; <b>q quit TUI</b> accepts the warning. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
-        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. From General, choose General in the <b>Space p</b> target chooser and press Enter; <b>Space p · General</b> shows only <b>a Artifacts</b> for that director across <b>/new</b>. From a project/topic/Overview or exact worker chat, <b>Space p a</b> keeps that selected project or worker subtree. In the working tree, <b>Enter</b> asks the TUI host to open the link (the remote host over SSH). <b>y</b> copies the link to the latest edition; <b>Ctrl+r</b> refreshes only that scope, and <b>u</b> opens an edition-pinned Unpublish review. Stale scope never falls back or retries; changed or missing unpublish targets report <b>No unpublish: changed or gone</b>. <b>Space a</b> opens Agent: <b>a</b> attaches/rejoins, <b>r</b> resumes, <b>p</b> parks, <b>w</b> wakes and <b>c</b> compacts immediately when eligible. Resume shows <b>r resume</b> only when it may release held input. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> likewise acts immediately on eligible members of the addressed registered branch; only a Resume that may release held input needs an explicit review. Set aside and Set aside list are retired, not aliases. No shifted twins.",
+        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. From General, choose General in the <b>Space p</b> target chooser and press Enter; <b>Space p · General</b> shows only <b>a Artifacts</b> for that director across <b>/new</b>. From a project/topic/Overview or exact worker chat, <b>Space p a</b> keeps that selected project or worker subtree. <b>Enter</b> asks the TUI host to open the link (the remote host over SSH). <b>y</b> copies the link to the latest edition; <b>Ctrl+r</b> refreshes only that scope, and <b>u</b> opens an edition-pinned Unpublish review. Stale scope never falls back or retries; changed or missing unpublish targets report <b>No unpublish: changed or gone</b>. <b>Space a</b> opens Agent: <b>a</b> attaches/rejoins, <b>r</b> resumes, <b>p</b> parks, <b>w</b> wakes and <b>c</b> compacts immediately when eligible. Resume shows <b>r resume</b> only when it may release held input. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> likewise acts immediately on eligible members of the addressed registered branch; only a Resume that may release held input needs an explicit review. Set aside and Set aside list are retired, not aliases. No shifted twins.",
         "These are current bindings, not aliases for the retired keys. Direct means immediate <em>in the owning context</em>, not a key that overrides every dialog.",
     )
     out += rule(
@@ -953,6 +953,7 @@ def keyref():
                 ("Space n", "Open a local draft from General", "blankproject"),
                 ("n", "Open a local draft at top of Desk", "blankproject"),
                 ("/repo · Space c r", "Choose an implementation source in this draft", "repofield"),
+                ("/mcp · Space c p", "Choose initial MCP servers offline in this draft", "cdraft"),
                 ("Enter", "Send the first nonblank prompt when offered", "newproject"),
                 ("Enter check status", "Read the same unconfirmed start", "startunconfirmed"),
             ],
@@ -985,7 +986,7 @@ def keyref():
                 ("Space p w", "Read Workspace details", "workspace"),
                 ("Space p e", "Open external review when eligible", "review"),
                 ("Space p a", "List this exact worker subtree’s artifacts", "artifacts"),
-                ("Enter", "Ask the TUI host to open the review (working tree)", "artifacts"),
+                ("Enter", "Ask the TUI host to open the review", "artifacts"),
                 ("y", "Copy the link to the latest edition", "copiedurl"),
                 ("u", "Open Unpublish artifact? for the selected edition", "unpublish"),
                 ("Ctrl+r", "Refresh this exact artifact scope", "artifacts"),
@@ -1161,7 +1162,7 @@ def design():
     )
     out += rule(
         "03 · Echo",
-        "The upper edge of the composer is the activity line. Echo pulses in place beside the label: 16 steps of 50 ms, a 0.80 s loop. It uses at most seven cells; with four, five or six free cells, show the center three, five or five. Below four there are no dots. The rest of the rule stays still. Echo indicates confirmed work, not percent complete. The header identifies the recipient and state. The line shows work by others without counting the recipient again. Open the Project Desk with Space w for the full tree. Reduced motion keeps the thin rule and the same activity text.",
+        "The upper edge of the composer is the activity line. Echo pulses in place beside the label: 16 steps of 50 ms, a 0.80 s loop. It uses at most seven cells; with four, five or six free cells, show the center three, five or five. Below four there are no dots. The rest of the rule stays still. Echo indicates confirmed work by the addressed agent or its descendants, even in a folded branch. A sibling project does not animate this chat. The header identifies the recipient and state. The line shows work by others without counting the recipient again. Open the Project Desk with Space w for the full tree. Reduced motion keeps the thin rule and the same activity text.",
         "Stop on stale evidence, offline, or when only questions remain. Do not animate UI requests as agent work. An unknown outcome takes priority over ordinary status. A one-line draft in the 54×28 working chat leaves 21 rows for conversation. "
         + a("xbusy", "Try activity →")
         + " · "
@@ -1181,7 +1182,7 @@ def design():
     )
     out += rule(
         "05 · Inbox, Updates & Issues",
-        "<b>Inbox</b> holds decisions. <b>Updates</b> contains the latest unacknowledged, verified complete report for each project; its badge counts reports. <b>Issues</b> holds local diagnostics and checks. None of them indicates who is working or promises a connection.",
+        "<b>Inbox</b> holds decisions and unresolved blocked handoffs. Opening a lead does not dismiss its handoff. <b>Updates</b> contains the latest unacknowledged, verified complete report for each project; its badge counts reports. <b>Issues</b> holds local diagnostics and checks. None of them indicates who is working or promises a connection.",
         "A report is a successful direct-lead settlement whose exact first line is <code>Outcome: complete</code> and whose remaining body is nonblank. <code>Outcome: chat</code>, <code>Outcome: blocked</code>, malformed or unverifiable outcomes never become Updates. The verified header is hidden in the lead’s Quiet chat and report excerpts, but remains in All/raw and Pi’s transcript; delivered text is unchanged.",
         "Open a report to its exact visible detail. <b>a</b> acknowledges only that detail and advances; frozen detail retains its original Turn N. <b>l Lead &amp; ack</b> or clicking the available <b>Lead &amp; ack</b> acknowledges only after navigation succeeds. Loading, unavailable or already-covered detail offers <b>l Lead</b> without acknowledgment. No bulk action is offered; a checkpoint does not mark chat read, acknowledge delivery, answer Inbox or change folds. "
         + a("updates", "Try Updates →"),
@@ -1199,7 +1200,7 @@ def design():
     )
     out += rule(
         "07 · Publications follow their creator",
-        "The selected project or chat limits the list. From General, choose the exact General target and press Enter; <b>Space p · General</b> has only <b>a Artifacts</b> and shows that director across /new. Project/topic/Overview uses the selected project; an exact worker chat uses its worker subtree. The agent that actually published an artifact owns it and receives its feedback. A director can publish from General even when a worker prepared the staging files; a project list may not show that publication. Deleting the worker does not remove a director-owned artifact. In the working tree, <b>Enter</b> asks the machine running the TUI to open the review, even over SSH. It does not confirm that a browser loaded the page. <b>y</b> copies the receipt’s link to its latest edition, <b>Ctrl+r</b> refreshes only the scope, and <b>u</b> opens edition-pinned Unpublish; confirm with Enter or a deliberate click on the painted action, or Esc to cancel. Unpublish revokes link access and deletes saved feedback, but already-sent input remains sent. If the target changed or disappeared, show <b>No unpublish: changed or gone</b> and do not substitute another artifact. Use <b>Review artifacts</b> in the owner guide for exact-creator lookup and removal. " + a("artifacts", "Read the artifact example →"),
+        "The selected project or chat limits the list. From General, choose the exact General target and press Enter; <b>Space p · General</b> has only <b>a Artifacts</b> and shows that director across /new. Project/topic/Overview uses the selected project; an exact worker chat uses its worker subtree. The agent that actually published an artifact owns it and receives its feedback. A director can publish from General even when a worker prepared the staging files; a project list may not show that publication. Deleting the worker does not remove a director-owned artifact. <b>Enter</b> asks the machine running the TUI to open the review, even over SSH. It does not confirm that a browser loaded the page. <b>y</b> copies the receipt’s link to its latest edition, <b>Ctrl+r</b> refreshes only the scope, and <b>u</b> opens edition-pinned Unpublish; confirm with Enter or a deliberate click on the painted action, or Esc to cancel. Unpublish revokes link access and deletes saved feedback, but already-sent input remains sent. If the target changed or disappeared, show <b>No unpublish: changed or gone</b> and do not substitute another artifact. Use <b>Review artifacts</b> in the owner guide for exact-creator lookup and removal. " + a("artifacts", "Read the artifact example →"),
     )
     out += rule(
         "08 · Five reference grids",

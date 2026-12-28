@@ -1,6 +1,6 @@
 {
   "title": "New project thinking",
-  "caption": "Inherit is independent of Model. The picker offers launch levels, not levels verified against the selected model.",
+  "caption": "Type to filter as soon as the picker opens. Inherit is independent of Model. The picker offers launch levels, not levels verified against the selected model.",
   "note": "Pi may clamp explicit thinking. If a saved choice is no longer supported, sending is blocked instead of silently falling back; choose Inherit to clear the override.",
   "actions": [
     [
@@ -16,9 +16,9 @@
   ],
   "screens": {
     "54": [
-      "{pine-bold}Choose thinking{}",
+      "{pine-bold}Choose launch thinking · request{}",
       "{muted}New project directly under Demi",
-      "",
+      "{muted}Type to filter · Pi may adjust level",
       "{pine-bold}› Inherit{}",
       "  off",
       "  minimal",
@@ -46,9 +46,9 @@
       "{muted}Enter select · Esc cancel"
     ],
     "p": [
-      "{pine-bold}Choose thinking{}",
+      "{pine-bold}Choose launch thinking · request{}",
       "{muted}New project directly under Demi",
-      "",
+      "{muted}Type to filter · Pi may adjust level",
       "{pine-bold}› Inherit{}",
       "  off",
       "  minimal",
@@ -88,9 +88,9 @@
       "{muted}Enter select · Esc cancel"
     ],
     "k": [
-      "{pine-bold}Choose thinking{}",
+      "{pine-bold}Choose launch thinking · request{}",
       "{muted}New project directly under Demi",
-      "",
+      "{muted}Type to filter · Pi may adjust level",
       "{pine-bold}› Inherit{}",
       "  off",
       "  minimal",
@@ -112,9 +112,9 @@
       "{muted}Enter select · Esc cancel"
     ],
     "80": [
-      "{pine-bold}Choose thinking{}",
+      "{pine-bold}Choose launch thinking · request{}",
       "{muted}New project directly under Demi",
-      "",
+      "{muted}Type to filter · Pi may adjust level",
       "{pine-bold}› Inherit{}",
       "  off",
       "  minimal",
@@ -138,9 +138,9 @@
       "{muted}Enter select · Esc cancel"
     ],
     "120": [
-      "{pine-bold}Choose thinking{}",
+      "{pine-bold}Choose launch thinking · request{}",
       "{muted}New project directly under Demi",
-      "",
+      "{muted}Type to filter · Pi may adjust level",
       "{pine-bold}› Inherit{}",
       "  off",
       "  minimal",

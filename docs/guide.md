@@ -35,7 +35,7 @@ Type chords in sequence, not together. In Normal mode, **Space** opens commands 
 | Take over or check a project | `Space p h` toggles **Take over** / **Hand back**; `Space p c` reads current handler and any retained receipt without retry. Take over reviews only an actual open request. |
 | Tell whether this chat is busy | The dots above the composer animate for confirmed work by the addressed agent or its descendants, even in a folded branch. General covers that director’s whole tree. A project or worker chat excludes its parent and siblings. The terminal’s [program status](#terminal-features) still covers the whole dashboard. |
 | See the full worker tree | `Space w` opens Project Desk. Expand or collapse a lead with Right/Left or its triangle. This replaces the separate chat activity view; `Space c a` is no longer a command. |
-| Open Updates, Inbox or Issues | `Space u`, `Space i` or `Space l`. Updates lists verified complete project reports; Inbox is decisions; Issues holds local diagnostics and Check reminders. |
+| Open Updates, Inbox or Issues | `Space u`, `Space i` or `Space l`. Updates lists verified complete project reports; Inbox holds decisions and blocked handoffs; Issues holds local diagnostics and Check reminders. |
 | Stash or restore the exact draft | In Normal mode, `Space c s` toggles the current chat/topic draft immediately. Restore works only into an empty composer and never overwrites either draft. Remove attachments before stashing or restoring in chat. A New project stash keeps the files. |
 | Act on an agent or branch | `Space a r/p/w/c` resumes, parks, wakes or compacts eligible selected agents. `Space t r/p/w/c` targets the addressed agent and its registered descendants; Resume shows a target-bound review if it may release held input. |
 | Interrupt a mistaken turn | `Space a x` immediately requests interruption of just the addressed agent (the director in General), like `Ctrl+C` in chat. Children keep working. Wait for idle and check the draft for returned queue text before sending a correction. For the whole branch, use `Space t x` then Enter. |
@@ -58,13 +58,31 @@ If a repository is refused, compare `jj root` and `jj workspace list -T 'if(curr
 
 **Choose initial MCP servers.** Open `/mcp` in the blank composer, or use `Space c p` in Normal mode over an existing draft. This reads the Pi agent directory's `mcp.json` and, only with a verified repository, its `.mcp.json`. It does not query the director's writer or connect to a server. Repository definitions win by name, including invalid entries. The draft panel supports up to 100 distinct names including invalid rows, from regular, non-symlink files of at most 1 MiB each. Selectable names are 1–96 printable ASCII characters without leading or trailing spaces. The footer shows selections over valid choices in the full draft catalog, not just filtered matches. Review the source before selecting: a server can run a command or contact a remote service with your user's authority. Space toggles the highlighted server. `Enable (repo)` means the definition comes from the selected repository. The first toggle pins the resulting list, keeping any other enabled global defaults. Turn off the last server to explicitly disable all; when toggling isn't possible, use `N` if offered. `D` restores ordinary defaults. Esc returns to the draft. If a source changed, reset with `D` and choose again, or use `N` when offered to keep all servers off.
 
-An explicit choice, even none, needs the compatible Pi MCP extension. Fixed launcher options such as `--mcp`, `--no-mcp`, `--no-extensions` or `--agent-dir` conflict. To use a different Pi profile, set `PI_CODING_AGENT_DIR` consistently before starting the daemon. An explicit `--approve` applies to the private working directory, not the bound source. Before starting, keep the selected files unchanged, including whitespace. Demi checks the choices at Start and waits for the new headless writer's confirmation before submitting input. If a lead exists but startup fails, restore the original configuration and compatible extension before **Resume**; don't create a duplicate. The initial choices apply once. Later [live panel](#native-extension-panels) changes, including disabling everything, follow the Pi session through reload, Resume and Attach. If you recovered the opening without sending it, Pi may need a first prompt before panel changes can persist.
+An explicit choice, even none, needs the [compatible Pi MCP extension](#project-mcp-requirements). Fixed launcher options such as `--mcp`, `--no-mcp`, `--no-extensions` or `--agent-dir` conflict. To use a different Pi profile, set `PI_CODING_AGENT_DIR` consistently before starting the daemon. An explicit `--approve` applies to the private working directory, not the bound source. Before starting, keep the selected files unchanged, including whitespace. Demi checks the choices at Start and waits for the new headless writer's confirmation before submitting input. If a lead exists but startup fails, restore the original configuration and compatible extension before **Resume**; don't create a duplicate. The initial choices apply once. Later [live panel](#native-extension-panels) changes, including disabling everything, follow the Pi session through reload, Resume and Attach. If you recovered the opening without sending it, Pi may need a first prompt before panel changes can persist.
 
 Keep the same Pi agent directory and any selected checkout. Once Pi saves the selection, unrelated edits can be accepted, but changed or missing selected definitions cannot silently bind by name. A global-only session no longer reads the checkout's MCP file. Use the compatible extension's actual installation path, not a symlink to its entry module. Interactive Attach does not itself verify extension compatibility; the headless writer checks again on return.
 
 A creation receipt proves the lead exists, not that its opening prompt arrived. Check its exact chat and held input before sending again. Only the originating TUI can check an unconfirmed create by its opaque Operation ID; the check never resubmits and quitting loses that lookup. A lead visible after restart is not a reason to create another; **First prompt** is read-only, not delivery evidence.
 
 A **Queued** project is waiting for capacity. Do not create it again: its opening can still reach its lead. An opening that failed *before* a write, or was stopped before starting, can instead be held on an existing lead. **Failed** is not the same as **Parked**. Inspect the launch error or stop reason. **Alt+↑ recover text only** never starts a worker or sends. For ordinary text it returns unsent input to that lead’s draft. If a held opening included files, it instead shows a **read-only** copy of all the text: the draft stays unchanged and no files come back. A file-only opening has no caption to return. To send a replacement, first confirm recovery. If the lead is stopped, use `Space a r` in Normal mode to resume, wait for the writer, then re-attach the files and compose a new message. **Resume before recovery can submit the held opening itself.** If the reply is lost, use **Check held recovery** in Overview to read the original receipt; it never re-arms or resends. **Recovered input** is a read-only latest confirmed copy across restarts, not proof about one unresolved recovery.
+
+### Project MCP requirements
+
+For an explicit New project selection, use the `mcp` extension from
+`dfontana/pi-extensions` with **Demi New project** support: it must read
+`DEMI_PROJECT_MCP` v1 and confirm startup with `demi.projectMcp.v1`.
+Pi 1.10.0 with that extension supports this handoff. Stock Pi, an older
+extension with only `/mcp` or `--mcp`, and Demi's bundled bridge alone do
+not. The draft picker reads files; seeing servers there doesn't verify
+the installed extension. **Keep the default** until you have a build of
+the extension with that handoff. An explicit choice can [upgrade the
+registry](#upgrade-and-rollback) before Pi reports a missing extension.
+
+If you restrict tools with a plain `[defaults].tools` allowlist, include
+`"mcp"` **before creating the lead** if it should use the extension's proxy.
+Demi adds its bridge tools, not that proxy. Pi can confirm the server choice
+even when the tool is unavailable. Check launcher exclusions too. Editing
+the defaults doesn't change an existing lead's recorded tools.
 
 ## Project discussions
 
@@ -298,38 +316,75 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 
 ## Upgrade and rollback
 
-**Upgrading to v0.1.8:** Switch the CLI/TUI, daemon and Pi writers together.
-Protocol 9 and Registry 9 are unchanged from v0.1.7. A successful connection
-doesn't prove the new [coordination tools](agent-interface.md#delivery-and-recovery)
-are available. A surviving Pi process keeps its old bridge: it won't wake
-from `wait` on agent steering or gain the new tools on a daemon restart.
+**Upgrading to v0.1.9:** Switch the CLI/TUI, daemon and Pi writers together.
+The wire protocol is still **9**. A connection doesn't prove support for
+targeted writer recovery, project MCP choices or blocked handoffs. Older
+clients can miss Inbox items. A surviving Pi writer keeps its old bridge
+and cannot provide the new [review revision](#submit-a-review) evidence.
+The reverse mix is also unsupported: even a first publication from the
+new headless bridge is refused by a v0.1.8 daemon.
 
 1. With the old runtime, let work settle. Check queued and held input, resolve
    uncertain operations and save local drafts you need. Quit attached Pi
    sessions rather than detaching. Close all TUIs.
-2. Stop live writers, including directors, then run `demi daemon stop`.
-   Verify no old writers remain; daemon shutdown alone is not proof. If
-   uncertain, stop here and use [writer recovery](#attach-and-writer-recovery).
-   Never remove locks or proof files to force a start.
+2. Use `demi agent ls` to identify live writers. Once idle, stop workers
+   with `demi agent stop <worker>`. Directors can't park: use
+   `demi agent stop --kill <director>` for each idle director you intend
+   to stop. Then run `demi daemon stop`. Verify no old writers remain;
+   daemon shutdown alone is not proof. If uncertain, stop here. Never
+   remove locks or proof files to force a start. The new [prior-boot
+   confirmation](#attach-and-writer-recovery) isn't available on v0.1.8.
 3. Make a consistent [backup of state and data](#configuration-and-state),
-   including sessions, workspaces and review bundles. Check the older
-   upgrade guidance below if skipping versions.
-4. Before replacing the binary, check `exclude_tools` under `[director]`.
-   Remove or narrow any entry matching `send_ready` or `cleanup_plan`,
-   including wildcards like `send_*` or `cleanup_*`. Both names are now
-   reserved; the daemon rejects matching exclusions at startup.
-5. Replace the binary. Verify `demi --version` prints `demi 0.1.8`. Run
+   including sessions, workspaces, the artifact database and review bundles.
+   Check the older upgrade guidance below if skipping versions.
+4. If you plan to choose MCP servers in New project, check the
+   [extension and tool allowlist](#project-mcp-requirements) first.
+   Keep the same compatible extension for Resume and Attach.
+5. Replace the binary. Verify `demi --version` prints `demi 0.1.9`. Run
    `demi repair doctor` on the [intended terminal route](#terminal-features).
-   Start the new daemon and reopen clients. Relaunch the Pi writers you
-   need with the matching bridge. Review held input before Resume; don't
-   repeat an uncertain send.
+   Start `demi daemon` in a dedicated terminal or service and reopen
+   clients. Check `demi agent ls` and held input before using
+   `demi agent resume <agent>` for each stopped writer you need.
+   `--all` targets interrupted or rate-limited agents, not those you
+   parked or deliberately stopped. Don't repeat an uncertain send.
 
-**Rollback:** Quiesce the runtime again and restore a separate, consistent
-pre-upgrade backup with its matching binary. Later work is not in that
-backup. Never edit registry markers or strip ledger rows. In particular,
+**Registry 10.** v0.1.9 accepts compatible Registries 2–9. Opening the
+daemon, inspecting the MCP picker or keeping defaults doesn't activate
+Registry 10. The first committed New project with an explicit MCP choice
+(including all off) does, even if the writer later fails to start.
+Deleting the lead doesn't undo the upgrade. A Registry 10 must have the
+matching MCP creation ledger and receipt count. Demi refuses conflicting
+ledger formats or operations; use the matching runtime or restore a backup.
+
+**Reviews.** Opening the artifact database installs a guard against
+replacing frozen editions, including from older daemons. Save or copy
+comments before reloading a review. An older viewer may refuse a notebook
+with newer delivery or reattachment metadata. Restart and rollback don't
+replay saved feedback.
+
+**Inbox and alerts.** Only fresh verified blocked reports can add
+[handoffs](#project-reports); old reports aren't imported. Unresolved
+items return silently after restart. Check Inbox rather than relying on
+[desktop](#terminal-features) or [phone](#phone-notifications) delivery.
+Existing alert settings apply to owner-needed project questions and
+handoffs too.
+
+**Rollback:** Quiesce again. Set aside the upgraded state and data, including
+any later work. Restore the consistent pre-upgrade snapshot at the original
+paths and use its matching binary and writers. Don't point a relocated copy
+at the live files. Verify the registered checkouts and their jj stores;
+copying directories can change identities used to verify writer locks,
+workspaces, caches and artifact staging. If verification fails, stop rather
+than forcing reuse. Never edit registry markers or strip ledger rows. In particular,
 **do not downgrade a registry used to start projects with files**, even
 after delivery. Older daemons cannot interpret outstanding file openings
 and lack the history checks described below.
+
+**Coming from before v0.1.8?** Before startup, remove or narrow any
+`[director].exclude_tools` pattern matching the reserved `send_ready` or
+`cleanup_plan` (including `send_*` or `cleanup_*`). Relaunch writers to
+pick up the [coordination tools](agent-interface.md#delivery-and-recovery)
+and wake from `wait` on agent steering.
 
 **Coming from before v0.1.7?** A matching runtime is also needed for file
 drafts, the unfocused-only alert feed and the conversation and history
@@ -358,11 +413,7 @@ Workspace placement is not a privacy boundary. Like other leads, these projects 
 
 **Projects started with files.** A restart is not evidence that a queued or held opening was sent. [Check the exact lead before retrying](#owner-led-projects). After any launch attempt on a file-origin lead, even a failed or later public launch, a non-private agent client cannot read the mixed transcript or session name, copy or export the history, or Attach. The owner's access, new delegated work and public results are unchanged. The project name is not private: rename before sharing if the first line of the caption is sensitive.
 
-**Before the first explicit New project MCP choice**, back up the quiesced registry and sessions together. Committing that choice (even explicitly off) advances the registry to 10. Opening the picker or keeping defaults does not. This build accepts Registries 2–9 and Registry 10 with a consistent MCP creation ledger. If the registry is incompatible, use the matching runtime or restore a separate matching backup. Do not edit the marker or remove ledger data to downgrade.
-
 **Before the first repository-bound New project**, back up the quiesced registry and session data. A successful bound create advances to Registry 7, or Registry 8 if General already used `/new`; the first `/new` after Registry 7 also advances to Registry 8. Opening the picker, refused creates and unbound creates do not activate those markers. Older daemons refuse Registry 7 or 8 rather than dropping saved bindings. Use a matching runtime; do not edit the marker or discard binding records to downgrade.
-
-Before upgrading, include the artifact database in your quiesced backup. Opening it installs a replacement guard: older daemons cannot update a frozen edition with their old publish operation. Restore a separate pre-upgrade backup for the old publication behavior; don't edit the database. Before rolling back to an older viewer, copy any comments you still need from **Comments**. An older viewer may refuse to read a notebook that contains newer delivery or reattachment metadata; it does not erase the notebook. Saved server-side review receipts are not replayed on restart or rollback.
 
 Protocol 9 operations require the matching daemon; a new TUI does not add them to an old daemon. Restart the daemon and relaunch Pi to load its matching bridge. Protocol 8 removed the old feature-review CLI, TUI, bridge tool and RPCs: remove `publish_feature_handoff` from tool lists or scripts. Legacy `reviews.db` and sidecars are unused and left untouched; preserve them in a quiesced backup if old records matter.
 
@@ -381,7 +432,7 @@ Default attach waits for the turn to settle; answer an outstanding question in I
 If Demi says it couldn't verify that the old Pi process stopped, open the agent’s chat and press **`Space a r`**, or use `demi agent resume <agent>` in an owner terminal. For a director, open General or select its General row in the Project Desk. This targets one existing session. Do not delete the lock, recreate the director or start another Pi on that session.
 
 - **Same boot:** Demi checks the original process and its group. Both must be gone. A live or reused number, inaccessible process or changed PID namespace blocks recovery.
-- **Verified reboot:** When the boot changed and the machine identity matches, Resume handles recovery without asking you to confirm. The old PID no longer identifies the previous writer.
+- **Verified reboot:** When the boot changed and the machine identity matches, Resume handles recovery without asking you to confirm. The old PID no longer identifies the previous writer. On macOS, make sure the daemon's `PATH` resolves the system `ioreg` for the machine identity check.
 - **Earlier boot, unknown machine:** Older launches can have a boot ID but no machine identity. If the TUI asks, verify the named agent's old session is closed everywhere before confirming. Press `y` to confirm, or Esc to cancel if unsure. In the owner CLI, use `demi agent resume <agent> --confirm-writer-stopped` only after this check. Two writers can damage the conversation. This option is for one agent, not `--all`.
 
 These checks require the original lock and matching launch, session and direct `pi` command. The executable must itself be the writer, not a wrapper that detaches a child. A held lock, active attach, known machine mismatch or invalid evidence cannot be overridden by confirmation. A launch missing its entire process-group record still requires an independently verified, backed-up offline cutover. Never copy an attestation between runtimes.
@@ -427,8 +478,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.8 -r main@origin
-   jj git push --remote origin --tag v0.1.8
+   jj tag set v0.1.9 -r main@origin
+   jj git push --remote origin --tag v0.1.9
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -439,7 +490,7 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-apple-darwin.tar.gz`
 
    Smoke-test that public version, e.g.
-   `mise exec github:dfontana/demi@0.1.8 -- demi --version` → `demi 0.1.8`.
+   `mise exec github:dfontana/demi@0.1.9 -- demi --version` → `demi 0.1.9`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 

@@ -97,6 +97,7 @@
     "commands": {
       "m": "Model",
       "t": "Thinking",
+      "p": "MCP panel",
       "r": "New project repository",
       "s": "Stash / restore",
       "n": "Last notice"

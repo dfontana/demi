@@ -1,6 +1,5 @@
 {
   "title": "Artifacts",
-  "working_tree": true,
   "caption": "Static hand-edited example, not a capture or live publication. The exact list scope and publisher are separate; every value is illustrative and no review URL or token is included.",
   "note": "The agent that published the review owns it and receives its comments. A director can publish files prepared by a worker. That review may be absent from the project list and survives worker deletion and /new. Enter asks the TUI host to open the selected link. Over SSH, that means the remote host. “Open request sent on host” does not confirm a browser loaded the page. If opening fails, y copies the link through the attached terminal; nothing is copied automatically. In the browser, use Comments → Request revision for a new edition.",
   "pair": "",

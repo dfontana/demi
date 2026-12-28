@@ -1,6 +1,5 @@
 {
   "title": "Link sent",
-  "working_tree": true,
   "caption": "Static hand-edited illustration only; it contains no review URL and sends no real terminal request. The y action copies the selected receipt link only; it does not open a browser.",
   "note": "Copying with y sends the link through your terminal. It does not open a browser. Over SSH, Enter on the shelf asks the remote host to open the review. Use y instead to open it elsewhere. The terminal may not confirm clipboard delivery. The link opens the latest edition, and comments go to the actual publisher.",
   "pair": "",

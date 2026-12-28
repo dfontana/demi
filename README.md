@@ -4,11 +4,11 @@
 
 ## Install and start
 
-**Upgrading to v0.1.8?** Follow [Upgrade and rollback](docs/guide.md#upgrade-and-rollback)
-before switching. Stop the old runtime and back up. Check director tool
-exclusions for the newly reserved `send_ready` and `cleanup_plan`. Use the
-matching daemon, CLI/TUI and newly launched Pi writers. Don't downgrade a
-registry used to start projects with files.
+**Upgrading to v0.1.9?** Follow [Upgrade and rollback](docs/guide.md#upgrade-and-rollback)
+before switching. Stop the old runtime, back up state and data (including
+reviews), then upgrade the daemon, CLI/TUI and Pi writers together.
+Creating a project with an explicit MCP selection, even all off, commits
+Registry 10. Older releases can't open it.
 
 Put Pi on `PATH`, along with [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach.
 
@@ -31,7 +31,7 @@ cargo install --locked --path crates/demi
 demi
 ```
 
-Run [`demi repair doctor`](docs/guide.md#diagnose-infrastructure) at an idle prompt in the terminal you’ll use. Wait for the report before typing. It checks the install and terminal without starting the daemon. The client starts the daemon when needed. Demi installs its Pi extension for its own launches; there is no separate Pi plugin installation.
+Run [`demi repair doctor`](docs/guide.md#diagnose-infrastructure) at an idle prompt in the terminal you’ll use. Wait for the report before typing. It checks the install and terminal without starting the daemon. The client starts the daemon when needed. Demi supplies its own Pi bridge. The optional [New project MCP picker](docs/guide.md#owner-led-projects) needs a separate compatible extension to apply an explicit choice.
 
 **Clipboard and desktop alerts depend on the terminal**, even locally.
 On a direct route, explicit text copies use OSC 52 if the terminal doesn't
@@ -96,7 +96,7 @@ Before sending, choose each launch field independently. Type `/model` or `/think
 
 Use `/repo` then Enter in New project to choose an **implementation source** without putting its path in the prompt. Click the **Repository** row or use `Space c r` in Normal mode to open the same picker over an existing draft. Choose the exact root of an external JJ checkout; `@` path completion can reach absolute paths outside the launch folder, including paths with spaces. After completing a directory, press Enter to choose it, or Space then Enter to leave completion and choose it. Spaces after an `@` reference or closing quote are separators. A plain path keeps its trailing spaces; use quotes for intentional spaces at the edges of a reference, or to select a directory literally named `clear` with inline `/repo`. Esc cancels without changing the selection; `Ctrl+x` in the picker clears it to leave the project unbound. The draft shows the chosen source before you send. If that target cannot be verified or the daemon cannot bind it, Demi leaves the draft and choice intact rather than starting an unbound project.
 
-Use `/mcp` or `Space c p` to choose the lead's initial MCP servers without changing General. This is an [offline launch choice](docs/guide.md#owner-led-projects), not the director's live panel. Pick a repository first to include its definitions. Only explicitly chosen repository servers can run on the private lead; choosing a source alone does not enable them. Leave MCP at its default to keep ordinary launch behavior.
+Use `/mcp` or `Space c p` to choose the lead's initial MCP servers without changing General. This is an [offline launch choice](docs/guide.md#owner-led-projects), not the director's live panel. Pick a repository first to include its definitions. Only explicitly chosen repository servers can run on the private lead; choosing a source alone does not enable them. Leave MCP at its default to keep ordinary launch behavior. Before choosing servers or explicitly disabling all of them, check the [Pi extension and tool allowlist](docs/guide.md#project-mcp-requirements).
 
 **New project** starts one owner-held lead with a private working directory and no JJ workspace. It is an ordinary project lead: it can use the regular worker tools, message its parent when project handling permits it, coordinate descendants, and attach to its own Pi session. `r` on the Desk's project row or `Space p r` in Overview renames a project started this way. Ordinary tool settings, explicit denials, and tree permissions still apply.
 
