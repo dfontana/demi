@@ -60,6 +60,12 @@ fn main() {
         }
         return;
     }
+    // Even an unconfigured fixture cannot invoke the real desktop opener.
+    demi_tui::use_test_artifact_opener(
+        std::env::var_os("DEMI_IT_ARTIFACT_OPENER")
+            .unwrap_or_default()
+            .into(),
+    );
     if args.len() == 1 {
         if std::env::var_os("DEMI_IT_LAZY_SYNTAX").is_some() {
             demi_tui::use_lazy_syntax();

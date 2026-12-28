@@ -109,8 +109,8 @@ fn owner_picks_descendant_receipts_and_reopens_after_leaf_removal() {
         WAIT,
         |t| t.shown("2/3 · URL ready") && selected_receipt_shown(t, project_receipts[1]),
     );
-    // Receipt identity and the corresponding served URLs were checked without
-    // Enter/y, which would also overwrite the real desktop clipboard.
+    // Receipt identity and the served URLs were checked without opening a
+    // desktop application (Enter) or changing the clipboard (y).
 
     publish(&world, &leaf, "update", "Fresh leaf notes");
     terminal.send(b"\x12");

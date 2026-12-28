@@ -3152,7 +3152,7 @@ fn artifacts_leader_filters_owner_list_to_selected_subtree_and_copies_exact_url(
             .any(|line| line.starts_with("> ") && line.contains("Report for grandchild")),
         "{selected}"
     );
-    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('y'));
     assert_eq!(&*clipboard.0.borrow(), &[url]);
     assert!(app.pending.is_none());
     assert!(app.artifacts.take_due().is_none());

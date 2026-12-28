@@ -144,9 +144,12 @@ impl App {
                 self.cancel_copies("Paste canceled");
             }
         }
-        if held_enter && self.artifacts.fence_enter_after_unpublish {
-            // A byte-only terminal can repeat Enter as a fresh-looking press.
-            // Never let the tail of confirmation copy the next link or reach chat.
+        if held_enter
+            && (self.artifacts.fence_enter_after_unpublish
+                || (owner == InputOwner::Pane && self.focus == Focus::Artifacts))
+        {
+            // Byte-only repeats look like presses. Neither the tail of
+            // confirmation nor a held Open should launch another link.
             return None;
         }
         if key.kind == KeyEventKind::Press {

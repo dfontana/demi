@@ -1678,6 +1678,7 @@ impl App {
             }
             let now = Instant::now();
             self.tick_visual_deadlines(now);
+            self.tick_artifact_opener();
             let waiting = self.tty.waiting_for_control(now);
             self.dirty |= waiting != self.waiting_for_control;
             self.waiting_for_control = waiting;

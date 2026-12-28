@@ -11,6 +11,14 @@ use demi_protocol::{
 use serde_json::json;
 use std::collections::BTreeMap;
 
+pub(super) static ARTIFACT_OPENER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Substitute only the executable, so PTYs still observe native arguments.
+#[cfg(feature = "integration-test-support")]
+pub fn use_test_artifact_opener(path: PathBuf) {
+    ARTIFACT_OPENER.set(path).expect("set test opener once");
+}
+
 #[cfg(feature = "integration-test-support")]
 pub(super) static LAZY_SYNTAX: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -331,6 +339,8 @@ mod clipboard {
     }
 
     pub fn run_pty_child(path: PathBuf) {
+        // This PTY entry does not pass through the demi-it multicall binary.
+        super::use_test_artifact_opener(PathBuf::new());
         let text = format!("first {}\nsecond 界e\u{301}🙂", "wrapword ".repeat(9));
         let mut app = app();
         app.focus = Focus::Transcript;

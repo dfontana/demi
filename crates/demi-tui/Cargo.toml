@@ -21,12 +21,14 @@ ignore = "=0.4.33"
 nix = { workspace = true, features = ["poll", "time", "hostname", "term"] }
 image.workspace = true
 nucleo-matcher = "=0.3.1"
+open = "=5.4.5"
 ratatui = { workspace = true, features = ["crossterm"] }
 serde_json.workspace = true
 shlex = "=2.0.1"
 tempfile.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+url = "=2.5.8"
 
 [lints]
 workspace = true

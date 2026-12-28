@@ -725,7 +725,8 @@ impl App {
                 "Artifacts",
                 &[
                     ("j k", "Select or scroll"),
-                    ("Enter/y", "Copy review URL"),
+                    ("Enter", "Open selected review on host"),
+                    ("y", "Copy review URL"),
                     ("u", "Review Unpublish (when available)"),
                     ("Ctrl+r", "Refresh"),
                     ("Esc", "Back"),

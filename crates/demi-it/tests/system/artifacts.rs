@@ -299,10 +299,10 @@ fn review_in_terminal(world: &World, receipt: &Value) {
             && t.shown("Rollout reviewed  [rollout]")
             && selected_receipt_shown(t, receipt)
     });
-    // Copy also writes the local desktop clipboard. Prove the exact rendered
-    // receipt here and fetch its URL separately; don't change the clipboard.
+    // Prove the exact rendered receipt and fetch its URL separately without
+    // opening a desktop application or changing the clipboard.
     assert!(terminal.shown("1/1 · URL ready"));
-    assert!(terminal.shown("Enter/y copy URL"));
+    assert!(terminal.shown("Enter open on host") && terminal.shown("y copy URL"));
     terminal.quit();
 }
 

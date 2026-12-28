@@ -1,3 +1,5 @@
+mod opener;
+
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -119,6 +121,7 @@ impl UnpublishPlan {
 
 #[derive(Default)]
 pub(super) struct Artifacts {
+    opener: opener::Opener,
     scope: Option<ArtifactScope>,
     /// Native project reads may target a lead without changing the chat.
     origin: Option<AgentId>,
@@ -145,7 +148,7 @@ impl Artifacts {
             return false;
         }
         // Byte-only terminals send the same bytes for a held key. An Enter
-        // used to choose a target (or copy a URL) must not confirm removal.
+        // used to choose a target or open a URL must not confirm removal.
         let recent = self
             .last_enter
             .replace(now)
@@ -156,6 +159,11 @@ impl Artifacts {
         }
         held
     }
+    pub(super) fn pasted(&mut self) {
+        // Do not turn a trailing CR from a paste into an Open request.
+        self.last_enter = Some(Instant::now());
+    }
+
     pub(super) fn invalidate_paint(&mut self) {
         self.painted_selection = None;
     }
@@ -256,7 +264,7 @@ impl Artifacts {
                     self.index + 1,
                     result.receipts.len(),
                     self.selected_url()
-                        .map_or("No URL", |_| "URL ready · Enter/y copies"),
+                        .map_or("No URL", |_| "URL ready · Enter opens on host"),
                 ),
             },
         };
@@ -516,9 +524,9 @@ impl App {
 
     pub(super) fn artifacts_key(&mut self, key: KeyEvent) {
         // A push can arrive while the terminal waits for this key. Apply it
-        // before refreshing or copying, without routing the same key to chat
-        // if the update closes the picker.
-        self.drain_feed();
+        // before acting, without routing the same key to chat if the update
+        // closes the picker.
+        let caught_up = self.drain_feed();
         if !self.check_artifacts_target() {
             return;
         }
@@ -547,7 +555,21 @@ impl App {
             (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => {
                 self.artifacts.move_selection(1)
             }
-            (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE)
+            (KeyCode::Enter, KeyModifiers::NONE) if key.kind == KeyEventKind::Press => {
+                let state = &self.artifacts;
+                match state.selected_url() {
+                    None => self.notice(Severity::Warning, "No artifact URL to open"),
+                    Some(url)
+                        if caught_up
+                            && !self.terminal_blurred
+                            && state.painted_selection == Some((state.generation, state.index)) =>
+                    {
+                        self.open_artifact_url(url.to_owned());
+                    }
+                    Some(_) => return,
+                }
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE)
                 if key.kind == KeyEventKind::Press && !self.artifacts.wheel_unpainted =>
             {
                 if let Some(url) = self.artifacts.selected_url().map(str::to_owned) {
@@ -562,6 +584,8 @@ impl App {
     }
 
     pub(super) fn draw_artifacts(&mut self, frame: &mut ratatui::Frame<'_>, body: Rect) {
+        // Even a draw too small for the list invalidates the previous paint.
+        self.artifacts.invalidate_paint();
         let scope = self.artifacts.scope.as_ref();
 
         if body.is_empty() {
@@ -607,7 +631,9 @@ impl App {
         let footer_y = content.bottom().saturating_sub(footer_rows as u16);
         let offline = !self.artifact_tree_current();
         let status = if offline {
-            Line::styled("Offline · cached links cannot be copied", theme::MUTED)
+            Line::styled("Offline · cached links unavailable", theme::MUTED)
+        } else if body.height < 5 && self.artifacts.selected_receipt().is_some() {
+            Line::styled("Enlarge to show selected artifact", theme::MUTED)
         } else {
             self.artifacts.summary()
         };
@@ -721,7 +747,6 @@ impl App {
         self.hit_rects.artifact_rows = rows;
         let state = &mut self.artifacts;
         scroll_into_view(&mut state.scroll, state.index, usize::from(rows.height));
-        state.painted_selection = None;
         if !rows.is_empty() && state.selected_receipt().is_some() {
             state.wheel_unpainted = false;
             state.painted_selection = Some((state.generation, state.index));
@@ -729,7 +754,7 @@ impl App {
         if footer_rows > 0 {
             let hint = artifact_hint(
                 usize::from(body.width),
-                self.artifacts.selected_url().is_some() && !offline,
+                self.artifacts.selected_url().is_some() && !offline && !rows.is_empty(),
                 !self.artifacts.receipts().is_empty(),
                 self.unpublish_plan().is_some() && !self.mutation_pending(),
             );
@@ -804,28 +829,20 @@ fn clip_artifact_text(text: &str, width: usize) -> String {
 }
 
 fn artifact_hint(width: usize, copyable: bool, has_rows: bool, unpublish: bool) -> &'static str {
-    if unpublish {
-        return match (width >= 60, copyable) {
-            (true, true) => "Enter/y copy URL · u Unpublish · Ctrl+r refresh · Esc close",
-            (false, true) => "↵/y copy u Unpublish ^R refresh Esc back",
-            (true, false) => "u Unpublish · Ctrl+r refresh · Esc close",
-            (false, false) => "u Unpublish ^R refresh Esc close",
-        };
-    }
-    if width >= 54 {
-        if copyable {
-            "Enter/y copy URL · Ctrl+r refresh · Esc close"
-        } else if has_rows {
-            "↑/↓ select · Ctrl+r refresh · Esc close"
-        } else {
-            "Ctrl+r refresh · Esc close"
+    match (width, copyable, unpublish) {
+        (74.., true, true) => {
+            "Enter open on host · y copy URL · u Unpublish · Ctrl+r refresh · Esc close"
         }
-    } else if copyable {
-        "↵/y copy URL ^R refresh Esc close"
-    } else if has_rows {
-        "↑↓ select ^R refresh Esc close"
-    } else {
-        "^R refresh Esc close"
+        (49.., true, true) => "↵ open · y copy · u Unpublish ^R refresh Esc back",
+        (..=48, true, true) => "↵ open y copy u Unpublish ^R Esc back",
+        (60.., true, false) => "Enter open on host · y copy URL · Ctrl+r refresh · Esc close",
+        (_, true, false) => "↵ open y copy ^R refresh Esc close",
+        (54.., false, true) => "u Unpublish · Ctrl+r refresh · Esc close",
+        (_, false, true) => "u Unpublish ^R refresh Esc close",
+        (54.., false, false) if has_rows => "↑/↓ select · Ctrl+r refresh · Esc close",
+        (_, false, false) if has_rows => "↑↓ select ^R refresh Esc close",
+        (54.., false, false) => "Ctrl+r refresh · Esc close",
+        _ => "^R refresh Esc close",
     }
 }
 
@@ -956,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn unpublish_enter_tail_cannot_copy_old_or_next_link() {
+    fn unpublish_enter_tail_cannot_open_old_or_next_link() {
         use ratatui::{Terminal, backend::TestBackend};
         use std::{cell::RefCell, rc::Rc};
 
@@ -988,6 +1005,7 @@ mod tests {
             panic!("review accepted")
         };
         press(&mut app, KeyCode::Enter); // Raw CR repeat before the receipt.
+        assert_ne!(app.notice_text(), "Opening on host…");
         assert!(copied.borrow().is_empty());
 
         app.artifact_unpublished(*plan, Ok(ArtifactUnpublishResult::Removed));
@@ -997,6 +1015,7 @@ mod tests {
         app.artifacts.complete(generation, Ok(next));
         terminal.draw(|frame| app.draw(frame)).unwrap();
         press(&mut app, KeyCode::Enter); // Raw CR repeat with another row painted.
+        assert_ne!(app.notice_text(), "Opening on host…");
         assert!(copied.borrow().is_empty());
 
         app.key(KeyEvent::new_with_kind(
@@ -1005,6 +1024,9 @@ mod tests {
             KeyEventKind::Release,
         ));
         press(&mut app, KeyCode::Enter);
+        assert_eq!(app.notice_text(), "Opening on host…");
+        assert!(copied.borrow().is_empty());
+        press(&mut app, KeyCode::Char('y'));
         assert_eq!(&*copied.borrow(), &["http://fixture.invalid/next/"]);
     }
 
@@ -1066,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn unverified_or_old_receipts_are_copy_only_and_scope_change_disarms() {
+    fn unverified_or_old_receipts_cannot_unpublish_and_scope_change_disarms() {
         use ratatui::{Terminal, backend::TestBackend};
 
         let mut app = unpublish_fixture();
@@ -1272,14 +1294,16 @@ mod tests {
         app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
         assert_eq!(app.artifacts.index, 1, "one report steps one artifact");
         assert!(clipboard.0.borrow().is_empty());
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        app.artifacts_key(enter);
+        app.artifacts_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_ne!(app.notice_text(), "Opening on host…");
+        let yank = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        app.artifacts_key(yank);
         assert!(clipboard.0.borrow().is_empty(), "not yet painted");
         terminal
             .draw(|frame| app.draw_artifacts(frame, frame.area()))
             .unwrap();
         assert_eq!(app.artifacts.scroll, 0, "all artifacts fit");
-        app.artifacts_key(enter);
+        app.artifacts_key(yank);
         assert_eq!(
             &*clipboard.0.borrow(),
             &["http://owner.invalid/review/".to_owned()]
@@ -1348,16 +1372,62 @@ mod tests {
     }
 
     #[test]
-    fn artifact_footer_stays_inside_phone_width_and_reports_copy_availability() {
+    fn open_requires_fresh_enter_and_a_painted_url() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = unpublish_fixture();
+        let Some(Ok(list)) = &mut app.artifacts.result else {
+            panic!("loaded shelf")
+        };
+        list.receipts[1].url = Some("https://example.invalid/r/second/".into());
+        let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.notice_text(), "No artifact URL to open");
+
+        let release =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
+        app.key(release);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_ne!(app.notice_text(), "Opening on host…", "unpainted row");
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        app.key(release);
+        app.paste("ignore me\n");
+        press(&mut app, KeyCode::Enter);
+        assert_ne!(app.notice_text(), "Opening on host…", "trailing paste CR");
+        app.key(release);
+        let mut tiny = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        tiny.draw(|frame| app.draw_artifacts(frame, frame.area()))
+            .unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert_ne!(
+            app.notice_text(),
+            "Opening on host…",
+            "no visible selection"
+        );
+        app.key(release);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.notice_text(), "Opening on host…");
+        app.notice(Severity::Info, "prior action finished");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.notice_text(), "prior action finished", "legacy repeat");
+    }
+
+    #[test]
+    fn artifact_footer_fits_and_reports_only_available_actions() {
         use unicode_width::UnicodeWidthStr;
 
-        for width in [40, 54, 80, 120] {
+        for width in 40..=120 {
             for unpublish in [false, true] {
-                let hint = artifact_hint(width, true, true, unpublish);
-                assert!(UnicodeWidthStr::width(hint) <= width, "{width}: {hint}");
+                for available in [false, true] {
+                    let hint = artifact_hint(width, available, true, unpublish);
+                    assert!(UnicodeWidthStr::width(hint) <= width, "{width}: {hint}");
+                    assert_eq!(hint.contains("open"), available);
+                    assert_eq!(hint.contains("y copy"), available);
+                    assert_eq!(hint.contains("Unpublish"), unpublish);
+                }
             }
         }
-        assert!(artifact_hint(40, true, true, false).contains("copy URL"));
-        assert!(!artifact_hint(40, false, false, false).contains("copy URL"));
     }
 }

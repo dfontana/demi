@@ -1,11 +1,12 @@
 {
   "title": "Artifacts · Atlas subtree",
+  "working_tree": true,
   "caption": "Static hand-edited project-scope example, not a capture or live publication. Entries may have different creators; navigation scope never implies publication ownership.",
-  "note": "From the exact selected project, the list can include registered child publishers. A worker chat scopes to that exact worker subtree instead. Ask who published it: staging files may have been prepared by another agent. A link actually published by Demi in General remains with that director; it is not in the Atlas project scope. The list never broadens when this scope is empty or stale. Copy and Unpublish keep you in this project list; the examples below show those actions in the separate worker list. See Review artifacts in the owner guide for exact-creator lookup.",
+  "note": "The exact project list can include registered child publishers; a worker chat scopes to that worker’s subtree. An artifact published by the director in General is not in the Atlas project scope, even if a worker prepared it. Enter opens on the TUI host (the remote machine over SSH). Use y instead to copy the link through your terminal. If a scope is empty or stale, the list never broadens. The examples below show Copy and Unpublish in the separate worker list.",
   "actions": [
     [
       "Example",
-      "Compare Copy (Enter / y) in Mira’s worker list",
+      "Compare Copy (y) in Mira’s worker list",
       "copiedurl"
     ],
     [
@@ -51,9 +52,9 @@
       "",
       "",
       "",
-      "",
-      "",
-      "{muted}Enter/y copy · u Unpublish · Ctrl+r · Esc close"
+      "{muted}URL ready · Enter opens on host",
+      "{muted}Enter open · y copy · u Unpublish",
+      "{muted}Ctrl+r refresh · Esc close"
     ],
     "p": [
       "{pine-bold}Artifacts · Atlas",
@@ -93,9 +94,9 @@
       "",
       "",
       "",
-      "",
-      "",
-      "{muted}Enter/y · u · Ctrl+r · Esc"
+      "{muted}URL ready · Enter opens on host",
+      "{muted}Enter open · y copy · u Unpublish",
+      "{muted}Ctrl+r refresh · Esc close"
     ],
     "k": [
       "{pine-bold}Artifacts · Atlas",
@@ -117,9 +118,9 @@
       "",
       "",
       "",
-      "",
-      "",
-      "{muted}Enter/y · u · Ctrl+r · Esc"
+      "{muted}URL ready · Enter opens on host",
+      "{muted}Enter open · y copy · u Unpublish",
+      "{muted}Ctrl+r refresh · Esc close"
     ],
     "80": [
       "{pine-bold}Artifacts · Atlas",
@@ -143,9 +144,9 @@
       "",
       "",
       "",
-      "",
-      "",
-      "{muted}Enter/y copy URL · u Unpublish · Ctrl+r refresh · Esc close"
+      "{muted}URL ready · Enter opens on host",
+      "{muted}Enter open on host · y copy URL · u Unpublish",
+      "{muted}Ctrl+r refresh · Esc close"
     ],
     "120": [
       "{pine-bold}Artifacts · Atlas",
@@ -169,9 +170,9 @@
       "",
       "",
       "",
-      "",
-      "",
-      "{muted}Enter/y copy URL · u Unpublish · Ctrl+r refresh · Esc close"
+      "{muted}URL ready · Enter opens on host",
+      "{muted}Enter open on host · y copy URL · u Unpublish",
+      "{muted}Ctrl+r refresh · Esc close"
     ]
   }
 }

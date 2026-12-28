@@ -11,6 +11,8 @@ use crate::artifacts::{Shelf, list, open_unrooted_desk_chat, publish, review, st
 use crate::common::{Client, WAIT, World, ensure_director, pi_text_exchange, wait};
 use crate::pty::{ESC, TuiPty};
 
+mod opener;
+
 const KEY: &str = "digest";
 const ENTRY: &str = "report.md";
 const PEER: &str = "Studio";
@@ -993,7 +995,14 @@ fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_editio
         let mut owner = f.world.client();
         owner.ok("agents.send", json!({"id": f.primary, "text": old_prompt}));
         owner.idle(&f.primary);
-        let mut tui = f.tty(rows, cols);
+        let fake = opener::FakeOpener::new(&f.world);
+        let mut tui = TuiPty::spawn(
+            &f.world,
+            rows,
+            cols,
+            &[("TERM", "xterm-256color"), fake.env()],
+        );
+        chat(&mut tui, PRIMARY);
         show(&mut tui, old_reply);
         let ids = [
             (f.primary.as_str(), PRIMARY),
@@ -1022,13 +1031,12 @@ fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_editio
         draft(&mut tui, GENERAL_DRAFT);
         open_shelf(&mut tui, Some("General"));
         general_scope(&mut tui, &f.primary, PRIMARY, "General review");
-        // This journey checks the hints and that confirmation never copies.
+        // Check that Open and Copy remain separate, including on a phone.
         // The SSH case above captures a deliberate yank on the PTY.
         assert!(
-            tui.screen_rows().iter().any(|row| {
-                (row.contains("Enter/y copy") || row.contains("↵/y copy"))
-                    && (row.contains("Esc close") || row.contains("Esc back"))
-            }),
+            (tui.shown("Enter open") || tui.shown("↵ open"))
+                && tui.shown("y copy")
+                && (tui.shown("Esc close") || tui.shown("Esc back")),
             "{}",
             tui.screen()
         );
@@ -1107,5 +1115,6 @@ fn general_keeps_artifacts_across_new_then_unpublishes_only_the_confirmed_editio
         chat(&mut tui, PRIMARY);
         show(&mut tui, GENERAL_DRAFT);
         assert!(tui.quit().success());
+        fake.assert_not_called(); // Neither stale nor successful Unpublish is Open.
     }
 }

@@ -63,6 +63,7 @@ impl App {
                         self.editor.paste(text);
                         self.editor_revision += 1;
                     }
+                    Focus::Artifacts => self.artifacts.pasted(),
                     Focus::Inbox if self.inbox_editor_active() => {
                         self.inbox.editor.paste(text);
                         self.inbox.revision += 1;
