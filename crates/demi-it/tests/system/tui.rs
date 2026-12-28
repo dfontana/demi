@@ -1975,6 +1975,97 @@ fn composer_echo_uses_the_full_unlabeled_rule_with_distinct_normal_and_insert_in
 }
 
 #[test]
+fn composer_echo_follows_the_open_chat_while_deep_work_continues() {
+    for (rows, cols) in [(24, 120), (28, 54), (22, 40)] {
+        let mut world = World::for_tui();
+        let gate = world.pi_gate("keep Deep working across chat switches");
+        let mut exchange = common::pi_text_exchange("investigate", "finished");
+        exchange["emit"]
+            .as_array_mut()
+            .unwrap()
+            .insert(2, json!({"wait":gate.path()}));
+        world.expect_case("worker", vec![exchange]);
+        world.start_daemon(&[]);
+        let mut owner = world.client();
+        let director = common::ensure_director(&mut owner);
+        let spawn = |parent: &str, name: &str| {
+            let id = world.agent_client(parent).id(
+                "agents.spawn",
+                json!({"role":"worker", "cwd":world.path("work"), "name":name}),
+            );
+            world.idle(name);
+            id
+        };
+        let lead = spawn(&director, "Lead");
+        spawn(&director, "Other");
+        let branch = spawn(&lead, "Branch");
+        let take = owner.ok(
+            "project.takeQuiet",
+            json!({"directorId":director,"leadId":lead,"expectedRevision":0,
+                "operationId":"01M9TH7A28JVDZ30P89K9R7501"}),
+        );
+        assert_eq!(take["disposition"]["status"], "applied");
+        let deep = world.agent_client(&branch).id(
+            "agents.spawn",
+            json!({"role":"worker", "cwd":world.path("work"), "name":"Deep", "task":"investigate"}),
+        );
+        let release = gate.wait_for_peer();
+        let result = format!(
+            "<agent-result id=\"{deep}\" name=\"Deep\" turn=\"1\" status=\"done\">\nfinished\n</agent-result>"
+        );
+        world.expect_case(
+            "worker",
+            vec![pi_reply(
+                json!({"type":"prompt","message":result,"streamingBehavior":"followUp"}),
+                json!({"disposition":"handled"}),
+            )],
+        );
+        let mut tui = TuiPty::spawn(&world, rows, cols, &[]);
+        let moving = |tui: &mut TuiPty, recipient| {
+            let mut first = None;
+            tui.wait_for("Deep animates the selected branch", WAIT, |t| {
+                if !chat_addressed_to(t, recipient) {
+                    return false;
+                }
+                let Some(cells) = composer_rule_cells(t, "Deep thinking") else {
+                    return false;
+                };
+                let Some(frame) = echo_frame(&cells, Color::Default, Color::Idx(2), false) else {
+                    return false;
+                };
+                first.get_or_insert_with(|| frame.clone()) != &frame
+            });
+        };
+        moving(&mut tui, "director");
+        tui.key(b"\t\t\r");
+        wait_shown(&mut tui, "▸ Lead");
+        assert!(!tui.shown("Deep"), "the working branch starts folded");
+        tui.key(b"jj\r");
+        wait_shown(&mut tui, "Other / Overview");
+        tui.key(b" pl");
+        wait_chat_state(&mut tui, "Other", "idle");
+        stopped(&mut tui, "", "To Other");
+        // Let the new transcript settle. An out-of-scope animation would
+        // keep writing to the PTY even if its glyphs weren't drawn.
+        let deadline = Instant::now() + WAIT;
+        while !tui.quiet(Duration::from_millis(350)) {
+            assert!(Instant::now() < deadline, "idle sibling kept redrawing");
+        }
+        assert!(static_rule(&tui, ""));
+        tui.key(b" w");
+        wait_shown(&mut tui, "▸ Lead");
+        tui.key(b"k\r");
+        wait_shown(&mut tui, "Lead / Overview");
+        tui.key(b" pl");
+        moving(&mut tui, "Lead");
+        release.release();
+        owner.idle(&deep);
+        stopped(&mut tui, "", "To Lead");
+        tui.quit();
+    }
+}
+
+#[test]
 fn composer_echo_animates_for_confirmed_tree_work_not_pending_requests() {
     let (world, peer, mut terminal) = adversarial_world("spinner", 28, 110);
     terminal.wait_for("command catalog", Duration::from_secs(8), |_| {

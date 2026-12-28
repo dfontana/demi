@@ -2,7 +2,7 @@
 //! progress meter nor a receipt for local UI work.
 
 use super::board::safe_inline;
-use super::chat_details::{confirms_work, session_status};
+use super::chat_details::{ActivityRoot, confirms_work, session_status};
 use super::chat_identity::shorten_name;
 use super::feedback_layout::PaneFeedback;
 use super::message::RecoveryOrigin;
@@ -107,7 +107,9 @@ impl App {
         })
     }
 
-    pub(super) fn confirmed_composer_activity(&self) -> Option<usize> {
+    /// A confirmed work burst, with the active descendants in display order.
+    /// Some(empty) means only the recipient is working.
+    pub(super) fn confirmed_composer_activity(&self) -> Option<Vec<&AgentRow>> {
         let selected = self.selected.as_ref()?;
         if !self.telemetry_current()
             || self.send_needs_check(selected)
@@ -115,19 +117,21 @@ impl App {
         {
             return None;
         }
-        let activity = self.activity_scope(selected)?;
-        let count = activity
-            .working()
-            .filter(|row| row.id != activity.root.id)
-            .count();
-        (count > 0 || confirms_work(activity.root)).then_some(count)
+        let mut activity = self.activity_scope(selected, ActivityRoot::Recipient)?;
+        activity
+            .rows
+            .retain(|row| row.id != *selected && confirms_work(row));
+        (!activity.rows.is_empty() || confirms_work(activity.root)).then_some(activity.rows)
     }
 
-    fn activity_label(&self, agent: &AgentRow, width: usize) -> Line<'static> {
+    fn activity_label(
+        &self,
+        agent: &AgentRow,
+        workers: &[&AgentRow],
+        width: usize,
+    ) -> Line<'static> {
         let label = |row: &AgentRow, room| self.agent_label(&row.id, room);
-        let current = self.telemetry_current();
-        let activity = current.then(|| self.activity_scope(&agent.id)).flatten();
-        if !current {
+        if !self.telemetry_current() {
             let state = if !self.link.connected && self.link.problem.is_some() {
                 "Offline"
             } else {
@@ -137,12 +141,6 @@ impl App {
             return Line::styled(format!("{state} · To {recipient}"), theme::ATTENTION);
         }
 
-        let workers: Vec<_> = activity
-            .as_ref()
-            .into_iter()
-            .flat_map(|scope| scope.working())
-            .filter(|row| row.id != agent.id)
-            .collect();
         if workers.is_empty() {
             return Line::default();
         }
@@ -225,6 +223,7 @@ impl App {
             label
         } else {
             let room = room.saturating_sub(2 + ink_reserve);
+            let workers = activity.as_deref().unwrap_or_default();
             if let Some(topic) = self.active_topic() {
                 // The recipient and its idle state are already in the header.
                 // Keep the subject intact before adding optional live detail.
@@ -243,15 +242,15 @@ impl App {
                     Span::styled(prefix, theme::MUTED),
                     Span::styled(title, theme::OWNER),
                 ];
-                if let Some(count) = activity.filter(|count| *count > 0) {
-                    let workers = format!(" · {count} working");
+                if !workers.is_empty() {
+                    let workers = format!(" · {} working", workers.len());
                     if spans.iter().map(Span::width).sum::<usize>() + workers.width() <= room {
                         spans.push(Span::styled(workers, theme::RUNNING));
                     }
                 }
                 Line::from(spans)
             } else {
-                self.activity_label(agent, room)
+                self.activity_label(agent, workers, room)
             }
         };
         let labels = wrap::truncate(message, room.saturating_sub(2));

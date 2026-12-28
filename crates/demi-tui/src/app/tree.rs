@@ -106,7 +106,7 @@ fn director_root_in<'a>(
         .find(|row| row.role == Role::Director && row.parent_id.is_none())
 }
 
-fn natural_order<'a>(rows: impl Iterator<Item = &'a AgentRow>) -> Vec<&'a AgentRow> {
+pub(super) fn natural_order<'a>(rows: impl Iterator<Item = &'a AgentRow>) -> Vec<&'a AgentRow> {
     let mut rows: Vec<_> = rows.collect();
     rows.sort_by(|a, b| natural_cmp(&a.name, &b.name));
     rows

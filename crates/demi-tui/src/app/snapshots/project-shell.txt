@@ -74,7 +74,7 @@ ws:demi-atlas-west@ · …es/long-west-name
 
 
 
- Demi thinking +2 ··●●●··───────────────
+ Vale tool ··●●●··──────────────────────
 Keep the legacy total field in the
 examples.
 Keep the next version separate.
@@ -115,7 +115,7 @@ ws:demi-atlas-west@ · …es/long-west-name
 
 
 
- Demi thinking +2 ··●●●··───────────────
+ Vale tool ··●●●··──────────────────────
 Keep the legacy total field in the
 examples.
 Keep the next version separate.
@@ -141,7 +141,7 @@ ws:demi-atlas-west@ · /examples/repositories/atlas/workspaces/long-west-name
 
 
 
- Demi thinking +2 ··●●●··───────────────────────────────────────────────────────────────────────────────────────────────
+ Vale tool ··●●●··──────────────────────────────────────────────────────────────────────────────────────────────────────
 Keep the legacy total field in the examples.
 Keep the next version separate.
  INSERT   Enter send  Esc normal

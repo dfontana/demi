@@ -1,7 +1,7 @@
 //! Read-only identity/workspace details and shared director-tree work evidence.
 
 use super::board::safe_inline;
-use super::tree::{lifecycle_name, row_forest};
+use super::tree::{lifecycle_name, natural_order, row_forest};
 use super::{App, Focus, InputOwner, Link, workspace_header_label};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
 use demi_protocol::agent::{
@@ -125,15 +125,14 @@ pub(super) fn confirms_work(row: &AgentRow) -> bool {
     }
 }
 
+pub(super) enum ActivityRoot {
+    Director,
+    Recipient,
+}
+
 pub(super) struct Activity<'a> {
     pub root: &'a AgentRow,
     pub rows: Vec<&'a AgentRow>,
-}
-
-impl<'a> Activity<'a> {
-    pub(super) fn working(&self) -> impl Iterator<Item = &'a AgentRow> + '_ {
-        self.rows.iter().copied().filter(|row| confirms_work(row))
-    }
 }
 
 impl App {
@@ -156,24 +155,33 @@ impl App {
 
     /// Only uniquely registered rows on complete parent edges count. Rootless
     /// chats can still inspect their own identity, not an invented tree.
-    pub(super) fn activity_scope(&self, anchor: &AgentId) -> Option<Activity<'_>> {
+    pub(super) fn activity_scope(
+        &self,
+        anchor: &AgentId,
+        scope: ActivityRoot,
+    ) -> Option<Activity<'_>> {
         let forest = row_forest(&self.agents);
-        let root = |id: &AgentId| {
-            forest
-                .lineage(id)
-                .map_while(|reg| reg.unique().map(|i| &self.agents[i]))
-                .find(|row| row.parent_id.is_none() && row.role == Role::Director)
+        let director = forest
+            .lineage(anchor)
+            .map_while(|reg| reg.unique().map(|i| &self.agents[i]))
+            .find(|row| row.parent_id.is_none() && row.role == Role::Director)?;
+        let root = match scope {
+            ActivityRoot::Director => director,
+            ActivityRoot::Recipient => &self.agents[forest.lookup(anchor).unique()?],
         };
-        let director = root(anchor)?;
-        let rows = self
-            .chat_rows()
-            .into_iter()
-            .filter_map(|entry| (root(&entry.row.id)?.id == director.id).then_some(entry.row))
-            .collect();
-        Some(Activity {
-            root: director,
-            rows,
-        })
+        // Follow the registry, not the folded Desk. With a verified root and
+        // unique children a branch cannot loop or reach the same row twice.
+        let mut rows = Vec::new();
+        let mut pending = vec![root];
+        while let Some(row) = pending.pop() {
+            rows.push(row);
+            let children = forest
+                .children(&row.id)
+                .map(|i| &self.agents[i])
+                .filter(|child| forest.lookup(&child.id).unique().is_some());
+            pending.extend(natural_order(children).into_iter().rev());
+        }
+        Some(Activity { root, rows })
     }
 
     // Called by leader dispatch and header/rail clicks. No RPC, no selection change.
@@ -206,10 +214,12 @@ impl App {
             return;
         };
         if target != &origin
-            && !self.activity_scope(&origin).is_some_and(|scope| {
-                agent.parent_id.as_ref() == Some(&scope.root.id)
-                    && scope.rows.iter().any(|row| &row.id == target)
-            })
+            && !self
+                .activity_scope(&origin, ActivityRoot::Director)
+                .is_some_and(|scope| {
+                    agent.parent_id.as_ref() == Some(&scope.root.id)
+                        && scope.rows.iter().any(|row| &row.id == target)
+                })
         {
             return;
         }
@@ -224,7 +234,7 @@ impl App {
 
     fn open_chat_detail(&mut self, kind: DetailKind, origin: AgentId, recipient: AgentId) {
         let root = self
-            .activity_scope(&recipient)
+            .activity_scope(&recipient, ActivityRoot::Director)
             .map(|scope| scope.root.id.clone());
         self.cancel_chat_intent();
         self.project_layout_only();
@@ -369,7 +379,10 @@ impl App {
         if workspace
             && detail.origin != *id
             && (agent.parent_id.as_ref() != detail.root.as_ref()
-                || self.activity_scope(id).map(|scope| scope.root.id.clone()) != detail.root)
+                || self
+                    .activity_scope(id, ActivityRoot::Director)
+                    .map(|scope| scope.root.id.clone())
+                    != detail.root)
         {
             return (
                 title,

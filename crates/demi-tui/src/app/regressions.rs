@@ -629,7 +629,7 @@ fn release_events_do_not_reach_shortcuts_or_change_focus() {
 }
 
 #[test]
-fn composer_counts_confirmed_work_only_in_the_selected_directors_tree() {
+fn composer_counts_confirmed_work_only_in_the_selected_branch() {
     let mut app = nested_app();
     app.link.state = Link::Up;
     let mut peer = row("peer");
@@ -644,7 +644,7 @@ fn composer_counts_confirmed_work_only_in_the_selected_directors_tree() {
     app.agents[0].status = RunStatus::Thinking;
     assert_eq!(
         app.confirmed_composer_activity(),
-        Some(0),
+        Some(vec![]),
         "the root animates but is not counted"
     );
     app.agents[1].lifecycle = Lifecycle::Queued;
@@ -653,7 +653,7 @@ fn composer_counts_confirmed_work_only_in_the_selected_directors_tree() {
     app.agents[2].status = RunStatus::Thinking;
     assert_eq!(
         app.confirmed_composer_activity(),
-        Some(0),
+        Some(vec![]),
         "queued and stopped descendants do not count"
     );
 
@@ -661,21 +661,23 @@ fn composer_counts_confirmed_work_only_in_the_selected_directors_tree() {
     app.agents[2].lifecycle = Lifecycle::Running;
     assert_eq!(
         app.confirmed_composer_activity(),
-        Some(1),
+        Some(vec![&app.agents[2]]),
         "working grandchild counts through a non-working parent"
     );
     app.agents[1].lifecycle = Lifecycle::Starting;
     app.selected = Some("sub-1".into());
     assert_eq!(
         app.confirmed_composer_activity(),
-        Some(2),
-        "focus on a deep worker still counts its whole tree"
+        Some(vec![]),
+        "a working leaf animates without counting its parent"
     );
+    app.agents[2].status = RunStatus::Idle;
+    assert_eq!(app.confirmed_composer_activity(), None, "busy parent only");
     app.selected = Some("peer-child".into());
     assert_eq!(
         app.confirmed_composer_activity(),
-        Some(1),
-        "switching trees excludes prior activity"
+        Some(vec![]),
+        "switching trees excludes prior activity and the new parent"
     );
     app.selected = Some("solo".into());
     assert_eq!(
@@ -683,6 +685,63 @@ fn composer_counts_confirmed_work_only_in_the_selected_directors_tree() {
         None,
         "no director is selected in an unrooted chat"
     );
+}
+
+#[test]
+fn composer_counts_only_descendants_then_stops_on_an_idle_leaf() {
+    let mut app = nested_app();
+    app.link.state = Link::Up;
+    app.reduce_motion = false;
+    app.agents[0].status = RunStatus::Tool;
+    let mut sibling = tree_agent("sibling", "sub-1", Some("worker-1"));
+    sibling.status = RunStatus::Thinking;
+    app.agents.push(sibling);
+    app.agents[1].status = RunStatus::Thinking;
+    app.agents[2].status = RunStatus::Tool;
+    app.selected = Some("worker-1".into());
+    app.sync_editor_agent();
+    let start = Instant::now();
+    let rendered = screen(&mut app, 54, 28);
+    assert!(rendered.contains(" 2 others ··●●●··"), "{rendered}");
+    app.tick_work_echo(start);
+    assert!(app.work_echo_wait(start).is_some());
+
+    app.agents[2].status = RunStatus::Idle;
+    app.selected = Some("sub-1".into());
+    app.sync_editor_agent();
+    let now = start + Duration::from_millis(50);
+    assert!(!app.tick_work_echo(now));
+    let rendered = screen(&mut app, 54, 28);
+    let rule = rendered
+        .lines()
+        .nth(usize::from(app.hit_rects.input_rect.y))
+        .unwrap();
+    assert_eq!(rule, "─".repeat(54));
+    assert_eq!(app.work_echo_wait(now), None);
+    assert!(!app.tick_work_echo(now + Duration::from_millis(50)));
+    assert_eq!(app.selected, Some("sub-1".into()));
+}
+
+#[test]
+fn composer_never_infers_work_across_a_broken_branch() {
+    let mut app = nested_app();
+    app.link.state = Link::Up;
+    app.agents[2].status = RunStatus::Tool;
+    app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
+    app.agents[1].status = RunStatus::Thinking;
+    assert_eq!(
+        app.confirmed_composer_activity(),
+        Some(vec![&app.agents[2]])
+    );
+
+    app.agents[1].parent_id = Some("missing".into());
+    assert_eq!(app.confirmed_composer_activity(), None);
+    app.selected = Some("sub-1".into());
+    assert_eq!(app.confirmed_composer_activity(), None);
+    app.selected = Some("director".into());
+    app.agents
+        .push(tree_agent("worker-1", "duplicate", Some("director")));
+    assert_eq!(app.confirmed_composer_activity(), None);
 }
 
 #[test]
