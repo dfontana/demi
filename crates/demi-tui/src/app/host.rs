@@ -29,9 +29,10 @@ use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, Tran
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
 use demi_protocol::project::{
-    LeadRepliesParams, LeadReplyHistoryPage, ProjectCreateParams, ProjectCreateStatusParams,
-    ProjectCreated, ProjectLaunchOptions, ProjectLaunchOptionsParams, ProjectMcpCatalog,
-    ProjectMcpCatalogParams, ProjectRenameParams, ProjectRenamed,
+    HandoffReplyParams, HandoffTarget, LeadRepliesParams, LeadReplyHistoryPage,
+    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectLaunchOptions,
+    ProjectLaunchOptionsParams, ProjectMcpCatalog, ProjectMcpCatalogParams, ProjectRenameParams,
+    ProjectRenamed,
 };
 use demi_protocol::topics::{
     AckUpdatesParams, ObservedUpdate, ProjectTopic, ProjectUpdate, ProjectUpdatesParams,
@@ -496,6 +497,16 @@ pub trait ReceiptTransport: Send + Sync + 'static {
             return Err(authority_unavailable());
         }
         self.send(id, text, mode)
+    }
+    fn reply_handoff(&self, _: HandoffReplyParams) -> OperationResult<Disposition> {
+        Err(OperationError::NotAttempted(
+            "Handoff replies unavailable".into(),
+        ))
+    }
+    fn dismiss_handoff(&self, _: HandoffTarget) -> OperationResult<()> {
+        Err(OperationError::NotAttempted(
+            "Handoff dismissal unavailable".into(),
+        ))
     }
     fn project_take_quiet(&self, _: TakeParams) -> OperationResult<TransferReceipt> {
         Err(OperationError::NotAttempted(

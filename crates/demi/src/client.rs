@@ -481,7 +481,12 @@ impl Client {
                 let e: RpcError = serde_json::from_value(e.clone()).map_err(ctx("bad error"))?;
                 return Err(e.into());
             }
-            return Ok(v["result"].clone());
+            // A missing field is not a successful null receipt (for example,
+            // project.dismissHandoff). Preserve the unknown outcome.
+            return v
+                .get("result")
+                .cloned()
+                .ok_or_else(|| CallError::message("bad reply: missing result"));
         }
     }
 

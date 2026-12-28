@@ -520,8 +520,8 @@ impl App {
                 || binding.label.to_owned(),
                 |id| format!("Agent board · {}", self.agent_label(&id, 20)),
             ),
-            A::Inbox if !self.inbox.requests.is_empty() => {
-                format!("Inbox {}", self.inbox.requests.len())
+            A::Inbox if self.inbox_count() != 0 => {
+                format!("Inbox {}", self.inbox_count())
             }
             A::Issues if self.issue_categories().count() > 0 => {
                 format!("Issues {}", self.issue_categories().count())
@@ -694,6 +694,16 @@ impl App {
                     ("Esc", "Back to transcript"),
                 ],
             ),
+            Focus::Inbox if self.handoff_detail_open() => (
+                "Inbox handoff",
+                &[
+                    ("o", "Open lead without clearing"),
+                    ("r", "Reply with a new message"),
+                    ("d", "Review dismissal"),
+                    ("j k", "Scroll handoff"),
+                    ("Esc", "Back"),
+                ],
+            ),
             Focus::Inbox if self.inbox.detail_open => (
                 "Inbox request",
                 &[
@@ -707,8 +717,8 @@ impl App {
             Focus::Inbox => (
                 "Inbox",
                 &[
-                    ("j k", "Select a request"),
-                    ("Enter", "Reveal or open request"),
+                    ("j k", "Select an item"),
+                    ("Enter", "Reveal or review item"),
                     ("Esc", "Back to transcript"),
                 ],
             ),

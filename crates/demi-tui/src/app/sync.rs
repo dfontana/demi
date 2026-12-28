@@ -155,6 +155,17 @@ impl App {
                 };
                 (ProgressOwner::Send(submission.id.clone()), text)
             }
+            Work::ReplyHandoff(params) => (
+                ProgressOwner::Pane,
+                format!(
+                    "Sending a new message to {}…",
+                    name(&params.target.authority.lead_id)
+                ),
+            ),
+            Work::DismissHandoff(target) => (
+                ProgressOwner::Pane,
+                format!("Dismissing {}’s handoff…", name(&target.authority.lead_id)),
+            ),
             Work::Respond { agent, id, .. } => {
                 let text = format!("Answering {}’s request…", name(agent));
                 (ProgressOwner::Answer(agent.clone(), id.clone()), text)
@@ -314,6 +325,7 @@ impl App {
         self.pending.is_some()
             || self.command_lane == CommandLane::Owner
             || self.send_wait.is_some()
+            || self.handoff_pending()
     }
 
     pub(super) fn clear_mutation_progress(&mut self) {
@@ -475,6 +487,7 @@ impl App {
         self.tty.alerts.disconnect();
         self.invalidate_fresh_review();
         self.direct_disconnected();
+        self.invalidate_handoff_review();
         self.project_launch_disconnected();
         self.invalidate_artifacts();
         self.dismiss_panel();
@@ -812,6 +825,7 @@ impl App {
                     self.tty.alerts.disconnect();
                     self.invalidate_artifacts();
                     self.invalidate_fresh_review();
+                    self.invalidate_handoff_review();
                     self.cancel_chat_intent();
                     self.refresh_chat();
                     self.link.feed = None;
@@ -924,6 +938,7 @@ impl App {
                     }
                 }
                 self.agents_changed(before, deselect_demoted_primary);
+                self.clamp_handoffs();
                 self.dirty = true;
             }
             Notification::RowRemoved(p) => {
@@ -1788,6 +1803,20 @@ impl App {
                 );
                 return None;
             }
+            Work::ReplyHandoff(params) => {
+                let key = self.begin_handoff(&params.target, true)?;
+                worker.spawn_receipt(
+                    move |transport| transport.reply_handoff(params).map(Some),
+                    move |result| Receipt::Handoff { key, result },
+                )
+            }
+            Work::DismissHandoff(target) => {
+                let key = self.begin_handoff(&target, false)?;
+                worker.spawn_receipt(
+                    move |transport| transport.dismiss_handoff(target).map(|()| None),
+                    move |result| Receipt::Handoff { key, result },
+                )
+            }
             Work::ProjectCreate(params) => {
                 self.clear_mutation_progress();
                 let key = demi_protocol::project::ProjectCreateStatusParams {
@@ -2493,6 +2522,7 @@ impl App {
     pub(super) fn complete_receipt(&mut self, receipt: Receipt) {
         self.sync_editor_agent();
         match receipt {
+            Receipt::Handoff { key, result } => self.handoff_done(key, result),
             Receipt::ProjectCreated { key, result } => self.project_create_done(key, result),
             Receipt::Sent { key, id, result } => {
                 let Some(wait) = self

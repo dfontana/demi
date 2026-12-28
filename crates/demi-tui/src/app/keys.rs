@@ -1964,7 +1964,7 @@ impl App {
             (Focus::Transcript, true),
             (Focus::Directors, self.has_directors_control()),
             (Focus::Projects, self.has_projects_control()),
-            (Focus::Inbox, !self.inbox.requests.is_empty()),
+            (Focus::Inbox, self.inbox_count() != 0),
             (Focus::Input, true),
         ];
         let i = ring

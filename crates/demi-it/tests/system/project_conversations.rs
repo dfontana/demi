@@ -9,6 +9,7 @@ use common::{BIN, Client, PiGate, WAIT, World, ensure_director, pi_text_exchange
 use pty::{ESC, TuiPty};
 
 mod director_topics;
+mod handoffs;
 mod lightweight;
 mod overview;
 mod steered_reports;
@@ -156,6 +157,7 @@ fn terminal_status_only_finishes_a_verified_complete_lead_report() {
     let mut tui = open_tui(&world);
     tui.send(b"\x1b]7501;?\x1b\\\x1b[?1;2c");
     const CLEAR: &[u8] = b"\x1b]7501;state=clear:id=demi\x1b\\";
+    const BLOCKED: &[u8] = b"\x1b]7501;state=blocked:id=demi:app=demi\x1b\\";
     const DONE: &[u8] = b"\x1b]7501;state=done:id=demi:app=demi\x1b\\";
     const WORKING: &[u8] = b"\x1b]7501;state=working:id=demi:app=demi\x1b\\";
     tui.wait_for("status negotiation", WAIT, |t| t.output_contains(CLEAR));
@@ -185,9 +187,12 @@ fn terminal_status_only_finishes_a_verified_complete_lead_report() {
             owner.ok("agents.get", json!({"id":lead}))["row"]["lastSettledTurn"],
             json!({"turn":turn,"status":"done","reportOutcome":outcome})
         );
-        tui.wait_for(outcome, WAIT, |t| {
-            emitted(t, if outcome == "complete" { DONE } else { CLEAR })
-        });
+        let expected = match outcome {
+            "complete" => DONE,
+            "blocked" => BLOCKED,
+            _ => CLEAR,
+        };
+        tui.wait_for(outcome, WAIT, |t| emitted(t, expected));
         assert_eq!(emitted(&tui, DONE), outcome == "complete");
         assert!(addressed_to(&tui, "director"));
     }
@@ -590,7 +595,7 @@ fn enable_director_witness(world: &mut World) {
     enable_project_witness(world, "director");
 }
 
-fn enable_worker_witness(world: &mut World) {
+pub(super) fn enable_worker_witness(world: &mut World) {
     enable_project_witness(world, "worker");
 }
 
@@ -647,14 +652,14 @@ pub(super) fn director_exchange(input: &str, output: &str, attempt: Option<u64>)
 /// Gate a real bridge eligibility check between Pi's terminal manifest and
 /// the corresponding report marker. Only these exchanges emulate the bridge;
 /// the usual fake prompt peer never fabricates a settlement witness.
-struct ReportGate {
+pub(super) struct ReportGate {
     gate: PiGate,
     bridge: Client,
     authority: Value,
 }
 
 impl ReportGate {
-    fn release(mut self) {
+    pub(super) fn release(mut self) {
         let finish = self.gate.wait_for_peer();
         let check = self.bridge.ok("bridge.reportCheck", json!({"launch":1}));
         assert_eq!(check, json!({"authority":self.authority,"eligible":true}));
@@ -698,7 +703,7 @@ pub(super) fn report_marker(world: &World, authority: &Value, attempt: u32, outp
         "statusKey":"demi.project_report.v1","statusText":marker.to_string()}})
 }
 
-fn gate_report(
+pub(super) fn gate_report(
     world: &World,
     owner: &mut Client,
     lead: &str,
@@ -978,9 +983,9 @@ fn updates_keeps_newer_report_when_two_clients_review_different_exact_excerpts()
     show(&mut tui, "Still waiting on an export.");
     tui.key(OPEN_PROJECTS);
     tui.wait_for(
-        "Desk shows the blocker instead of replacing the report",
+        "Desk shows the handoff alongside the earlier report",
         WAIT,
-        |t| desk_page(t, DESK) && t.shown("Report blocked"),
+        |t| desk_page(t, DESK) && t.shown("Inbox · Update"),
     );
     assert_eq!(checkpoints(&mut owner, &root), first);
     submit(

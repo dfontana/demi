@@ -878,6 +878,7 @@ struct InboxState {
     /// The selected request as a form; rebuilt when its source changes.
     form: Option<Arc<RequestForm>>,
     forms: inbox::FormsState,
+    handoffs: inbox::Handoffs,
     editor: Editor,
     index: usize,
     request: Option<RequestId>,
@@ -1615,6 +1616,7 @@ impl App {
         self.invalidate_desk_paint();
         self.invalidate_topic_paint();
         self.invalidate_direct_paint();
+        self.clear_handoff_paint();
         if let Some(leader) = &mut self.leader {
             leader.quiet_painted = false;
         }
@@ -1972,6 +1974,7 @@ impl App {
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
         self.hit_rects = HitRects::default();
         self.clear_recover_held_paint();
+        self.clear_handoff_paint();
         self.direct_clear_composer_paint();
         self.begin_desk_update_frame();
         self.invalidate_chat_paint();

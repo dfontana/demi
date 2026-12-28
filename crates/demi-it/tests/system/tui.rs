@@ -14,6 +14,7 @@ use common::{Client, WAIT, World};
 use common::{pi_pid, process_alive};
 use pty::{ScriptedPeer, TuiPty, kill_pid, terminal_mode, wait_for_world};
 
+mod handoff;
 mod paste;
 
 impl World {

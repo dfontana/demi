@@ -13,6 +13,16 @@ impl Daemon {
     pub(crate) fn owner_row(&self, rec: &AgentRecord) -> Result<AgentRow> {
         let mut row = self.reg.row(rec)?;
         row.last_settled_turn = self.reg.last_settled_turn(&rec.id)?;
+        if row
+            .project_authority
+            .as_ref()
+            .is_some_and(|a| a.lead_id == rec.id)
+        {
+            row.blocked_handoff = self
+                .reg
+                .blocked_handoff(&rec.id)?
+                .filter(|h| !self.deliveries.handling(&h.target));
+        }
         // Recreate demotes the original director, but its retained transcript
         // still starts at the same conversation boundary. Never regress a
         // client's generation fence or let that row authorize another reset.

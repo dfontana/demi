@@ -731,7 +731,7 @@ impl App {
             .desk_update_count()
             .filter(|count| *count > 0 && !(self.desk_is_open() && self.desk_on_updates()));
         let update_label = updates.map(|count| format!("Updates {count}"));
-        let count = self.inbox.requests.len();
+        let count = self.inbox_count();
         if count > 0 {
             let label = format!("◆ Inbox {count}");
             let crowded = update_label.as_ref().is_some_and(|updates| {

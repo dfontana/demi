@@ -1788,6 +1788,25 @@ async fn call(
         rpc_method::PROJECT_TOPIC_SEND => topic(p).await,
         rpc_method::PROJECT_UPDATE_CHECKPOINTS => topic(p).await,
         rpc_method::PROJECT_REPORT => topic(p).await,
+        rpc_method::PROJECT_REPLY_HANDOFF => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let params: project::HandoffReplyParams = params(p)?;
+            let id = params.target.authority.lead_id.clone();
+            ok(ask(d, &id, |reply| Cmd::ReplyHandoff { params, reply }).await?)
+        }
+        rpc_method::PROJECT_DISMISS_HANDOFF => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let target: project::HandoffTarget = params(p)?;
+            if d.deliveries.handling(&target) {
+                return Err(no_effect(
+                    NoEffect::Refused,
+                    "director is handling this report",
+                ));
+            }
+            d.reg.dismiss_handoff(&target).map_err(refused)?;
+            d.publish_row(&target.authority.lead_id);
+            ok(())
+        }
         rpc_method::PROJECT_ACK_UPDATES => topic(p).await,
         rpc_method::PROJECT_NEW_LEAD_REPLIES => {
             let p: NewLeadRepliesParams = params(p)?;
@@ -3522,13 +3541,13 @@ mod tests {
         d: &Daemon,
         lead: &crate::registry::AgentRecord,
         text: &str,
-        complete: bool,
+        verified: bool,
     ) {
-        let report = complete.then(|| {
+        let report = verified.then(|| {
             d.reg.insert_launch(&lead.id, 1).unwrap();
             demi_adapters::driver::ReportWitness {
                 authority: d.reg.authority(&lead.id).unwrap().unwrap(),
-                outcome: demi_protocol::agent::ReportOutcome::Complete,
+                outcome: demi_protocol::agent::ReportOutcome::parse(text).0,
             }
         });
         d.reg
@@ -3613,9 +3632,11 @@ mod tests {
         lead.spec.parent_id.clone_from(&lead.parent_id);
         d.reg.insert_agent(&root).unwrap();
         d.reg.insert_agent(&lead).unwrap();
-        settle_chat_reply(&d, &lead, "result text that is not row metadata", false);
-        // Simulate the next live turn starting without having settled yet.
         d.reg.set_lifecycle(&lead.id, &Lifecycle::Running).unwrap();
+        settle_chat_reply(&d, &lead, "Outcome: blocked\nNeed an input", true);
+        let handoff = d.reg.pending_handoffs().unwrap().pop().unwrap();
+        assert!(d.reg.reveal_handoff(&handoff.target).unwrap());
+        // A status label alone is neither a new live run nor a receipt.
         d.reg.set_status(&lead.id, RunStatus::Thinking).unwrap();
 
         for (kind, agent_id) in [("tui", None), ("bridge", Some(&root.id))] {
@@ -3661,9 +3682,15 @@ mod tests {
                 assert_eq!(row["id"], json!(lead.id));
                 assert_eq!(row["status"], json!("thinking"));
                 if agent_id.is_none() {
-                    assert_eq!(row["lastSettledTurn"], json!({"turn":1,"status":"done"}));
+                    assert_eq!(
+                        row["lastSettledTurn"],
+                        json!({"turn":1,"status":"done","reportOutcome":"blocked"})
+                    );
+                    assert_eq!(row["blockedHandoff"]["body"], "Need an input");
+                    assert_eq!(row["blockedHandoff"]["target"], json!(handoff.target));
                 } else {
                     assert!(row.get("lastSettledTurn").is_none());
+                    assert!(row.get("blockedHandoff").is_none());
                 }
             }
             if agent_id.is_some() {
@@ -3734,6 +3761,8 @@ mod tests {
                 rpc_method::PROJECT_TOPIC_SEND,
                 rpc_method::PROJECT_UPDATE_CHECKPOINTS,
                 rpc_method::PROJECT_REPORT,
+                rpc_method::PROJECT_DISMISS_HANDOFF,
+                rpc_method::PROJECT_REPLY_HANDOFF,
                 rpc_method::PROJECT_ACK_UPDATES,
             ] {
                 let response = rpc(

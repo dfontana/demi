@@ -9,12 +9,15 @@ use demi_protocol::acp::{self, SessionUpdate};
 use demi_protocol::agent::{Role, RunStatus};
 use demi_protocol::daemon::{NotificationSettings, TUI_ALERT_TEXT_BYTES, TuiAlert};
 use demi_protocol::event::AgentEvent;
-use demi_protocol::ids::AgentId;
+use demi_protocol::ids::{AgentId, RequestId};
 use nix::sys::time::TimeValLike;
 use nix::time::{ClockId, clock_gettime};
 
 use crate::daemon::Daemon;
 use tokio::sync::mpsc;
+
+mod questions;
+use questions::Question;
 
 const DEBOUNCE: Duration = Duration::from_secs(2);
 
@@ -30,6 +33,8 @@ pub(crate) fn monotonic_ms() -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Alert {
     Request,
+    ProjectRequest,
+    Handoff,
     Settled,
     Error,
     RateLimited,
@@ -42,6 +47,8 @@ impl Alert {
                 "Agent needs input".into(),
                 format!("{agent} has an open request"),
             ),
+            Alert::ProjectRequest => ("Agent needs input".into(), "Open Inbox in Demi.".into()),
+            Alert::Handoff => ("Project needs input".into(), "Open Inbox in Demi.".into()),
             Alert::Settled => (
                 "Agent finished".into(),
                 format!("{agent} finished its turn"),
@@ -69,6 +76,8 @@ struct State {
     tui: HashMap<u64, TuiView>,
     alerts: BTreeMap<u64, mpsc::Sender<TuiAlert>>,
     last_alert: HashMap<AgentId, Instant>,
+    /// Only live opens enter here, never the startup snapshot or replay.
+    questions: HashMap<RequestId, Question>,
 }
 
 struct Inner {
@@ -143,7 +152,10 @@ impl NotificationService {
         event: &AgentEvent,
     ) {
         let alert = match event {
-            AgentEvent::InteractionOpen(_) => Some(Alert::Request),
+            AgentEvent::InteractionOpen(req) => {
+                self.question_opened(daemon, req);
+                return;
+            }
             AgentEvent::Status {
                 status: RunStatus::RateLimited,
                 ..
@@ -172,16 +184,23 @@ impl NotificationService {
         };
         let Some(alert) = alert else { return };
 
-        if alert == Alert::Settled && !self.no_listening_parent(daemon, agent) {
-            return;
-        }
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
-        if alert == Alert::Settled && record.role != Role::Worker {
+        if alert == Alert::Settled
+            && (record.role != Role::Worker
+                || !self.no_listening_parent(daemon, agent)
+                || daemon.reg.handoff_pending(agent).unwrap_or(true))
+        {
             return;
         }
         self.send(agent, &record.name, alert, Instant::now());
+    }
+
+    /// Exactly one live transition, supplied by the owner projection. Do not
+    /// put any part of a private report or decision in the desktop notice.
+    pub(crate) fn owner_handoff(&self, lead: &AgentId) {
+        self.send(lead, "", Alert::Handoff, Instant::now());
     }
 
     /// Use the actual result/request routing eligibility, not director
@@ -208,7 +227,12 @@ impl NotificationService {
             return;
         }
         let mut state = self.inner.state.lock().unwrap();
-        if state
+        // Each distinct decision gets its own attempt. Its timestamp still
+        // debounces ordinary events such as a settlement just after an answer.
+        if !matches!(
+            alert,
+            Alert::Request | Alert::ProjectRequest | Alert::Handoff
+        ) && state
             .last_alert
             .get(agent)
             .is_some_and(|last| now.saturating_duration_since(*last) < DEBOUNCE)
@@ -415,6 +439,56 @@ mod tests {
         service.send(&second, "Project B", Alert::Error, now + DEBOUNCE);
         assert_eq!(other_rx.try_recv().unwrap().title, "Agent failed");
         assert!(service.has_recent_input_at(100, Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn only_live_unanswered_questions_fall_back_at_their_receiving_parents_settlement() {
+        use crate::daemon::test_support::{
+            director_record, install_handle, question, record, scratch_daemon,
+        };
+        use demi_protocol::interaction::CloseOutcome;
+
+        let (_temp, d) = scratch_daemon();
+        let mut root = director_record("root".into());
+        root.lifecycle = Lifecycle::Running;
+        root.run_status = RunStatus::Thinking;
+        d.reg.insert_agent(&root).unwrap();
+        let (writer, _rx) = crate::agent::Handle::stub_live_writer();
+        install_handle(&d, root.id.clone(), writer);
+        let mut child = record("private lead".into());
+        child.parent_id = Some(root.id.clone());
+        child.spec.parent_id.clone_from(&child.parent_id);
+        d.reg.insert_agent(&child).unwrap();
+        let (_feed, mut alerts) = d.notifications.register_alerts();
+        let answered = question("resolved", &child.id, 1);
+        let open = question("open", &child.id, 2);
+        d.reg
+            .open_request(&question("historical", &root.id, 0), 1)
+            .unwrap();
+        for q in [&answered, &open] {
+            d.reg.open_request(q, 1).unwrap();
+            d.notifications.question_opened(&d, q);
+        }
+        d.reg
+            .mark_request_routes_delivered(&[answered.id.clone(), open.id.clone()])
+            .unwrap();
+        d.reg
+            .close_request(&answered.id, CloseOutcome::Answered)
+            .unwrap();
+        d.notifications.parent_settled(&d, &child.id);
+        d.notifications.check_questions(&d);
+        assert!(alerts.try_recv().is_err(), "still handling, no replay");
+
+        // Before the next poll the status can already say Thinking again.
+        d.notifications.parent_settled(&d, &root.id);
+        assert_eq!(alerts.try_recv().unwrap().body, "Open Inbox in Demi.");
+        d.notifications.question_opened(&d, &open);
+        d.notifications.question_opened(&d, &answered);
+        d.notifications.parent_settled(&d, &root.id);
+        d.notifications.check_questions(&d);
+        assert!(alerts.try_recv().is_err(), "no re-offer of either identity");
+        d.notifications.owner_handoff(&child.id);
+        assert_eq!(alerts.try_recv().unwrap().title, "Project needs input");
     }
 
     #[test]

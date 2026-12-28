@@ -45,6 +45,8 @@ pub(super) fn authority_mutation(method: &str) -> bool {
             | rpc_method::DIRECTOR_NEW
             | rpc_method::DIRECTOR_FRESH
             | rpc_method::AGENTS_SEND
+            | rpc_method::PROJECT_REPLY_HANDOFF
+            | rpc_method::PROJECT_DISMISS_HANDOFF
             | rpc_method::ATTACHMENTS_BEGIN
             | rpc_method::ATTACHMENTS_SEND
             | rpc_method::AGENTS_SPAWN
@@ -89,6 +91,26 @@ pub(super) fn admit_rpc(
             require_authority_owner(kind, caller)?;
             let p: demi_protocol::project::ProjectRecoverHeldParams = params(p.clone())?;
             permits.push(grant(&p.id, Action::Mutate)?);
+        }
+        rpc_method::PROJECT_REPLY_HANDOFF => {
+            require_authority_owner(kind, caller)?;
+            let target = params::<project::HandoffReplyParams>(p.clone())?.target;
+            let fence = authority::AuthorityFence {
+                lead_id: target.authority.lead_id.clone(),
+                revision: target.authority.revision,
+            };
+            permits.push(grant(
+                &fence.lead_id,
+                Action::Send {
+                    fence: Some(&fence),
+                    legacy_cli: false,
+                },
+            )?);
+        }
+        rpc_method::PROJECT_DISMISS_HANDOFF => {
+            require_authority_owner(kind, caller)?;
+            let target = params::<project::HandoffTarget>(p.clone())?;
+            permits.push(grant(&target.authority.lead_id, Action::Mutate)?);
         }
         rpc_method::AGENTS_SEND => {
             let p: AuthorityParams<SendParams> = params(p.clone())?;

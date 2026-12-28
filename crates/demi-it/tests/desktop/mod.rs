@@ -46,14 +46,14 @@ pub(super) fn failed(w: &World, role: &str, task: &str, error: &str, retry: bool
     w.expect_case(role, vec![json!({"expect":{"type":"prompt","message":task,"streamingBehavior":"steer"}, "emit":emit})]);
 }
 
-fn expect(feed: &mut Client, title: &str, body: &str) {
+pub(super) fn expect(feed: &mut Client, title: &str, body: &str) {
     let value = feed.note().expect("desktop alert");
     assert_eq!(value["method"], "tui.alert");
     assert_eq!(value["params"]["title"], title);
     assert_eq!(value["params"]["body"], body);
 }
 
-fn assert_quiet(feed: &mut Client) {
+pub(super) fn assert_quiet(feed: &mut Client) {
     feed.r
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(100)))
@@ -81,7 +81,7 @@ fn subscription() -> Value {
     json!({"onlyWhen":"unfocused"})
 }
 
-fn desktop(w: &World) -> Client {
+pub(super) fn desktop(w: &World) -> Client {
     let mut tui = terminal_tui(w);
     tui.ok("tui.alerts.subscribe", subscription());
     tui

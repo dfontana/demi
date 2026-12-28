@@ -372,13 +372,13 @@ impl App {
         if owner == InputOwner::Pane
             && self.focus != Focus::Inbox
             && !self.chat_header.inbox_painted()
-            && !self.inbox.requests.is_empty()
+            && self.inbox_count() != 0
         {
             if !left.is_empty() {
                 left.push(Span::raw("  "));
             }
             left.push(Span::styled(
-                format!("◆ Inbox {}", self.inbox.requests.len()),
+                format!("◆ Inbox {}", self.inbox_count()),
                 theme::FOOTER_BADGE,
             ));
         }

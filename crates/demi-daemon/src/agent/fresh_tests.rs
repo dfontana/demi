@@ -455,7 +455,10 @@ async fn occupied_minted_file_or_active_receipt_prevents_cutoff() {
     assert!(f.fresh(&p).await.unwrap_err().contains("already exists"));
     fs::remove_file(path).unwrap();
     let (reply, _pending) = oneshot::channel();
-    f.actor.receipts.delivery.insert("old-push".into(), reply);
+    f.actor
+        .receipts
+        .delivery
+        .insert("old-push".into(), reply.into());
     assert!(
         f.fresh(&p)
             .await

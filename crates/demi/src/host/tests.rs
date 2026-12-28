@@ -25,6 +25,87 @@ fn pre_dispatch_rejection_is_known_but_generic_daemon_refusal_is_not() {
 }
 
 #[test]
+fn handoff_transport_keeps_exact_target_and_never_replays_an_unconfirmed_mutation() {
+    use demi_tui::ReceiptTransport;
+
+    let tmp = socket_test_dir();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let wire = json!({"authority":{"leadId":"Atlas", "directorId":"root", "handler":"owner", "revision":3},"deliveryId":"result", "turn":7});
+    let target: HandoffTarget = serde_json::from_value(wire.clone()).unwrap();
+    let peer = std::thread::spawn(move || {
+        for attempt in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut read = || {
+                let mut frame = String::new();
+                assert!(reader.read_line(&mut frame).unwrap() > 0);
+                serde_json::from_str::<Value>(&frame).unwrap()
+            };
+            let hello = read();
+            assert_eq!(hello["method"], method::HELLO);
+            let caps = if attempt == 0 {
+                vec![]
+            } else {
+                vec![AUTHORITY_CAPABILITY]
+            };
+            writeln!(stream, "{}", json!({"jsonrpc":"2.0", "id":hello["id"], "result":{
+                "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION, "capabilities":caps
+            }})).unwrap();
+            if attempt != 0 {
+                let request = read();
+                let mut reply = json!({"jsonrpc":"2.0", "id":request["id"]});
+                if attempt <= 2 {
+                    assert_eq!(request["method"], method::PROJECT_REPLY_HANDOFF);
+                    assert_eq!(
+                        request["params"],
+                        json!({"target":wire,"text":format!("reply {attempt}")})
+                    );
+                    if attempt == 1 {
+                        continue;
+                    } // Lost after submission.
+                    reply["result"] = json!("queued");
+                } else {
+                    assert_eq!(request["method"], method::PROJECT_DISMISS_HANDOFF);
+                    assert_eq!(request["params"], wire);
+                    // Missing result is not the expected explicit JSON null.
+                    if attempt == 4 {
+                        reply["result"] = Value::Null;
+                    }
+                }
+                writeln!(stream, "{reply}").unwrap();
+            }
+            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+        }
+    });
+    let host = TuiReceiptTransport(paths);
+    let reply = |n| {
+        host.reply_handoff(HandoffReplyParams {
+            target: target.clone(),
+            text: format!("reply {n}"),
+        })
+    };
+    assert!(matches!(reply(0), Err(OperationError::NotAttempted(_))));
+    assert!(matches!(reply(1), Err(OperationError::Unconfirmed(_))));
+    assert_eq!(reply(2), Ok(Disposition::Queued));
+    assert!(matches!(
+        host.dismiss_handoff(target.clone()),
+        Err(OperationError::Unconfirmed(_))
+    ));
+    host.dismiss_handoff(target).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
 fn artifact_unpublish_never_falls_back_or_retries_after_lost_reply() {
     use demi_protocol::artifact::{ArtifactPublication, ArtifactUnpublishScope};
 

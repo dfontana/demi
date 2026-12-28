@@ -10,7 +10,9 @@ async fn answer_write_receipt_persists_only_the_correlated_claim() {
     let temp = tempfile::tempdir().unwrap();
     let mut a = actor(temp.path());
     let (delivery, mut delivery_rx) = oneshot::channel();
-    a.receipts.delivery.insert("delivery".into(), delivery);
+    a.receipts
+        .delivery
+        .insert("delivery".into(), delivery.into());
     for (native, success) in [("one", false), ("two", true)] {
         let request = question(native, &a.id, 1);
         a.d.reg.open_request(&request, 1).unwrap();

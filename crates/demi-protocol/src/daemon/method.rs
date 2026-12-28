@@ -80,6 +80,8 @@ methods! {
     PROJECT_UPDATE_CHECKPOINTS: "project.updateCheckpoints", ProjectUpdatesParams => Vec<ProjectUpdate>;
     PROJECT_ACK_UPDATES: "project.ackUpdates", AckUpdatesParams => Vec<ObservedUpdate>;
     PROJECT_REPORT: "project.report", AckUpdatesParams => LeadReplyHistoryPage;
+    PROJECT_DISMISS_HANDOFF: "project.dismissHandoff", HandoffTarget => ();
+    PROJECT_REPLY_HANDOFF: "project.replyHandoff", HandoffReplyParams => Disposition;
     CHAT_STATE: "chat.state", ChatStateParams => ChatState;
     CHAT_STATE_V2: "chat.stateV2", ChatStateParams => ChatStateV2;
     CHAT_SET_PRESENTATION: "chat.setPresentation", SetChatPresentationParams => Empty;

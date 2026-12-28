@@ -160,14 +160,21 @@ impl ProgramStatusReducer {
             self.connected = true;
             self.has_baseline = true;
             self.seed_snapshot(agents, requests, import);
-            return self.publish(self.badge(agents, requests, import, now));
+        } else {
+            self.observe_requests(requests);
+            self.observe_agents(agents, complete_reports);
+            self.observe_import(import);
+            self.finish_burst_if_idle(now);
+            self.expire_result(now);
         }
 
-        self.observe_requests(requests);
-        self.observe_agents(agents, complete_reports);
-        self.observe_import(import);
-        self.finish_burst_if_idle(now);
-        self.expire_result(now);
+        // This owner projection, not a blocked report in history, is the
+        // actionable fact. It has no native request kind. Keep tracking work
+        // behind it, but never reveal a stale finish on dismissal.
+        if agents.iter().any(|row| row.blocked_handoff.is_some()) {
+            self.result = None;
+            return self.publish(Badge::NeedsInput(None));
+        }
         self.publish(self.badge(agents, requests, import, now))
     }
 

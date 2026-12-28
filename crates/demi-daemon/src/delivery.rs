@@ -23,6 +23,8 @@ use crate::daemon::Daemon;
 use crate::registry::{DeliveryState, PendingResultRoute, RequestState, RoutePlan};
 use crate::util::Result;
 
+mod handoffs;
+
 #[derive(Default)]
 pub struct Router {
     state: Mutex<State>,
@@ -33,6 +35,7 @@ struct State {
     waits: HashMap<u64, Scope>,
     reserved: HashSet<DeliveryId>,
     reserved_requests: HashSet<RequestId>,
+    follow_through: handoffs::FollowThrough,
     bridges: HashMap<AgentId, BridgeChannels>,
     /// Refused pushes (e.g. Pi refusing a prompt while compacting) retry
     /// after an exponential delay per parent instead of every pump tick.
@@ -63,7 +66,14 @@ impl State {
             .filter(|route| !self.reserved.contains(&route.id)))
     }
 
-    fn reserve(&mut self, d: &Arc<Daemon>, batch: Batch, mut permits: RoutePermits) -> Reservation {
+    fn reserve(
+        &mut self,
+        d: &Arc<Daemon>,
+        caller: Option<&AgentId>,
+        batch: Batch,
+        mut permits: RoutePermits,
+    ) -> Reservation {
+        self.follow_through.reserve(d, caller, &batch);
         self.reserved.extend(batch.delivery_ids().cloned());
         self.reserved_requests.extend(batch.request_ids().cloned());
         // Loading result rows rechecks pending state and destination. A
@@ -262,6 +272,7 @@ impl Drop for Reservation {
 
 pub struct WaitClaim {
     reservation: Reservation,
+    caller: Option<AgentId>,
     /// The wait ended because the owner's message is queued for the caller.
     pub owner_message: bool,
     agent_message: bool,
@@ -298,7 +309,27 @@ impl WaitClaim {
             .upgrade()
             .ok_or("daemon closed before wait commit")?;
         self.reservation
-            .commit_deliveries(&d, DeliveryState::Claimed)
+            .commit_deliveries(&d, DeliveryState::Claimed)?;
+        // An identity-bound client may also claim results outside an active
+        // turn. Such a claim cannot make a later run responsible for them.
+        if let Some(caller) = &self.caller
+            && !self.deliveries().is_empty()
+            && d.reg.agent(caller).is_ok_and(|a| {
+                a.is_some_and(|a| a.is_root_director() && a.run_status.is_mid_turn())
+            })
+        {
+            d.deliveries.accepted(
+                caller,
+                &self
+                    .reservation
+                    .batch
+                    .delivery_ids()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                self.agent_message || self.owner_message,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -624,6 +655,7 @@ pub(crate) async fn wait_admitted(
             {
                 let reservation = s.reserve(
                     &d,
+                    caller.as_ref(),
                     Batch {
                         deliveries,
                         ..Batch::default()
@@ -632,6 +664,7 @@ pub(crate) async fn wait_admitted(
                 );
                 return Ok(WaitClaim {
                     reservation,
+                    caller,
                     owner_message: steer == Some(Origin::Human),
                     agent_message: matches!(steer, Some(Origin::Agent | Origin::Director)),
                 });
@@ -836,6 +869,7 @@ fn push_batch(parent: AgentId, target: PushTarget, reservation: Reservation) {
                         if h.tx
                             .send(Cmd::Deliver {
                                 text: envelope::format_results(&batch.deliveries),
+                                result_ids: batch.delivery_ids().cloned().collect(),
                                 requests: batch.requests.clone(),
                                 source: batch
                                     .project_result(&d, &parent)
@@ -925,6 +959,7 @@ fn pump_return_notes(d: &Arc<Daemon>) -> Result<()> {
                             if h.tx
                                 .send(Cmd::Deliver {
                                     text: note.text.clone(),
+                                    result_ids: Vec::new(),
                                     requests: Vec::new(),
                                     source: Some(crate::agent::DeliverySource::Coordination(
                                         CoordinationNotice {
@@ -957,11 +992,18 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
     // Reservations outlive the state guard; dropping one reacquires the lock.
     let mut pushes = Vec::new();
     let mut s = d.deliveries.state.lock().unwrap();
+    // Only consider handoffs already present when selection starts. A lead
+    // settling mid-pump must still get its normal routing opportunity.
+    let pending = d.reg.pending_handoffs();
+    let mut waiting = HashSet::new();
     type Group = (Vec<DeliveryId>, Vec<RoutedRequest>, RoutePermits);
     let mut groups: HashMap<AgentId, Group> = HashMap::new();
     'route: for route in s.available_routes(d, RoutePlan::Push)? {
         for scope in s.waits.values() {
             if covers_result(d, scope, &route)? {
+                if scope.caller.is_some() && scope.caller == route.parent {
+                    waiting.insert(route.id.clone());
+                }
                 continue 'route;
             }
         }
@@ -1006,16 +1048,30 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
                             deliveries,
                             requests,
                         };
-                        pushes.push((parent, target, s.reserve(d, batch, permits)));
+                        let reservation = s.reserve(d, Some(&parent), batch, permits);
+                        pushes.push((parent, target, reservation));
                     }
+                } else if !ids.is_empty()
+                    && d.rpc_live(&parent)?
+                    && d.existing_handle(&parent)
+                        .is_some_and(|h| h.holds_deliveries())
+                {
+                    // Leave a brief opportunity for an already working
+                    // director to enter wait and take this exact result.
+                    // Busy alone never extends that grace.
+                    waiting.extend(ids);
                 }
                 Ok(())
             });
+    let changes = pending.and_then(|rows| s.handoff_changes(d, rows, &waiting));
     // Even on a lookup error, send any reservations already staged. A
     // refused bridge send may drop the batch immediately, outside the lock.
     drop(s);
     for (parent, target, reservation) in pushes {
         push_batch(parent, target, reservation);
+    }
+    if let Err(e) = changes.and_then(|changes| handoffs::publish(d, changes)) {
+        eprintln!("demid: handoffs: {e}");
     }
     result?;
     pump_return_notes(d)

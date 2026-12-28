@@ -427,7 +427,7 @@ async fn replay_and_live_share_record_order_without_replaying_effects() {
         std::fs::write(&path, format!("{log}{tail}")).unwrap();
         let request_id = RequestId(format!("{}/L1/answer", a.id));
         let (delivery, mut receipt) = oneshot::channel();
-        a.receipts.delivery.insert("d2".into(), delivery);
+        a.receipts.delivery.insert("d2".into(), delivery.into());
         let mut notes = d.bus.subscribe();
 
         let mut replayed = Vec::new();

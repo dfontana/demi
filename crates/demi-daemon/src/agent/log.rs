@@ -248,9 +248,9 @@ impl Actor {
             }
             WriteTag::Delivery(id) => {
                 if let Err(error) = result
-                    && let Some(reply) = self.receipts.delivery.remove(&id)
+                    && let Some(receipt) = self.receipts.delivery.remove(&id)
                 {
-                    let _ = reply.send(Err(error));
+                    let _ = receipt.reply.send(Err(error));
                 }
             }
             WriteTag::Control(id) => {
@@ -353,6 +353,15 @@ impl Actor {
             Decoded::Stdout(decoded) => {
                 let generation = codec.run_generation();
                 if Some(generation) != previous_run {
+                    // Only live evidence of a new outer run supersedes an
+                    // earlier blocker. Never clear it on Send admission, a
+                    // failed receipt or journal replay. This actor serializes
+                    // the new start before any later settlement.
+                    match self.d.reg.supersede_handoff(&self.id) {
+                        Ok(true) => self.d.publish_replayed_row(&self.id),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("demid: {}: supersede handoff: {e}", self.id),
+                    }
                     self.d.push.run_started(&self.d, &self.id, generation);
                 }
                 let mut display = Display::default();
@@ -445,6 +454,8 @@ impl Actor {
                                 self.fail_transport(error);
                                 return;
                             }
+                            self.d.deliveries.settled(&self.id);
+                            self.d.notifications.parent_settled(&self.d, &self.id);
                             self.protection.settled(generation);
                             settled = true;
                             self.d.push.settled(&self.d, &self.id, self.launch);
@@ -579,8 +590,16 @@ impl Actor {
                 if result.is_err() {
                     self.receipts.reviews.remove(&id);
                 }
-                if let Some(reply) = self.receipts.delivery.remove(&id) {
-                    let _ = reply.send(result);
+                if let Some(receipt) = self.receipts.delivery.remove(&id) {
+                    // The director can open a question on the very next
+                    // frame. Record this input before releasing the router,
+                    // not asynchronously when its route is marked delivered.
+                    if result.is_ok() {
+                        self.d
+                            .deliveries
+                            .accepted(&self.id, &receipt.result_ids, false);
+                    }
+                    let _ = receipt.reply.send(result);
                 }
             } else if let Output::Control { request_id, result } = receipt {
                 self.control_response(request_id, result).await;
@@ -665,6 +684,7 @@ impl Actor {
         }
         let reg = &self.d.reg;
         let previous_status = self.status;
+        let mut new_request = false;
         let mut row = false;
         let r = match &event {
             AgentEvent::Update(u) => {
@@ -693,7 +713,15 @@ impl Actor {
             }
             AgentEvent::InteractionOpen(req) => {
                 row = true;
-                reg.open_request(req, self.launch)
+                reg.open_request(req, self.launch).map(|new| {
+                    new_request = new;
+                    if new
+                        && live
+                        && let Some(lead) = self.d.deliveries.native_decision(&self.id, &req.id)
+                    {
+                        self.d.publish_replayed_row(&lead);
+                    }
+                })
             }
             AgentEvent::InteractionClose {
                 request_id,
@@ -708,9 +736,11 @@ impl Actor {
             eprintln!("demid: {}: {e}", self.id);
         }
         if live {
-            self.d
-                .notifications
-                .observe(&self.d, &self.id, previous_status, &event);
+            if new_request || !matches!(&event, AgentEvent::InteractionOpen(_)) {
+                self.d
+                    .notifications
+                    .observe(&self.d, &self.id, previous_status, &event);
+            }
             self.d.push.observe(&self.d, &self.id, &event);
             // Error notices need no row update; statuses and requests are
             // checked by publish_row below. No per-token tree scans.
@@ -736,6 +766,7 @@ impl Actor {
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
+        self.d.deliveries.settled(&self.id);
         self.compaction_queued = 0; // Unattempted input now requires Send or Resume.
         // The process's extension UI and
         // queue went with it.

@@ -129,7 +129,7 @@ impl Actor {
         &mut self,
         text: String,
         source: Option<DeliverySource>,
-        reply: oneshot::Sender<Result<()>>,
+        receipt: super::DeliveryReceipt,
     ) {
         let ready = async {
             if self.stopping.is_some() {
@@ -183,7 +183,7 @@ impl Actor {
         .await;
         match ready {
             Ok((id, line)) => {
-                self.receipts.delivery.insert(id.clone(), reply);
+                self.receipts.delivery.insert(id.clone(), receipt);
                 if let Err(error) = self.queue_lines(
                     vec![line],
                     Some(WriteTag::Delivery(id.clone())),
@@ -195,7 +195,7 @@ impl Actor {
                 }
             }
             Err(e) => {
-                let _ = reply.send(Err(e));
+                let _ = receipt.reply.send(Err(e));
             }
         }
     }

@@ -486,6 +486,9 @@ pub struct AgentRow {
     /// Not proof of task completion, delivery, or workspace integration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_settled_turn: Option<SettledTurnSummary>,
+    /// Owner Inbox only. Not counted in the agent's open harness requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_handoff: Option<crate::project::BlockedHandoff>,
     /// Owner-only headless launch eligible for terminal file transfer.
     /// Missing or zero must never arm a file drop or clipboard image read.
     #[serde(default, skip_serializing_if = "Option::is_none")]

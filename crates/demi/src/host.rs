@@ -39,8 +39,9 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
 use demi_protocol::project::{
-    LIGHTWEIGHT_PROJECTS_CAPABILITY, PROJECT_LAUNCH_OPTIONS_CAPABILITY, PROJECT_MCP_CAPABILITY,
-    PROJECT_REPOSITORY_CAPABILITY, ProjectCreateParams, ProjectCreated, ProjectRecoverHeldParams,
+    HandoffReplyParams, HandoffTarget, LIGHTWEIGHT_PROJECTS_CAPABILITY,
+    PROJECT_LAUNCH_OPTIONS_CAPABILITY, PROJECT_MCP_CAPABILITY, PROJECT_REPOSITORY_CAPABILITY,
+    ProjectCreateParams, ProjectCreated, ProjectRecoverHeldParams,
 };
 use demi_tui::{
     BoardRead, BoardReadResult, OperationError, OperationResult, TreeOperation, TreeReceipt,
@@ -432,6 +433,30 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
                     authority,
                 },
                 "decode fenced send result",
+            )
+            .map_err(operation_error)
+    }
+
+    fn reply_handoff(&self, params: HandoffReplyParams) -> OperationResult<Disposition> {
+        let mut client = self.connect()?;
+        require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        client
+            .request(
+                method::PROJECT_REPLY_HANDOFF,
+                &params,
+                "decode handoff reply receipt",
+            )
+            .map_err(operation_error)
+    }
+
+    fn dismiss_handoff(&self, target: HandoffTarget) -> OperationResult<()> {
+        let mut client = self.connect()?;
+        require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        client
+            .request(
+                method::PROJECT_DISMISS_HANDOFF,
+                &target,
+                "decode handoff dismissal",
             )
             .map_err(operation_error)
     }

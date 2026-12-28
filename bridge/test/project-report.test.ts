@@ -56,7 +56,7 @@ function fixture({ mode = "rpc", check }: { mode?: string; check?: (call: number
       idle = true;
       await emit("input", { source: "rpc", text: opening, ...input });
       idle = false;
-      const sections = {};
+      const sections: Record<string, string> = {};
       await emit("before_agent_start", { messageType: "user", prompt: opening, systemPromptOptions: { sections } });
       await emit("agent_start");
       await emit("message_start", { message: user(opening) });
@@ -78,6 +78,20 @@ function fixture({ mode = "rpc", check }: { mode?: string; check?: (call: number
 }
 
 async function start(h: ReturnType<typeof fixture>) { await h.emit("session_start", { reason: "startup" }); return h.start(); }
+
+test("ask-first guidance needs verified direct-lead identity, not a prediction of settlement eligibility", async () => {
+  for (const handler of ["director", "owner"] as const) {
+    const h = fixture({ check: async () => ({ authority: { ...authority, handler }, eligible: false }) });
+    const prompt = (await start(h)).demi_project_report ?? "";
+    assert.match(prompt, /cannot continue without a specific decision or input.*prefer one concise `ask_user_question` when available/);
+    assert.match(prompt, /Do not reconfirm clear instructions or repeat an open or declined question/);
+    assert.match(prompt, /Outcome: blocked.*State the blocker.*what would let work resume.*not a live question/);
+  }
+  for (const check of [null, { ...eligible, authority: { ...authority, leadId: "other" } }]) {
+    const h = fixture({ check: async () => check });
+    assert.equal((await start(h)).demi_project_report, undefined);
+  }
+});
 
 test("an exact terminal report uses the Rust text join and the same witnessed outer attempt", async () => {
   const h = fixture();
@@ -108,6 +122,8 @@ test("exact malformed headers and whitespace-only bodies get at most one correct
     assert.ok(draft);
     assert.equal(draft.customType, "demi-project-report-correction");
     assert.equal(draft.display, false);
+    assert.match(draft.content, /^Restate your final answer now, without doing more work\./);
+    assert.doesNotMatch(draft.content, /ask_user_question/);
     h.setLeaf({ id: "reminder", parentId: "answer-entry", ...draft });
     await h.emit("agent_start");
     await h.end(invalid, { continued: true });

@@ -28,7 +28,7 @@ test("director and worker share scoped owner authority without sharing roles", a
 
   const [directorRole, directorCoordination, projectNaming, triage, projectHold, directorReview, authority] = (await director.resolve()).split("\n\n");
   const [workerRole, handoff, workerCoordination, workerReview, workerAuthority] = (await worker.resolve()).split("\n\n");
-  assert.match(directorRole!, /director of this Demi conversation/);
+  assert.match(directorRole!, /director of this Demi conversation.*General is your chat with the owner/);
   assert.match(workerRole!, /Demi worker.*Your parent is id d1/);
   assert.match(handoff!, /full pinned base.*full snapshotted tip/);
   assert.equal(workerCoordination, directorCoordination);
@@ -39,12 +39,15 @@ test("director and worker share scoped owner authority without sharing roles", a
   assert.match(projectNaming!, /does not identify or relink a discussion/);
   assert.match(projectNaming!, /one top-level lead per intended project.*each worker you dispatch directly is a separate top-level project/);
   assert.match(projectNaming!, /existing lead's verified ID.*dispatch its own specialists and reviewers beneath it.*owner explicitly asks/);
-  assert.match(triage!, /canonical Inbox.*Answer Once.*not a new request or a transfer/);
+  assert.match(triage!, /Resolve delegated blockers within your authority.*canonical Inbox.*do not duplicate an open question/);
+  assert.match(triage!, /Answer Once.*not a new request or a transfer/);
   assert.match(projectHold!, /Continue the other projects.*explicit daemon-confirmed handback/);
   assert.match(projectHold!, /changes the handler only: it does not wake you, start a turn, or disclose the owner's transcript, decisions, or a next instruction/);
   assert.match(projectHold!, /Do not replay or resume work.*only when the owner gives it separately/);
   assert.doesNotMatch(projectHold!, /decision reference data|owner's next instruction/);
   assert.match(workerRole!, /parent's direction within the assigned project.*ordinary project questions without asking who answered/);
+  assert.match(workerRole!, /route blockers to your parent when coordination permits.*General addresses the director, not the owner/);
+  assert.match(workerRole!, /stays private across handback.*never relay it to the director/);
   assert.match(projectNaming!, /retained lead publish.*revisions with the original creator/);
   assert.equal(workerReview, directorReview);
   assert.match(workerReview!, /Finish investigation, internal and adversarial review, edits, and checks privately; publish one finished artifact per round without waiting for approval, never progress updates/);
@@ -76,7 +79,7 @@ test("a legacy creation marker does not change a worker's role or parent guidanc
   assert.deepEqual(lookups, ["lead", "director"]);
   assert.match(prompt, /Project \(id lead\).*Your parent is the director, General \(id director\)/);
   assert.match(prompt, /default to Demi `dispatch`/);
-  assert.doesNotMatch(prompt, /request_workspace|do not edit or run commands/);
+  assert.doesNotMatch(prompt, /request_workspace|do not edit or run commands|ask_user_question|Outcome: blocked/);
   assert.equal(prompt, await roleSection(env, "lead", lookup).resolve());
 });
 

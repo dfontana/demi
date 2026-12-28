@@ -258,6 +258,36 @@ fn ntfy_queued_prompts_and_owed_results_are_work_in_progress() {
 }
 
 #[test]
+fn pending_handoff_retires_only_its_idle_ticket_not_fresh_attention_or_later_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = configured(temp.path());
+    let root = director(&d);
+    settle(&d.reg, &root, 1, TurnStatus::Done, "director reply");
+    let mut snapshot = d.push.condition(&d, &root.id).unwrap().unwrap();
+    let mut state = State::default();
+    let now = Instant::now();
+    assert!(state.evaluate(&snapshot, now).is_empty());
+    snapshot.handoff_pending = true;
+    snapshot.questions.push("different decision".into());
+    assert_eq!(state.evaluate(&snapshot, now), [Alert::Question]);
+    snapshot.questions.clear();
+    snapshot.handoff_pending = false;
+    for ticks in 1..=3 {
+        assert!(
+            state
+                .evaluate(&snapshot, now + ticks * IDLE_SETTLE)
+                .is_empty()
+        );
+    }
+    state.work += 1;
+    assert!(state.evaluate(&snapshot, now + 4 * IDLE_SETTLE).is_empty());
+    assert_eq!(
+        state.evaluate(&snapshot, now + 5 * IDLE_SETTLE),
+        [Alert::Idle]
+    );
+}
+
+#[test]
 fn ntfy_idle_uses_only_the_director_tree_and_matches_lifecycle_work_states() {
     let temp = tempfile::tempdir().unwrap();
     let d = configured(temp.path());
@@ -1121,6 +1151,22 @@ async fn ntfy_urgent_attention_bypasses_active_owner_input() {
     d.reg
         .close_request(&request.id, CloseOutcome::Answered)
         .unwrap();
+    let mut lead = record("private project".into());
+    lead.parent_id = Some(root.id.clone());
+    lead.spec.parent_id.clone_from(&lead.parent_id);
+    d.reg.insert_agent(&lead).unwrap();
+    d.push.owner_handoff(&d, &lead.id);
+    drain_push_tasks(&d.push).await;
+    expected.push("Project needs input");
+    d.push.owner_question(&d);
+    drain_push_tasks(&d.push).await;
+    expected.push("Agent needs input");
+    assert_eq!(recorded_titles(&log), expected);
+    assert!(
+        recorded_alerts(&log)[1..]
+            .iter()
+            .all(|(_, body)| body == "Open Inbox in Demi.")
+    );
     for (i, (status, title)) in [
         (RunStatus::Error, "Director error"),
         (RunStatus::RateLimited, "Director rate limited"),

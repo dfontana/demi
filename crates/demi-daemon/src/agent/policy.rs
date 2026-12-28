@@ -131,6 +131,7 @@ impl Cmd {
                 Unsupported,
             ),
             Self::Send { .. }
+            | Self::ReplyHandoff { .. }
             | Self::SendAttachments { .. }
             | Self::ArtifactFeedback { .. }
             | Self::SendTopic { .. }
@@ -203,9 +204,9 @@ impl Cmd {
         // In-daemon raw commands use their existing replies. These arms route
         // a decision to differently typed replies; policy is above.
         match self {
-            Self::Send { reply, .. } | Self::ArtifactFeedback { reply, .. } => {
-                reply_error(reply, reason)
-            }
+            Self::Send { reply, .. }
+            | Self::ReplyHandoff { reply, .. }
+            | Self::ArtifactFeedback { reply, .. } => reply_error(reply, reason),
             Self::BeginAttachments { reply, .. } => reply_error(reply, reason),
             Self::SendAttachments { reply, .. } => {
                 let _ = reply.send(Err(super::AttachmentSendError::Refused(reason.into())));
@@ -257,6 +258,50 @@ pub enum AdmissionRejection {
 }
 
 impl Actor {
+    fn check_handoff(
+        &self,
+        params: &demi_protocol::project::HandoffReplyParams,
+    ) -> Result<(), &'static str> {
+        use demi_protocol::authority::ProjectHandler;
+        let changed = "handoff changed or no longer pending; check Inbox again";
+        let item = self
+            .d
+            .reg
+            .blocked_handoff(&self.id)
+            .map_err(|_| "cannot verify this handoff")?
+            .ok_or(changed)?;
+        if item.target != params.target || self.d.deliveries.handling(&item.target) {
+            return Err(changed);
+        }
+        if item.private && item.target.authority.handler != ProjectHandler::Owner {
+            return Err("take this project before replying to its private handoff");
+        }
+        if params.text.trim().is_empty() || params.text.trim_start().starts_with('/') {
+            return Err("reply with a message, not a blank or slash command");
+        }
+        let runtime = self.runtime();
+        let idle = match self.record().map_err(|_| changed)?.lifecycle {
+            Lifecycle::Running => {
+                self.rpc_live.load(Ordering::Relaxed)
+                    && !runtime.writer_in_transition()
+                    && runtime.ready_for_new_turn()
+                    && !runtime.compaction_blocks_live_send()
+            }
+            Lifecycle::Parked { .. } => self.conn.is_none() && self.launch != 0,
+            _ => false,
+        };
+        if !idle
+            || !self
+                .d
+                .reg
+                .held_prompts(&self.id)
+                .is_ok_and(|h| h.is_empty())
+        {
+            return Err("lead not ready for a new message; open the lead to check");
+        }
+        Ok(())
+    }
+
     pub(super) fn panel_fenced(&self) -> bool {
         crate::panel::fenced(&self.d, &self.id).unwrap_or(true)
     }
@@ -435,6 +480,28 @@ impl Actor {
             );
             return;
         }
+        // A new owner message, not a native answer. Check the live, exact
+        // settlement in mailbox order. Never let this gesture resume a lost
+        // turn, drain held input, or join work which started after review.
+        let c = if let Cmd::ReplyHandoff { ref params, .. } = c {
+            if let Err(reason) = self.check_handoff(params) {
+                c.reject(reason, &mut rejected);
+                return;
+            }
+            let Cmd::ReplyHandoff { params, reply } = c else {
+                unreachable!()
+            };
+            Cmd::Send {
+                conversation_generation: None,
+                fenced_human: true,
+                text: params.text,
+                mode: demi_protocol::daemon::SendMode::Auto,
+                origin: demi_protocol::meta::Origin::Human,
+                reply,
+            }
+        } else {
+            c
+        };
         if matches!(c, Cmd::ArtifactFeedback { .. }) {
             // Browser submission cannot resume stopped work or release unrelated
             // held input. Check here, after any earlier mailbox commands ran.

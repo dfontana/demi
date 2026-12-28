@@ -5,6 +5,8 @@ use demi_adapters::driver::Settlement;
 use demi_protocol::authority::{HandbackQuietParams, ProjectHandler, TakeParams};
 use demi_protocol::interaction::CloseOutcome;
 
+mod handoffs;
+
 fn project_lead(reg: &Registry, director: &AgentRecord, id: &str) -> AgentRecord {
     let mut lead = record(id.into());
     lead.parent_id = Some(director.id.clone());

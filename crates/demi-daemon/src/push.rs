@@ -1,5 +1,5 @@
-//! Opt-in ntfy director alerts and review links. Separate from worker desktop
-//! policy: only successful settlement is subject to recent owner TUI input.
+//! Opt-in ntfy owner attention, director alerts and review links. Only
+//! successful settlement is subject to recent owner TUI input.
 
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
@@ -132,6 +132,8 @@ impl Ntfy {
         }
         let (title, tag) = match &message {
             Message::Director(alert, _) => (alert.title(), alert.tag()),
+            Message::WorkerQuestion => ("Agent needs input", "question"),
+            Message::Handoff => ("Project needs input", "question"),
             Message::Artifact(_) => ("Artifact published", "page_facing_up"),
         };
         let mut command = tokio::process::Command::new(program);
@@ -180,6 +182,10 @@ impl Ntfy {
                     .collect();
                 command.args(["--data-binary", "@-"]);
                 format!("{name}: {}", alert.text())
+            }
+            Message::WorkerQuestion | Message::Handoff => {
+                command.args(["--data-binary", "@-"]);
+                "Open Inbox in Demi.".to_owned()
             }
             Message::Artifact(url) => {
                 // The viewer supplies the URL. Ensure it remains one header
@@ -252,6 +258,8 @@ impl Ntfy {
 
 enum Message {
     Director(Alert, String),
+    WorkerQuestion,
+    Handoff,
     Artifact(String),
 }
 
@@ -323,6 +331,7 @@ struct Snapshot {
     error: Option<Alert>,
     persisted_error: bool,
     questions: Vec<String>,
+    handoff_pending: bool,
     // Excludes passive stats/control receipts; those can delay eligibility,
     // but must not re-arm a previously sent settlement.
     meaningful_busy: bool,
@@ -442,14 +451,10 @@ impl State {
 
     fn evaluate_attention(&mut self, snapshot: &Snapshot) -> Vec<Alert> {
         let mut alerts = Vec::new();
-        let new_question = snapshot
-            .questions
-            .iter()
-            .any(|id| !self.questions_sent.contains(id));
-        self.questions_sent
-            .extend(snapshot.questions.iter().cloned());
-        if new_question {
-            alerts.push(Alert::Question);
+        for id in &snapshot.questions {
+            if self.questions_sent.insert(id.clone()) {
+                alerts.push(Alert::Question);
+            }
         }
         if let Some((error, key)) = self.error(snapshot)
             && self.errors_sent.insert(key)
@@ -460,6 +465,13 @@ impl State {
     }
 
     fn evaluate_idle(&mut self, snapshot: &Snapshot, now: Instant) -> Option<Alert> {
+        // Consume this exact work ticket even before director follow-through
+        // ends. Dismissing a blocker is not a newly successful settlement.
+        if snapshot.handoff_pending {
+            self.idle_sent = Some(self.idle_key(snapshot));
+            self.idle_since = None;
+            return None;
+        }
         // Questions and errors have independent identities. Neither masks the
         // other, and settlement cannot re-key an error from this active run.
         if !snapshot.idle || self.error(snapshot).is_some() || !snapshot.questions.is_empty() {
@@ -791,9 +803,13 @@ impl PushService {
         // telemetry confirm quiet (the accepted-prompt -> agent_start gap).
         let mut meaningful_busy = false;
         let mut passive_busy = false;
+        let mut handoff_pending = false;
         let mut tree_restored = true;
         for agent in agents.iter().filter(|agent| tree_ids.contains(&agent.id)) {
             tree_restored &= daemon.notification_actor_restored(&agent.id);
+            if agent.parent_id.as_ref() == Some(director_id) && !handoff_pending {
+                handoff_pending = daemon.reg.handoff_pending(&agent.id)?;
+            }
             meaningful_busy |= !daemon.reg.open_requests(Some(&agent.id))?.is_empty()
                 || matches!(
                     agent.lifecycle,
@@ -830,6 +846,7 @@ impl PushService {
                     .as_ref()
                     .is_some_and(|result| result.status == TurnStatus::Error),
             questions: requests.into_iter().map(|r| r.id.0).collect(),
+            handoff_pending,
             meaningful_busy,
             idle,
             tree_restored,
@@ -921,6 +938,23 @@ impl PushService {
                 config.clone(),
                 Message::Director(alert, snapshot.name.clone()),
             );
+        }
+    }
+
+    /// The live request observer handles worker routing and identity. Root
+    /// questions still use the independent, replay-aware snapshot path.
+    pub(crate) fn owner_question(self: &std::sync::Arc<Self>, daemon: &Daemon) {
+        if let Some(config) = &daemon.cfg.ntfy {
+            self.enqueue(config.clone(), Message::WorkerQuestion);
+        }
+    }
+
+    /// Only the first transition to owner attention calls this. Consume the
+    /// current idle ticket now, even if dismissal beats the next sweep.
+    pub(crate) fn owner_handoff(self: &std::sync::Arc<Self>, daemon: &Daemon, lead: &AgentId) {
+        if let Some(config) = &daemon.cfg.ntfy {
+            self.row_changed(daemon, lead, Instant::now());
+            self.enqueue(config.clone(), Message::Handoff);
         }
     }
 

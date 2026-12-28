@@ -108,8 +108,10 @@ mod tests {
     use super::*;
     use crate::app::{Snapshot, test_support::row};
     use demi_protocol::agent::{Role, RunStatus, SettledTurnSummary};
+    use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
     use demi_protocol::daemon::Notification;
     use demi_protocol::delivery::TurnStatus::{self, Aborted, Done, Error, Interrupted};
+    use demi_protocol::project::{BlockedHandoff, HandoffTarget};
 
     const WORKING: &[u8] = b"\x1b]7501;state=working:id=demi:app=demi\x1b\\";
     const CLEAR: &[u8] = b"\x1b]7501;state=clear:id=demi\x1b\\";
@@ -197,6 +199,56 @@ mod tests {
             settle(&mut app, lead("a"), summary);
             assert_eq!(frame(&mut app), CLEAR, "{summary:?}");
         }
+    }
+
+    fn blocked(mut lead: AgentRow) -> AgentRow {
+        lead.status = RunStatus::Idle;
+        lead.last_settled_turn = Some(summary(2, Done, Some(ReportOutcome::Blocked)));
+        lead.blocked_handoff = Some(BlockedHandoff {
+            target: HandoffTarget {
+                authority: ProjectAuthority {
+                    lead_id: lead.id.clone(),
+                    director_id: lead.parent_id.clone().unwrap(),
+                    revision: 1,
+                    handler: ProjectHandler::Owner,
+                },
+                delivery_id: lead.id.0.as_str().into(),
+                turn: 2,
+            },
+            body: "private decision".into(),
+            private: true,
+            truncated: false,
+        });
+        lead
+    }
+
+    #[test]
+    fn owner_handoffs_outrank_work_across_roots_and_dismissal_is_not_done() {
+        const BLOCKED: &[u8] = b"\x1b]7501;state=blocked:id=demi:app=demi\x1b\\";
+        let mut peer = row("peer");
+        peer.role = Role::Director;
+        let mut b = lead("b");
+        b.parent_id = Some(peer.id.clone());
+        let mut app = start(vec![peer.clone(), lead("a"), b.clone()]);
+        let mut a = blocked(lead("a"));
+        app.notify(Notification::Row(a.clone()));
+        assert_eq!(frame(&mut app), BLOCKED, "b is still working");
+        let mut b = blocked(b);
+        app.notify(Notification::Row(b.clone()));
+        a.blocked_handoff = None;
+        app.notify(Notification::Row(a.clone()));
+        assert!(frame(&mut app).is_empty(), "b still needs input");
+
+        app.link.connected = false;
+        assert_eq!(frame(&mut app), CLEAR);
+        connect(&mut app, vec![peer, a, b.clone()]);
+        assert_eq!(frame(&mut app), BLOCKED);
+        app.notify(Notification::Row(lead("c")));
+        settle(&mut app, lead("c"), COMPLETE);
+        assert!(frame(&mut app).is_empty());
+        b.blocked_handoff = None;
+        app.notify(Notification::Row(b));
+        assert_eq!(frame(&mut app), CLEAR, "no replay of c's hidden finish");
     }
 
     #[test]

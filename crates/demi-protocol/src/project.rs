@@ -11,6 +11,35 @@ pub const CAPABILITY: &str = "project.lead-replies.v1";
 pub const HISTORY_CAPABILITY: &str = "project.lead-reply-history.v1";
 pub const REPORTS_CAPABILITY: &str = "project.reports.v1";
 
+/// Exact settlement and current coordination reviewed in the owner's Inbox.
+/// A change of handler invalidates a pending gesture, not the underlying report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandoffTarget {
+    pub authority: crate::authority::ProjectAuthority,
+    pub delivery_id: DeliveryId,
+    pub turn: u32,
+}
+
+/// A settled lead report, never an open harness interaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedHandoff {
+    pub target: HandoffTarget,
+    pub body: String,
+    pub truncated: bool,
+    /// The original result was withheld from the director. Returning the
+    /// branch to delegated handling does not change that audience.
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandoffReplyParams {
+    pub target: HandoffTarget,
+    pub text: String,
+}
+
 /// The requesting headless bridge can only inspect its own current launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

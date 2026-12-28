@@ -2574,6 +2574,17 @@
             }
           ]
         },
+        "blockedHandoff": {
+          "description": "Owner Inbox only. Not counted in the agent's open harness requests.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockedHandoff"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "attachmentWriter": {
           "description": "Owner-only headless launch eligible for terminal file transfer.\nMissing or zero must never arm a file drop or clipboard image read.",
           "type": [
@@ -3059,6 +3070,58 @@
         "blocked",
         "missing"
       ]
+    },
+    "BlockedHandoff": {
+      "description": "A settled lead report, never an open harness interaction.",
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/HandoffTarget"
+        },
+        "body": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "private": {
+          "description": "The original result was withheld from the director. Returning the\nbranch to delegated handling does not change that audience.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "target",
+        "body",
+        "truncated",
+        "private"
+      ]
+    },
+    "HandoffTarget": {
+      "description": "Exact settlement and current coordination reviewed in the owner's Inbox.\nA change of handler invalidates a pending gesture, not the underlying report.",
+      "type": "object",
+      "properties": {
+        "authority": {
+          "$ref": "#/$defs/ProjectAuthority"
+        },
+        "deliveryId": {
+          "$ref": "#/$defs/DeliveryId"
+        },
+        "turn": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "authority",
+        "deliveryId",
+        "turn"
+      ]
+    },
+    "DeliveryId": {
+      "description": "Stable identity of one settled turn (agent/launch/sequence), not a delivery attempt or claim token.",
+      "type": "string"
     },
     "LastActivity": {
       "type": "object",
@@ -3618,10 +3681,6 @@
       "required": [
         "paths"
       ]
-    },
-    "DeliveryId": {
-      "description": "Stable identity of one settled turn (agent/launch/sequence), not a delivery attempt or claim token.",
-      "type": "string"
     },
     "AgentResult": {
       "type": "object",

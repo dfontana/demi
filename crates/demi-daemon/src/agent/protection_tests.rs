@@ -149,7 +149,7 @@ async fn finish_waits_for_native_queue_and_receipts_then_clears_idle_protection(
     a.d.reg.open_request(&request, a.launch).unwrap();
     a.receipts
         .delivery
-        .insert("push".into(), oneshot::channel().0);
+        .insert("push".into(), oneshot::channel().0.into());
     a.finish_protection(true).await;
     assert!(w.encoded.lock().unwrap().is_empty());
     a.receipts.delivery.clear();

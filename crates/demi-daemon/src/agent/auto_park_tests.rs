@@ -504,7 +504,7 @@ async fn actor_blockers_reset_confirmed_idle() {
                 w.actor
                     .receipts
                     .delivery
-                    .insert("delivery".into(), oneshot::channel().0);
+                    .insert("delivery".into(), oneshot::channel().0.into());
             }
             "request" => {
                 let request = question("question", &w.actor.id, 1);

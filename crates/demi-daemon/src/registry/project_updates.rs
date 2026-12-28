@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS project_report_receipts(
   result_id TEXT PRIMARY KEY NOT NULL REFERENCES turn_results(id) ON DELETE CASCADE,
   outcome TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS attach_leases_agent ON attach_leases(agent_id);
+CREATE TABLE IF NOT EXISTS project_blocked_handoffs(
+  lead_id TEXT PRIMARY KEY NOT NULL,
+  result_id TEXT NOT NULL UNIQUE REFERENCES project_report_receipts(result_id) ON DELETE CASCADE,
+  visible INTEGER NOT NULL DEFAULT 0 CHECK(visible IN (0,1)));
 ";
 
 fn branch_clear(c: &Connection, lead: &AgentId) -> rusqlite::Result<bool> {
@@ -128,6 +132,14 @@ pub(super) fn record_report(
             "INSERT INTO project_report_receipts(result_id,outcome) VALUES (?1,?2)",
             params![id, to_json(&witness.outcome)],
         )?;
+        // Only a fresh verified settlement can create a candidate. Whether
+        // the owner is needed depends on live routing after commit.
+        if witness.outcome == ReportOutcome::Blocked {
+            c.execute(
+                "INSERT INTO project_blocked_handoffs(lead_id,result_id) VALUES (?1,?2)",
+                params![result.id.0, id],
+            )?;
+        }
     }
     Ok(())
 }

@@ -57,7 +57,7 @@ use demi_protocol::daemon::{
     UnparkResult, WriterReview,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
-use demi_protocol::ids::{AgentId, Cursor, Timestamp};
+use demi_protocol::ids::{AgentId, Cursor, DeliveryId, Timestamp};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::meta::{CoordinationNotice, Origin, ProjectResultProvenance};
 use demi_protocol::transcript::Transcript;
@@ -148,6 +148,7 @@ pub enum Cmd {
     /// Push: completes only at a correlated harness receipt.
     Deliver {
         text: String,
+        result_ids: Vec<DeliveryId>,
         requests: Vec<demi_protocol::interaction::RoutedRequest>,
         source: Option<DeliverySource>,
         reply: oneshot::Sender<Result<()>>,
@@ -168,6 +169,10 @@ pub enum Cmd {
         text: String,
         mode: SendMode,
         origin: Origin,
+        reply: oneshot::Sender<Result<Disposition>>,
+    },
+    ReplyHandoff {
+        params: demi_protocol::project::HandoffReplyParams,
         reply: oneshot::Sender<Result<Disposition>>,
     },
     BeginAttachments {
@@ -418,12 +423,27 @@ impl Stopping {
     }
 }
 
+struct DeliveryReceipt {
+    result_ids: Vec<DeliveryId>,
+    reply: oneshot::Sender<Result<()>>,
+}
+
+#[cfg(test)]
+impl From<oneshot::Sender<Result<()>>> for DeliveryReceipt {
+    fn from(reply: oneshot::Sender<Result<()>>) -> Self {
+        Self {
+            result_ids: Vec::new(),
+            reply,
+        }
+    }
+}
+
 /// In-memory callers waiting for stdin-write or harness receipts.
 #[derive(Default)]
 struct Receipts {
     /// Exact, live-only input correlation. Not a queue or a work receipt.
     reviews: HashMap<String, demi_protocol::artifact::ArtifactPublication>,
-    delivery: HashMap<String, oneshot::Sender<Result<()>>>,
+    delivery: HashMap<String, DeliveryReceipt>,
     /// A completed stdin write is the answer receipt; persist the state only
     /// when that correlated write finishes.
     answers: HashMap<String, AnswerReceipt>,
@@ -1055,6 +1075,7 @@ impl Actor {
             }
             Cmd::Deliver {
                 mut text,
+                result_ids,
                 requests,
                 source,
                 reply,
@@ -1078,7 +1099,8 @@ impl Actor {
                         return;
                     }
                 }
-                self.deliver(text, source, reply).await;
+                self.deliver(text, source, DeliveryReceipt { result_ids, reply })
+                    .await;
             }
             Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,
             Cmd::AttachEnd { lease_id, reply } => {
@@ -1115,6 +1137,7 @@ impl Actor {
                 )
                 .await
             }
+            Cmd::ReplyHandoff { .. } => unreachable!("admitted as a fenced Human Send"),
             Cmd::BeginAttachments { params, reply } => {
                 let result = crate::attachments::Hub::job(self.d.clone(), |d| {
                     crate::attachments::Hub::begin(d, params)

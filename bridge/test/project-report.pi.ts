@@ -56,6 +56,9 @@ test("installed bridge corrects once within a Pi outer run and witnesses only th
     await ask(["Inspected the fixture.", corrected], corrected, 3);
     assert.match(h.script.systemPrompts[0] ?? "", /Outcome: complete, Outcome: chat, or Outcome: blocked/);
     assert.equal(h.session.messages.filter((m) => m.role === "user").length, 1, "correction did not create another human input");
+    const blocked = "Outcome: blocked\nThe export is missing. Supply the CSV to continue.";
+    await ask([blocked], blocked, 2);
+    assert.match(h.script.systemPrompts.at(-1) ?? "", /prefer one concise `ask_user_question` when available/);
     const chat = "Outcome: chat\r\nThe fixture has one record.";
     await ask([chat], chat, 2, "steer");
     await ask(["No header.", "Still malformed."], "Still malformed.", 3);
@@ -63,6 +66,7 @@ test("installed bridge corrects once within a Pi outer run and witnesses only th
     await ask(["No header, descendants busy."], undefined, 2);
     h.peer.setReportCheck(null);
     await ask(["No active direct lead authority."], undefined, 1);
+    assert.doesNotMatch(h.script.systemPrompts.at(-1) ?? "", /demi_project_report|ask_user_question/);
     assert.deepEqual(h.script.errors, []);
     assert.deepEqual(h.extensionErrors, []);
     assert.deepEqual(h.peer.unexpected, []);
@@ -183,7 +187,7 @@ test("installed bridge does not ask about reports for a director or a worker wit
       await h.session.prompt("Inspect the local fixture.", { expandPromptTemplates: false, source: "rpc", streamingBehavior: "steer" });
       assert.ok(!h.peer.calls.some(({ method: rpc }) => rpc === method.BRIDGE_REPORT_CHECK));
       assert.equal(h.script.calls.length, 1);
-      assert.doesNotMatch(h.script.systemPrompts[0] ?? "", /demi_project_report/);
+      assert.doesNotMatch(h.script.systemPrompts[0] ?? "", /demi_project_report|ask_user_question/);
       assert.ok(!markers.includes(reportKey));
       assert.deepEqual(h.extensionErrors, []);
       h.assertOffline();

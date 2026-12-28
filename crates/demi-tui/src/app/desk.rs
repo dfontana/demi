@@ -635,7 +635,7 @@ impl App {
         self.desk.chosen_for_command = None;
     }
 
-    fn desk_open_chat(&mut self, id: AgentId) {
+    pub(super) fn desk_open_chat(&mut self, id: AgentId) {
         if self.desk_row_agent(&id).is_none() {
             return;
         }
@@ -690,6 +690,7 @@ impl App {
 
     fn desk_branch_needs_owner(&self, root: &AgentId, lead: &AgentId) -> bool {
         self.desk_branch_request(root, lead).is_some()
+            || self.has_blocked_handoff(lead)
             || self.agents.iter().any(|r| {
                 r.open_requests > 0 && self.project_lead_for(root, &r.id).as_ref() == Some(lead)
             })
@@ -866,6 +867,10 @@ impl App {
             let cue = self
                 .desk_branch_request(root, &lead)
                 .map(desk_request_cue)
+                .or_else(|| {
+                    self.has_blocked_handoff(&lead)
+                        .then(|| "Blocked handoff · check Inbox".into())
+                })
                 .or_else(|| needs.then(|| "Open request · check Inbox".into()))
                 .or(update)
                 .or(work.workspace_cue)

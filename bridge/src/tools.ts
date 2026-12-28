@@ -201,7 +201,7 @@ export function registerDemiTools(
       "List open questions from agents in your Demi subtree.",
     promptSnippet: "Read open questions from your Demi subtree.",
     promptGuidelines: [
-      "Check inbox on a request notification, a descendant request count in agents, or to reconcile after interruption. Do not poll it alongside every agents or wait call. Answer what you can; escalate unresolved questions to your parent, or to the owner if you have no parent.",
+      "Check inbox on a request notification, a descendant request count in agents, or to reconcile after interruption. Do not poll it alongside every agents or wait call. Answer within your authority. Follow your role's guidance for unresolved questions; don't duplicate an open request.",
     ],
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String({ description: "Optional agent names or ids within your subtree" }))),

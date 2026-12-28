@@ -1975,6 +1975,13 @@ pub fn run(cfg: Config) -> Result<()> {
         }
         let viewer = viewer
             .map(|listener| tokio::spawn(crate::artifacts::Artifacts::serve(d.clone(), listener)));
+        // A previous daemon's director turn is no longer live evidence.
+        // Restore pending Inbox attention, not a replay of old alerts.
+        for handoff in d.reg.pending_handoffs()? {
+            if !handoff.visible {
+                d.reg.reveal_handoff(&handoff.target)?;
+            }
+        }
         d.push.start(&d);
         d.push.check(&d, Instant::now());
         // Queued intents are explicit pending requests, not interrupted turns.
@@ -1987,6 +1994,7 @@ pub fn run(cfg: Config) -> Result<()> {
             loop {
                 tokio::time::sleep(drainer.cfg.recheck(QUEUE_RECHECK)).await;
                 drainer.drain_queue();
+                drainer.notifications.check_questions(&drainer);
                 drainer.push.check(&drainer, Instant::now());
                 #[cfg(feature = "integration-test-support")]
                 if let Some(checks) = &drainer.cfg.test_checks

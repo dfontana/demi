@@ -2402,6 +2402,7 @@ async fn headless_return_notes_carry_only_the_exact_coordination_source_and_orig
             text,
             requests,
             source: Some(DeliverySource::Coordination(notice)),
+            result_ids: _,
             reply,
         } = tokio::time::timeout(within, rx.recv())
             .await

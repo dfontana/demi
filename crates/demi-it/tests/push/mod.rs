@@ -7,6 +7,8 @@ use common::pi_text_exchange;
 
 use crate::pty::{self, TuiPty};
 
+mod attention;
+
 fn send(c: &mut Client, id: &str, text: &str) {
     c.ok("agents.send", json!({"id":id,"text":text}));
 }
@@ -62,7 +64,7 @@ pub(crate) fn ntfy_world() -> World {
     // No real curl can be found if the test recorder is missing. Only
     // expose the host executables that these disposable worlds need.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    for command in ["cat", "sleep", "sh", "jj", "python3"] {
+    for command in ["cat", "sleep", "sh", "jj", "python3", "node"] {
         let path = std::env::split_paths(&path)
             .map(|dir| dir.join(command))
             .find(|path| path.is_absolute() && path.is_file())
@@ -722,20 +724,22 @@ fn ntfy_peer_roots_are_independent_over_loopback_and_restart_is_silent() {
 }
 
 #[test]
-fn ntfy_idle_is_scoped_to_the_director_tree_and_ignores_unrelated_worker_attention() {
+fn ntfy_human_parented_question_does_not_delay_an_unrelated_directors_idle() {
     let mut w = ntfy_world();
     w.config(NTFY);
     w.start_with_checks();
     let mut c = w.client();
     let d = ensure_director(&mut c);
-    // This human-parented worker is outside the director's tree. Its open
-    // question neither becomes phone attention nor delays the director's idle.
+    // This human-parented worker needs the owner directly. Its question is
+    // outside the director's tree and should not block that tree's idle.
     question(&w, "worker", "unrelated question", "unrelated-color");
     let worker = c.spawn(&w.path("work"), "unrelated question");
     c.until(&worker, "waiting", |r| r["status"] == "waiting_input");
+    assert_eq!(titles(&w, 1), ["Agent needs input"]);
+    assert_eq!(calls(&w)[0].body, "Open Inbox in Demi.");
     director_text(&w, &mut c, &d, "quick", "finished");
     c.idle(&d);
-    assert_eq!(titles(&w, 1), ["Director settled"]);
+    assert_eq!(titles(&w, 2), ["Agent needs input", "Director settled"]);
     let original = c.ok("agents.result", json!({"id":d}));
     assert_eq!(original["turn"], 1);
     answer(&mut c, &worker);
@@ -778,7 +782,10 @@ fn ntfy_idle_is_scoped_to_the_director_tree_and_ignores_unrelated_worker_attenti
     assert_eq!(fresh["turn"], 3);
     assert_eq!(fresh["status"], "done");
     assert_eq!(fresh["text"], "finished again");
-    assert_eq!(titles(&w, 2), ["Director settled", "Director settled"]);
+    assert_eq!(
+        titles(&w, 3),
+        ["Agent needs input", "Director settled", "Director settled"]
+    );
 }
 
 #[test]
@@ -810,6 +817,7 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_after_the_owner_claim() {
     c.working(&parent);
     c.ok("agents.stop", json!({"id":parent, "mode":"kill"}));
     assert_eq!(c.row(&parent)["lifecycle"]["state"], "stopped");
+    assert_eq!(titles(&w, 1), ["Agent needs input"], "lost parent");
 
     // The director's successful finish cannot notify while a descendant is
     // active, even though its own row is idle.
@@ -859,7 +867,7 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_after_the_owner_claim() {
     assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
     let delivery_id = pending[0][0].as_str().unwrap();
     assert_eq!(pending, json!([[delivery_id, "pending"]]));
-    quiet_for(&w, 0, Duration::from_millis(2500));
+    quiet_for(&w, 1, Duration::from_millis(2500));
     assert_eq!(read_delivery(), pending);
 
     let result = c.ok("agents.wait", json!({"ids":[delegate],"timeoutMs":1000}));
@@ -872,9 +880,9 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_after_the_owner_claim() {
     assert_eq!(deliveries[0]["status"], "done");
     assert_eq!(deliveries[0]["text"], "red");
     // No state-changing director RPC intervenes between claim and curl.
-    assert_eq!(titles(&w, 1), ["Director settled"]);
+    assert_eq!(titles(&w, 2), ["Agent needs input", "Director settled"]);
     assert_eq!(
-        calls(&w)[0].body,
+        calls(&w)[1].body,
         "director: finished; no agents have work in progress."
     );
     assert_eq!(read_delivery(), json!([[delivery_id, "claimed"]]));

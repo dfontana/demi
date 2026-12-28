@@ -1,3 +1,7 @@
+mod handoff;
+
+pub(super) use handoff::Handoffs;
+
 use super::board::safe_inline;
 use super::feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
 use super::host::OperationError;
@@ -195,6 +199,7 @@ impl App {
         self.hit_rects.transcript_inner = Rect::default();
         self.hit_rects.slash_popup = None;
         self.inbox.detail_open = false;
+        self.reset_handoff_review();
         self.inbox.request_issue = None;
         self.inbox.wheel_unpainted = false;
         self.inbox.selection_hidden = false;
@@ -298,6 +303,7 @@ impl App {
                 work.push((exact, label(&saved.source)));
             }
         }
+        self.exit_handoff_drafts(&mut work);
         work
     }
 
@@ -495,7 +501,11 @@ impl App {
         // Keep the originating request pinned during the provider's gap.
         // A list fallback is not proof of the expected continuation.
         if successor.is_some() || self.inbox.awaiting_custom_step.is_none() {
-            self.select_inbox_request(index);
+            if self.inbox.handoffs.selected.is_some() && successor.is_none() {
+                self.clamp_handoffs();
+            } else {
+                self.select_inbox_request(index);
+            }
         }
         let retired: Vec<_> = self
             .inbox
@@ -577,10 +587,10 @@ impl App {
         self.inbox.browse_choices = false;
         self.inbox.selection_hidden = false;
         self.inbox.awaiting_custom_step = None;
-        if self.inbox.requests.is_empty() {
+        let n = self.inbox_count();
+        if n == 0 {
             return;
         }
-        let n = self.inbox.requests.len();
         let next = if step < 0 {
             (self.inbox.index + n - 1) % n
         } else {
@@ -594,13 +604,25 @@ impl App {
     }
 
     fn select_inbox_request(&mut self, index: usize) {
+        let handoff = index
+            .checked_sub(self.inbox.requests.len())
+            .and_then(|i| self.inbox_handoffs().nth(i))
+            .cloned();
+        self.select_inbox_item(index, handoff);
+    }
+
+    fn select_inbox_item(
+        &mut self,
+        index: usize,
+        handoff: Option<demi_protocol::project::BlockedHandoff>,
+    ) {
         self.inbox.index = index;
         let next = self.inbox.requests.get(index);
-        let previous = self.inbox.forms.source.as_ref();
-        if next == previous {
+        if next == self.inbox.forms.source.as_ref() && handoff == self.inbox.handoffs.selected {
             return;
         }
         let next = next.cloned();
+        self.park_handoff();
         self.inbox_enter_released();
         let previous = self.inbox.forms.source.take();
         let new_form = next.as_ref().map(RequestForm::from_request).map(Arc::new);
@@ -662,6 +684,9 @@ impl App {
             }
             self.inbox.forms.review_changed = !same_form || draft.review_changed;
         }
+        if let Some(handoff) = handoff {
+            self.restore_handoff(handoff);
+        }
     }
 
     pub(super) fn inbox_key(&mut self, key: KeyEvent, inferred_arrow: bool) {
@@ -708,7 +733,7 @@ impl App {
                 .inbox
                 .index
                 .saturating_add_signed(delta.signum())
-                .min(self.inbox.requests.len().saturating_sub(1));
+                .min(self.inbox_count().saturating_sub(1));
             if next != self.inbox.index {
                 self.select_inbox_request(next);
                 self.inbox.wheel_unpainted = true;
@@ -748,12 +773,17 @@ impl App {
         if !self.inbox.detail_open
             || (ended
                 && !archived
-                && self.inbox.requests.is_empty()
+                && self.inbox_count() == 0
+                && !self.saved_handoff_available()
                 && self.inbox.forms.archived.is_empty())
         {
             self.focus = self.prior_focus;
         }
         self.inbox.detail_open = false;
+        if self.inbox.handoffs.selected.is_some() {
+            self.reset_handoff_review();
+            self.clamp_handoffs();
+        }
     }
 
     fn inbox_list_key(&mut self, key: KeyEvent) {
@@ -768,14 +798,27 @@ impl App {
             {
                 self.open_saved_answer()
             }
+            CrosstermKeyCode::Char('s')
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            {
+                self.open_saved_handoff()
+            }
             CrosstermKeyCode::Enter
                 if key.kind != KeyEventKind::Repeat
-                    && !self.inbox.requests.is_empty()
+                    && self.inbox_count() != 0
                     && !self.inbox.wheel_unpainted
                     && !self.reveal_inbox_selection() =>
             {
                 if let Some(request) = self.inbox.requests.get(self.inbox.index) {
                     self.open_request_by_id(&request.id.clone());
+                } else if self.inbox.handoffs.selected.is_some() {
+                    self.reset_handoff_review();
+                    self.inbox.detail_open = true;
+                    self.inbox.prompt_scroll = 0;
+                    // Unlike a native request there is no RequestId for
+                    // keys::key to observe. Carry the same physical Enter
+                    // guard through inferred navigation to a native form.
+                    self.inbox_review_enter(Instant::now());
                 }
             }
             _ => {}
@@ -800,6 +843,10 @@ impl App {
                     _ => {}
                 }
             }
+            return;
+        }
+        if self.handoff_detail_open() {
+            self.handoff_key(key);
             return;
         }
         if self.inbox.awaiting_custom_step.is_some() {
@@ -1242,10 +1289,11 @@ impl App {
     }
 
     pub(super) fn inbox_editor_active(&self) -> bool {
-        self.inbox.detail_open
-            && self.inbox.forms.ended.is_none()
-            && self.inbox.awaiting_custom_step.is_none()
-            && self.selected_form().is_some_and(|form| form.is_text)
+        self.editing_handoff()
+            || self.inbox.detail_open
+                && self.inbox.forms.ended.is_none()
+                && self.inbox.awaiting_custom_step.is_none()
+                && self.selected_form().is_some_and(|form| form.is_text)
     }
 
     #[cfg(test)]
@@ -1268,7 +1316,7 @@ impl App {
             }
             .to_owned()
         } else {
-            format!("{} open", self.inbox.requests.len())
+            format!("{} open", self.inbox_count())
         };
         let divider = area.height > 4;
         let header = Rect {
@@ -1302,6 +1350,8 @@ impl App {
             self.draw_inbox_list(frame, area);
         } else if let Some(ended) = &self.inbox.forms.ended {
             self.draw_ended_form(frame, area, ended);
+        } else if self.handoff_detail_open() {
+            self.draw_handoff(frame, area);
         } else {
             self.draw_inbox_detail(frame, area, &feedback.request);
         }
@@ -1310,7 +1360,15 @@ impl App {
 
     fn draw_inbox_list(&mut self, frame: &mut ratatui::Frame<'_>, mut area: Rect) {
         let help = inbox_help_area(&mut area);
-        if self.inbox.requests.is_empty() {
+        let count = self.inbox_count();
+        if self.saved_handoff_available() && help.height >= 2 {
+            draw_inbox_help(
+                frame,
+                Rect { height: 1, ..help },
+                &[("s", "saved handoff replies")],
+            );
+        }
+        if count == 0 {
             surface::draw_row(
                 frame,
                 area,
@@ -1337,7 +1395,7 @@ impl App {
                 surface::title("Needs you", theme::ATTENTION),
             );
         }
-        let visible_requests = self.inbox.requests.len().min(usize::from(area.height));
+        let visible_requests = count.min(usize::from(area.height));
         // A short inbox can preview the highlighted request. A long list
         // gets all available rows instead of losing a fixed preview pane.
         let preview = if usize::from(area.height) >= visible_requests + 7 {
@@ -1348,7 +1406,7 @@ impl App {
         };
         self.hit_rects.inbox_list = area;
         let list_height = usize::from(area.height);
-        let max_scroll = self.inbox.requests.len().saturating_sub(list_height);
+        let max_scroll = count.saturating_sub(list_height);
         self.inbox.scroll = self.inbox.scroll.min(max_scroll);
         scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
         self.inbox.selection_hidden = list_height == 0;
@@ -1367,28 +1425,38 @@ impl App {
             .inbox
             .requests
             .iter()
+            .map(|r| (&r.agent_id, Some(r), None))
+            .chain(
+                self.inbox_handoffs()
+                    .map(|h| (&h.target.authority.lead_id, None, Some(h))),
+            )
             .enumerate()
             .skip(self.inbox.scroll)
             .take(list_height)
-            .map(|(i, request)| {
-                let agent =
-                    self.agent_label(&request.agent_id, (area.width as usize / 4).clamp(4, 18));
+            .map(|(i, (id, request, handoff))| {
+                let agent = self.agent_label(id, (area.width as usize / 4).clamp(4, 18));
                 let mark = if i == self.inbox.index {
                     theme::SELECTED_GLYPH
                 } else {
                     " "
                 };
-                let form = RequestForm::from_request(request);
+                let form = request.map(RequestForm::from_request);
+                let kind = form.as_ref().map_or("Handoff", RequestForm::kind_label);
                 let mut line = Line::from(vec![
                     Span::styled(format!("{mark} {agent}"), theme::OWNER),
-                    Span::styled(format!(" · {} · ", form.kind_label()), theme::MUTED),
+                    Span::styled(format!(" · {kind} · "), theme::MUTED),
                 ]);
                 let width = area
                     .width
                     .saturating_sub(line.width().min(u16::MAX as usize) as u16);
                 if width != 0 {
+                    let summary = if let Some(handoff) = handoff {
+                        authored_rows(&handoff.body, width)
+                    } else {
+                        form.unwrap().summary_rows(width)
+                    };
                     line.spans.extend(
-                        inbox_preview(form.summary_rows(width).into_iter(), 1, width.into())
+                        inbox_preview(summary.into_iter(), 1, width.into())
                             .into_iter()
                             .flat_map(|row| row.spans),
                     );
@@ -1405,7 +1473,9 @@ impl App {
             })
             .collect::<Vec<_>>();
         frame.render_widget(List::new(list_items), area);
-        if let Some(preview) = preview
+        if let (Some(preview), Some(handoff)) = (preview, &self.inbox.handoffs.selected) {
+            self.draw_handoff_preview(frame, preview, handoff);
+        } else if let Some(preview) = preview
             && let Some(request) = self.inbox.requests.get(self.inbox.index)
         {
             let mut preview = preview;
@@ -1831,6 +1901,13 @@ impl App {
                 ),
                 ProjectHandler::Owner => surface::field("Handler", "you · direct work"),
             };
+        }
+        if self.telemetry_current()
+            && self.agent_telemetry(requester).is_some_and(|row| {
+                row.role == demi_protocol::agent::Role::Director && row.parent_id.is_none()
+            })
+        {
+            return Line::styled("Director · General", theme::MUTED);
         }
         self.direct_handler_label(requester).map_or_else(
             || Line::styled("Project handler not verified here", theme::MUTED),

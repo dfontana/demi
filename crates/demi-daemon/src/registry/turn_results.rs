@@ -148,6 +148,9 @@ impl Registry {
                 ],
             )?;
             if inserted == 1 {
+                // Even an unverified or failed new turn supersedes the old
+                // blocker. Replaying a settlement never clears a newer one.
+                super::handoffs::supersede(tx, &a.id)?;
                 // The writer can settle after Hand back. Freeze privacy from
                 // the branch's handler OR this member's protected live work,
                 // in the same transaction as the immutable result.

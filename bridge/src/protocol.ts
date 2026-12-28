@@ -1220,6 +1220,8 @@ export interface AgentRow {
    * Not proof of task completion, delivery, or workspace integration.
    */
   lastSettledTurn?: SettledTurnSummary | null;
+  /** Owner Inbox only. Not counted in the agent's open harness requests. */
+  blockedHandoff?: BlockedHandoff | null;
   /**
    * Owner-only headless launch eligible for terminal file transfer.
    * Missing or zero must never arm a file drop or clipboard image read.
@@ -1384,6 +1386,31 @@ export type TurnStatus =
  * supplies positive completion evidence. Never infer one from idle or Done.
  */
 export type ReportOutcome = "complete" | "chat" | "blocked" | "missing";
+
+/** A settled lead report, never an open harness interaction. */
+export interface BlockedHandoff {
+  target: HandoffTarget;
+  body: string;
+  truncated: boolean;
+  /**
+   * The original result was withheld from the director. Returning the
+   * branch to delegated handling does not change that audience.
+   */
+  private: boolean;
+}
+
+/**
+ * Exact settlement and current coordination reviewed in the owner's Inbox.
+ * A change of handler invalidates a pending gesture, not the underlying report.
+ */
+export interface HandoffTarget {
+  authority: ProjectAuthority;
+  deliveryId: DeliveryId;
+  turn: number;
+}
+
+/** Stable identity of one settled turn (agent/launch/sequence), not a delivery attempt or claim token. */
+export type DeliveryId = string;
 
 export interface LastActivity {
   at: Timestamp;
@@ -1568,9 +1595,6 @@ export interface PriorSessions {
   paths: string[];
   before?: number | null;
 }
-
-/** Stable identity of one settled turn (agent/launch/sequence), not a delivery attempt or claim token. */
-export type DeliveryId = string;
 
 export interface AgentResult {
   /**

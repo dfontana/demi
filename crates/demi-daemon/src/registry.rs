@@ -4,6 +4,7 @@
 mod boards;
 mod chat;
 pub(crate) mod conversations;
+mod handoffs;
 pub(crate) mod lead_replies;
 mod lightweight;
 pub(crate) use lightweight::opening_digest;
@@ -16,6 +17,7 @@ mod result_sources;
 mod topics;
 mod turn_results;
 pub(crate) use boards::BoardError;
+pub(crate) use handoffs::PendingHandoff;
 pub(crate) use storage::{CacheDeleteIntent, CacheScopeRecord, CacheScopeState};
 pub(crate) use turn_results::{PendingResultRoute, RoutePlan};
 
@@ -1943,7 +1945,8 @@ impl Registry {
     }
 
     /// Records an open request; replaying the same request is a no-op.
-    pub fn open_request(&self, req: &InteractionRequest, launch: u32) -> Result<()> {
+    /// True only for a newly persisted request, never an existing native ID.
+    pub fn open_request(&self, req: &InteractionRequest, launch: u32) -> Result<bool> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let inserted = tx.execute(
@@ -1969,7 +1972,8 @@ impl Registry {
                 "INSERT OR IGNORE INTO request_routes(request_id, state) VALUES (?1, ?2)",
                 params![req.id.0, RouteState::Pending],
             )?;
-            tx.commit()
+            tx.commit()?;
+            Ok(inserted == 1)
         })
     }
 
@@ -2165,6 +2169,7 @@ impl Registry {
             lifecycle: a.lifecycle.clone(),
             status: a.run_status,
             last_settled_turn: None,
+            blocked_handoff: None,
             attachment_writer: None,
             usage: a.usage.clone(),
             open_requests: open,

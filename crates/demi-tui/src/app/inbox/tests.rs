@@ -1,5 +1,8 @@
 use super::*;
 use crate::app::inbox::LEGACY_REVIEW_QUIET;
+
+#[path = "handoff_tests.rs"]
+mod handoff;
 use demi_protocol::interaction::CloseOutcome;
 use demi_render::theme;
 use ratatui::buffer::{Buffer, Cell};

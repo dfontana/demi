@@ -24,7 +24,8 @@ use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::project::{
-    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectRecoverHeldParams,
+    HandoffReplyParams, HandoffTarget, ProjectCreateParams, ProjectCreateStatusParams,
+    ProjectCreated, ProjectRecoverHeldParams,
 };
 
 use crate::app::UnpublishPlan;
@@ -50,6 +51,8 @@ pub(crate) enum Work {
     Snapshot,
     ProjectAuthority(ReadAuthority),
     ProjectCreate(ProjectCreateParams),
+    ReplyHandoff(HandoffReplyParams),
+    DismissHandoff(HandoffTarget),
     ProjectTransfer {
         lead: AgentId,
         operation_id: String,
@@ -260,6 +263,10 @@ pub(crate) enum Completion {
 pub(crate) struct ReceiptId(pub(crate) u64);
 
 pub(crate) enum Receipt {
+    Handoff {
+        key: ReceiptId,
+        result: OperationResult<Option<demi_protocol::daemon::Disposition>>,
+    },
     ProjectCreated {
         key: ProjectCreateStatusParams,
         result: OperationResult<ProjectCreated>,
@@ -421,6 +428,8 @@ impl Worker {
                     | Work::Compact { .. }
                     | Work::Tree(_)
                     | Work::ProjectTransfer { .. }
+                    | Work::ReplyHandoff(_)
+                    | Work::DismissHandoff(_)
                     | Work::ProjectCreate(_) => {
                         unreachable!("receipt work does not enter the command mailbox")
                     }

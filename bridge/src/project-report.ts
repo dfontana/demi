@@ -8,7 +8,10 @@ const STATUS_KEY = "demi.project_report.v1";
 const CORRECTION_TYPE = "demi-project-report-correction";
 const CHECK_TIMEOUT_MS = 1_000;
 const OUTCOME_INSTRUCTIONS = "Begin with exactly one first line: Outcome: complete, Outcome: chat, or Outcome: blocked. Use complete for a finished work report, chat for an ordinary reply, or blocked when work cannot finish. Follow that line with a nonempty answer. Do not claim unfinished work is complete.";
-const REPORT_PROMPT = `Use this format for your final answer to this Demi project turn. ${OUTCOME_INSTRUCTIONS} Your final answer is the report; do not send a second copy.`;
+// Keep ask-first guidance out of CORRECTION: the adapter witnesses the exact formatting reminder.
+const REPORT_PROMPT = `You are the direct project lead. If you cannot continue without a specific decision or input, prefer one concise \`ask_user_question\` when available instead of ending the turn to ask in prose. Let Demi route it. Do not reconfirm clear instructions or repeat an open or declined question.
+If you still have to stop, including when asking is unavailable or inappropriate, use Outcome: blocked. State the blocker and exactly what would let work resume. This is a handoff, not a live question.
+Use this format for your final answer to this Demi project turn. ${OUTCOME_INSTRUCTIONS} Your final answer is the report; do not send a second copy.`;
 const CORRECTION = `Restate your final answer now, without doing more work. ${OUTCOME_INSTRUCTIONS}`;
 
 type AgentMessage = AgentEndEvent["messages"][number];
