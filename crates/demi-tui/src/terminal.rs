@@ -4,6 +4,7 @@ pub(crate) mod alerts;
 pub(crate) mod clipboard;
 pub(crate) mod drop;
 mod input;
+pub(crate) mod links;
 mod path;
 pub(crate) mod probe;
 mod status;

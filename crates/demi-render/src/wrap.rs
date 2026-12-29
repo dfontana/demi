@@ -68,7 +68,8 @@ fn glyphs<'a>(text: &'a str, styles: &[(usize, Style)], soft_breaks: &[usize]) -
     out
 }
 
-pub(crate) fn wrap_rows(line: Line<'_>, width: usize) -> Vec<Row> {
+/// Wrap literal transcript text, preserving copy and web-link ranges.
+pub fn wrap_rows(line: Line<'_>, width: usize) -> Vec<Row> {
     wrap_rows_indent(line, width, None)
 }
 
@@ -87,9 +88,11 @@ pub fn wrap_selectable_cells(
     line: Line<'static>,
     width: usize,
 ) -> impl Iterator<Item = (Line<'static>, CopyRow)> {
-    wrap_measured(line, width, None, &[], |g| usize::from(g.cell_width()))
-        .into_iter()
-        .map(|row| (row.line, row.copy))
+    wrap_measured(line, width, None, &[], None, |g| {
+        usize::from(g.cell_width())
+    })
+    .into_iter()
+    .map(|row| (row.line, row.copy))
 }
 
 pub fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
@@ -108,17 +111,24 @@ pub fn wrap_line_indent(
 }
 
 pub(crate) fn wrap_rows_indent(line: Line<'_>, width: usize, indent: Option<usize>) -> Vec<Row> {
-    wrap_rows_soft(line, width, indent, &[])
+    wrap_measured(line, width, indent, &[], None, UnicodeWidthStr::width)
 }
 
 /// Markdown's parser soft breaks display as spaces but retain source newlines.
 pub(crate) fn wrap_rows_soft(
     line: Line<'_>,
     width: usize,
-    indent: Option<usize>,
     soft_breaks: &[usize],
+    labels: &mut crate::links::Labels<'_>,
 ) -> Vec<Row> {
-    wrap_measured(line, width, indent, soft_breaks, UnicodeWidthStr::width)
+    wrap_measured(
+        line,
+        width,
+        None,
+        soft_breaks,
+        Some(labels),
+        UnicodeWidthStr::width,
+    )
 }
 
 fn wrap_measured(
@@ -126,6 +136,7 @@ fn wrap_measured(
     width: usize,
     indent: Option<usize>,
     soft_breaks: &[usize],
+    labels: Option<&mut crate::links::Labels<'_>>,
     measure: impl Fn(&str) -> usize,
 ) -> Vec<Row> {
     if width == 0 {
@@ -148,9 +159,12 @@ fn wrap_measured(
         out.push(Row {
             line: Line::from(std::mem::take(cur)).style(line.style),
             copy: std::mem::take(copy),
+            links: Vec::new(),
         });
     };
     let (text, styles) = flatten(&line);
+    let mut targets = crate::links::Targets::default();
+    targets.extend(&line.spans, &text, 0, labels);
     let glyphs = glyphs(&text, &styles, soft_breaks);
     let mut i = 0;
     while i < glyphs.len() {
@@ -210,6 +224,14 @@ fn wrap_measured(
     }
     if !cur.is_empty() || out.is_empty() {
         flush(&mut out, &mut cur, &mut copy, true);
+    }
+    // Byte offsets follow the logical source, including whitespace hidden
+    // at a soft wrap, repeated tab bytes, and explicit line boundaries.
+    let mut offset = 0usize;
+    for row in &mut out {
+        let start = offset.saturating_sub(row.copy.overlap);
+        row.links = targets.project(&row.copy.cells, start, &row.line, width, &measure);
+        offset = start + row.copy.text.len() + usize::from(row.copy.newline);
     }
     // The final physical row ends the logical input even if trailing spaces were elided.
     if let Some(last) = out.last_mut() {

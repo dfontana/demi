@@ -1032,6 +1032,15 @@ impl TranscriptView {
         self.lines(self.scroll, height)
     }
 
+    /// Web-link fragments for exactly the same rows as [`Self::visible`].
+    pub fn visible_web_links(
+        &self,
+        height: usize,
+    ) -> impl Iterator<Item = &[crate::links::WebLink]> {
+        self.rows(self.scroll, height)
+            .map(|(_, row)| row.map_or(&[][..], |row| row.links.as_slice()))
+    }
+
     /// Borrowed copy provenance for exactly the same rows as [`Self::visible`].
     pub fn visible_copy_rows(&self, height: usize) -> impl Iterator<Item = &CopyRow> {
         static SEPARATOR: CopyRow = CopyRow {

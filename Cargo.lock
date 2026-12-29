@@ -706,6 +706,7 @@ dependencies = [
  "two-face",
  "unicode-segmentation",
  "unicode-width 0.2.2",
+ "url",
 ]
 
 [[package]]
@@ -730,6 +731,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.2",
  "url",
+ "vt100",
 ]
 
 [[package]]

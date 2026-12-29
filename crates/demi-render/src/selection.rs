@@ -294,11 +294,13 @@ fn table_selection(
     out
 }
 
-/// Internal row: rendering and copy provenance travel through caps/indentation together.
+/// One physical row. Keep paint metadata separate from copy provenance:
+/// a target-only change must not invalidate an in-progress drag.
 #[derive(Clone, Default)]
-pub(crate) struct Row {
+pub struct Row {
     pub line: Line<'static>,
     pub copy: CopyRow,
+    pub links: Vec<crate::links::WebLink>,
 }
 
 impl From<Line<'static>> for Row {
@@ -314,7 +316,11 @@ impl From<Line<'static>> for Row {
             copy.push(g, x, width);
             x += width;
         }
-        Self { line, copy }
+        Self {
+            line,
+            copy,
+            links: Vec::new(),
+        }
     }
 }
 
@@ -333,11 +339,16 @@ impl Row {
         Self {
             line,
             copy: CopyRow::default(),
+            links: Vec::new(),
         }
     }
 
     pub(crate) fn indent(&mut self, amount: usize) {
         self.line.spans.insert(0, " ".repeat(amount).into());
         self.copy.indent(amount);
+        for link in &mut self.links {
+            link.columns.start += amount;
+            link.columns.end += amount;
+        }
     }
 }

@@ -14,7 +14,7 @@ use demi_protocol::topics::{
     MAX_TOPIC_TITLE_BYTES, ProjectTopic, TopicCreateParams, TopicExchange, TopicHistoryPage,
     TopicHistoryParams, TopicScope, TopicSendState,
 };
-use demi_render::{theme, wrap::wrap_selectable};
+use demi_render::{theme, wrap::wrap_rows};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
@@ -224,8 +224,10 @@ impl History {
     }
 }
 
+type TopicLine = (Line<'static>, Vec<demi_render::links::WebLink>);
+
 fn wrap_topic_section(
-    rows: &mut Vec<(Line<'static>, TopicAnchor)>,
+    rows: &mut Vec<(TopicLine, TopicAnchor)>,
     source: TopicRowSource,
     text: &str,
     style: ratatui::style::Style,
@@ -233,13 +235,13 @@ fn wrap_topic_section(
 ) {
     let mut offset = 0;
     for line in text.split('\n') {
-        for (line, copy) in wrap_selectable(Line::styled(safe_inline(line), style), width) {
+        for row in wrap_rows(Line::styled(safe_inline(line), style), width) {
             let start = offset;
             // With tabs/control characters escaped before wrapping, CopyRow's
             // bytes partition the sanitized section at grapheme boundaries.
-            offset += copy.text.len() + usize::from(copy.newline);
+            offset += row.copy.text.len() + usize::from(row.copy.newline);
             rows.push((
-                line,
+                (row.line, row.links),
                 TopicAnchor {
                     source: source.clone(),
                     offset: start,
@@ -1649,10 +1651,15 @@ impl App {
         let shown = usize::from(area.height);
         let top = history.viewport.position(anchors, shown);
         history.rect = area;
-        frame.render_widget(
-            Paragraph::new(lines.into_iter().skip(top).take(shown).collect::<Vec<_>>()),
-            area,
-        );
+        let (lines, links): (Vec<_>, Vec<_>) = lines.into_iter().skip(top).take(shown).unzip();
+        frame.render_widget(Paragraph::new(lines), area);
+        if self.tty.direct() {
+            self.transcript.frame_links.capture(
+                frame.buffer_mut(),
+                area,
+                links.iter().map(Vec::as_slice),
+            );
+        }
         true
     }
 }

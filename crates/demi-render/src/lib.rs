@@ -13,6 +13,7 @@ pub mod acp;
 pub mod diff;
 pub mod graphics;
 pub mod highlight;
+pub mod links;
 pub mod markdown;
 mod markup;
 pub mod mermaid;

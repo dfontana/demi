@@ -499,8 +499,9 @@ fn message_rows(
     };
     let mut rows = wrap_rows(heading, inner);
     for row in &mut rows {
-        // Heading and rail are UI, never part of the copied message.
+        // Heading and rail are UI, not message text or web targets.
         row.copy = CopyRow::default();
+        row.links.clear();
     }
     let start = rows.len();
     if collapsed != Some(true) {

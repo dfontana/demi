@@ -21,6 +21,7 @@ tui-markdown.workspace = true
 two-face.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+url = "=2.5.8"
 
 [lints]
 workspace = true

@@ -928,6 +928,8 @@ struct TranscriptState {
     /// The terminal confirmed kitty graphics at startup; `None` keeps every
     /// image and diagram as text, and nothing graphical is written.
     kitty: Option<Kitty>,
+    /// Web targets captured before covering widgets paint over the transcript.
+    frame_links: crate::terminal::links::FrameLinks,
     /// Images the terminal holds, and what the last frame needs: the
     /// transcript's visible images and every id its layout uses (`None` when
     /// the transcript wasn't drawn).
@@ -1705,6 +1707,7 @@ impl App {
                     .draw(|frame| {
                         self.draw(frame);
                         images = self.flush_images(&mut self.tty.output());
+                        self.transcript.frame_links.encode(frame.buffer_mut());
                     })
                     .map_err(|e| format!("draw TUI: {e}"))?;
                 images.map_err(|e| format!("draw images: {e}"))?;
@@ -2667,6 +2670,13 @@ impl App {
                     }
                 }
             }
+        }
+        if self.tty.direct() {
+            self.transcript.frame_links.capture(
+                frame.buffer_mut(),
+                inner,
+                self.transcript.view.visible_web_links(height),
+            );
         }
         if let Some((_, outcome)) = self.copied_until {
             let (message, style) = match outcome {

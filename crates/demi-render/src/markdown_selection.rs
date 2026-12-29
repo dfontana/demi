@@ -11,6 +11,7 @@ use tui_markdown::{Options, StyleSheet};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::DemiStyle;
+use crate::links::{Labels, Targets};
 use crate::selection::{CopyCell, CopyRow, CopyTable, Row, TableCell};
 use crate::wrap::{printable, wrap_rows, wrap_rows_soft};
 
@@ -48,6 +49,7 @@ fn border(line: &Line<'_>, first: char) -> bool {
 }
 
 struct CellPart {
+    spans: Range<usize>,
     /// Byte offset in the sanitized, flattened renderer line (before our wrap).
     start: usize,
     text: String,
@@ -73,6 +75,7 @@ fn cell_parts(line: &Line<'_>) -> Vec<CellPart> {
         .filter_map(|b| {
             let (start, end) = (b[0] + 2, b[1].saturating_sub(1));
             (start <= end).then(|| CellPart {
+                spans: start..end,
                 start: offsets[start],
                 text: line.spans[start..end]
                     .iter()
@@ -83,8 +86,9 @@ fn cell_parts(line: &Line<'_>) -> Vec<CellPart> {
         .collect()
 }
 
-fn logical_tables(lines: &[Line<'_>]) -> Vec<Arc<CopyTable>> {
+fn logical_tables(lines: &[Line<'_>], labels: &mut Labels<'_>) -> Vec<(Arc<CopyTable>, Targets)> {
     let mut tables = Vec::new();
+    let mut links = Targets::default();
     let mut current: Option<CopyTable> = None;
     let mut row = 0;
     for line in lines {
@@ -106,6 +110,7 @@ fn logical_tables(lines: &[Line<'_>]) -> Vec<Arc<CopyTable>> {
                         table.text.push('\t');
                     }
                     let start = table.text.len();
+                    links.extend(&line.spans[part.spans], &part.text, start, Some(labels));
                     table.text.push_str(&part.text);
                     table.cells.push(TableCell {
                         bytes: start..table.text.len(),
@@ -119,7 +124,7 @@ fn logical_tables(lines: &[Line<'_>]) -> Vec<Arc<CopyTable>> {
         if border(line, '└')
             && let Some(table) = current.take()
         {
-            tables.push(Arc::new(table));
+            tables.push((Arc::new(table), std::mem::take(&mut links)));
         }
     }
     tables
@@ -175,6 +180,7 @@ fn align_fragment(part: &CellPart, source: &str, base: usize) -> Option<(Vec<Sou
 
 struct TableMap {
     table: Arc<CopyTable>,
+    links: Targets,
     row: usize,
     cursors: Vec<usize>,
 }
@@ -232,7 +238,7 @@ impl TableMap {
             .into_iter()
             .map(|mut row| {
                 let start = offset.saturating_sub(row.copy.overlap);
-                let cells = row
+                let cells: Vec<_> = row
                     .copy
                     .cells
                     .iter()
@@ -252,6 +258,13 @@ impl TableMap {
                     })
                     .collect();
                 offset = start + row.copy.text.len();
+                row.links = self.links.project(
+                    &cells,
+                    0,
+                    &row.line,
+                    width,
+                    unicode_width::UnicodeWidthStr::width,
+                );
                 row.copy = CopyRow {
                     cells,
                     table: Some(self.table.clone()),
@@ -265,11 +278,13 @@ impl TableMap {
 
 pub(super) fn rows(document: &str, width: usize, options: &Options<DemiStyle>) -> Vec<Row> {
     let rendered = tui_markdown::from_str_with_options(document, options);
+    let (mut labels, mut table_labels) = crate::links::markdown_labels(document);
     // Wrapped table cells elide boundary whitespace. Only a natural-width
     // render retains it along with the renderer's inline text semantics.
     let tables = if rendered.lines.iter().any(|line| border(line, '┌')) {
         logical_tables(
             &tui_markdown::from_str_with_options(document, &Options::new(DemiStyle)).lines,
+            &mut table_labels,
         )
     } else {
         Vec::new()
@@ -279,8 +294,9 @@ pub(super) fn rows(document: &str, width: usize, options: &Options<DemiStyle>) -
     let mut out = Vec::new();
     for line in rendered.lines {
         if border(&line, '┌') {
-            table = tables.next().map(|table| TableMap {
+            table = tables.next().map(|(table, links)| TableMap {
                 table,
+                links,
                 row: 0,
                 cursors: Vec::new(),
             });
@@ -294,7 +310,7 @@ pub(super) fn rows(document: &str, width: usize, options: &Options<DemiStyle>) -
             }
         } else {
             let breaks = soft_breaks(&line);
-            out.extend(wrap_rows_soft(line, width, None, &breaks));
+            out.extend(wrap_rows_soft(line, width, &breaks, &mut labels));
         }
     }
     out

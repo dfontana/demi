@@ -33,6 +33,7 @@ mod reboot_recovery;
 mod terminal_doctor;
 mod terminal_imports;
 mod test_support;
+mod transcript_links;
 mod transcript_selection;
 mod tui;
 mod workspace_api;
