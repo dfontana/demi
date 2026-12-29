@@ -63,7 +63,7 @@ impl Fresh {
 impl App {
     pub(super) fn fresh_offered(&self, id: &AgentId) -> bool {
         self.fresh.available
-            && matches!(self.live_composer_address(), Some(super::desk::DraftScope::Chat(writer)) if &writer == id)
+            && matches!(self.live_composer_address(), Some(super::drafts::DraftScope::Chat(writer)) if &writer == id)
             && self.focus == Focus::Input
             && self.input_owner() == InputOwner::Pane
             && self.agent_telemetry(id).is_some_and(|row| {
@@ -149,7 +149,7 @@ impl App {
             && self.focus == Focus::Input
             && self.selected.as_ref() == Some(&params.id)
             && self.editor_agent.as_ref() == Some(&params.id)
-            && matches!(self.live_composer_address(), Some(super::desk::DraftScope::Chat(id)) if id == params.id)
+            && matches!(self.live_composer_address(), Some(super::drafts::DraftScope::Chat(id)) if id == params.id)
             && self.editor_revision == revision
             && self.editor.text().trim() == "/new"
             && self.agent_telemetry(&params.id).is_some_and(|row| {
@@ -285,8 +285,7 @@ impl App {
             ),
             "Your director, projects and workers stay. Previous conversation history is archived."
                 .into(),
-            "Shared discussion context starts fresh too. Future deliveries can still arrive."
-                .into(),
+            "Future deliveries can still arrive.".into(),
         ];
         let lines: Vec<_> = body
             .into_iter()

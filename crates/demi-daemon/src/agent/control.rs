@@ -5,7 +5,7 @@ use crate::admission::Prompt;
 use crate::registry::Reported;
 use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
-use demi_adapters::driver::{ControlResponse, Idle, TopicPromptReceipt};
+use demi_adapters::driver::{ControlResponse, Idle};
 use demi_protocol::daemon::Disposition;
 use tokio::sync::oneshot;
 
@@ -31,7 +31,6 @@ pub(super) enum PendingControl {
         files: bool,
     },
     CompactionPrompt(Prompt),
-    Topic(super::topics::PendingTopic),
     Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
     LaunchModel(oneshot::Sender<Result<Option<String>>>),
     FreshState(oneshot::Sender<Result<super::fresh::Sample>>),
@@ -65,7 +64,6 @@ fn fail_control(pending: PendingControl, error: String) {
             let _ = reply.send(Err(AttachmentSendError::Unconfirmed(error)));
         }
         PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening { .. } => (),
-        PendingControl::Topic(pending) => pending.unconfirmed(error),
         PendingControl::Commands(reply) => reply_error(reply, error),
         PendingControl::LaunchModel(reply) => reply_error(reply, error),
         PendingControl::FreshState(reply) => reply_error(reply, error),
@@ -118,14 +116,10 @@ impl Actor {
         };
         if matches!(
             pending,
-            PendingControl::Topic(_)
-                | PendingControl::ProjectOpening { .. }
-                | PendingControl::AttachmentPrompt(..)
+            PendingControl::ProjectOpening { .. } | PendingControl::AttachmentPrompt(..)
         ) && (encoded.lines.len() != 1 || encoded.response_ids.len() != 1)
         {
-            let error = if matches!(pending, PendingControl::Topic(_)) {
-                "topic send requires one correlated prompt"
-            } else if matches!(pending, PendingControl::AttachmentPrompt(..)) {
+            let error = if matches!(pending, PendingControl::AttachmentPrompt(..)) {
                 "attachment send requires one correlated prompt"
             } else {
                 "project opening requires one correlated prompt"
@@ -169,9 +163,7 @@ impl Actor {
         self.receipts.controls.insert(request_id.clone(), pending);
         let prompt = matches!(
             cmd,
-            HarnessCommand::Send { .. }
-                | HarnessCommand::SendTopic { .. }
-                | HarnessCommand::SendIdle { .. }
+            HarnessCommand::Send { .. } | HarnessCommand::SendIdle { .. }
         )
         .then_some(request_id.as_str());
         let result = self.queue_lines(
@@ -182,7 +174,7 @@ impl Actor {
             barrier,
         );
         if let Err(error) = &result {
-            if let Some(PendingControl::Topic(_) | PendingControl::AttachmentPrompt(..)) =
+            if let Some(PendingControl::AttachmentPrompt(..)) =
                 self.receipts.controls.get(&request_id)
                 && let Some(pending) = self.receipts.controls.remove(&request_id)
             {
@@ -198,7 +190,6 @@ impl Actor {
 
     fn fail_unwritten_control(&self, pending: PendingControl, error: String) {
         match pending {
-            PendingControl::Topic(pending) => self.refuse_topic(pending, error),
             PendingControl::AttachmentPrompt(reply, _) => {
                 let _ = reply.send(Err(AttachmentSendError::Refused(error)));
             }
@@ -365,13 +356,6 @@ impl Actor {
                 PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening { .. },
                 ControlResponse::Prompt { .. },
             ) => {}
-            (PendingControl::Topic(pending), ControlResponse::TopicPrompt(receipt)) => {
-                match receipt {
-                    TopicPromptReceipt::Started => self.accept_topic(pending, false),
-                    TopicPromptReceipt::Queued => self.accept_topic(pending, true),
-                    TopicPromptReceipt::Refused(error) => self.refuse_topic(pending, error),
-                }
-            }
             (PendingControl::Prompt { reply, disposition }, ControlResponse::Prompt { .. }) => {
                 // `handled` says only that this prompt did not start a run.
                 // Extension-triggered work is tracked by normal lifecycle events.

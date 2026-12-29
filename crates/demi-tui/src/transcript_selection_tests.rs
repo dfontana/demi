@@ -282,7 +282,7 @@ fn correspondence_drag_copies_wrapped_markdown_without_heading_or_rail() {
     assert!(rows[first_body].contains(2));
     // A drag across the heading and rail carries logical text, not UI or
     // extra newlines from soft wraps. The Markdown link remains display text,
-    // not an authority-bearing route to Topics or Updates.
+    // not an authority-bearing route to Updates.
     press(&mut app, last_body, last_col);
     release(&mut app, 0, 0, Instant::now());
     assert_eq!(&*clipboard.copied.borrow(), &[display]);

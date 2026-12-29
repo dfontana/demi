@@ -8,7 +8,9 @@
 //! Queued sends, overlap and unrecognized sequences stay raw.
 
 use demi_protocol::ids::AgentId;
-use demi_protocol::meta::{CoordinationNotice, DemiMeta, Origin, ProjectResultProvenance};
+use demi_protocol::meta::{
+    CoordinationNotice, DemiMeta, Origin, ProjectResultProvenance, TopicLinkV2,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -210,7 +212,7 @@ pub(super) struct ProjectPrompt {
     id: String,
     text: String,
     provenance: Option<ProjectResultProvenance>,
-    topic: Option<demi_protocol::topics::TopicLinkV2>,
+    legacy_topic: Option<TopicLinkV2>,
     notice: Option<CoordinationNotice>,
     phase: Phase,
     pub(super) report_path: ReportPath,
@@ -221,7 +223,7 @@ pub(super) struct ProjectOpening {
     pub(super) report_path: ReportPath,
     pub(super) prompt_id: String,
     pub(super) provenance: Option<ProjectResultProvenance>,
-    pub(super) topic: Option<demi_protocol::topics::TopicLinkV2>,
+    pub(super) legacy_topic: Option<TopicLinkV2>,
     pub(super) notice: Option<CoordinationNotice>,
     pub(super) system: Option<u64>,
 }
@@ -245,6 +247,12 @@ pub(super) fn read_only(command: &Value) -> bool {
         command.as_str(),
         Some(wire::GET_STATE | wire::GET_SESSION_STATS | wire::GET_COMMANDS)
     )
+}
+
+// Raw presence is only negative evidence. Even malformed legacy markers
+// must not turn scoped text into an ordinary prompt or a restorable draft.
+pub(super) fn has_legacy_topic(meta: &Value) -> bool {
+    meta.get("topicOrigin").is_some() || meta.get("topicOriginV2").is_some()
 }
 
 impl ProjectPrompt {
@@ -280,13 +288,30 @@ impl ProjectPrompt {
             ),
             _ => return None,
         };
-        let meta: DemiMeta = serde_json::from_value(r["_meta"]["demi"].clone()).ok()?;
-        let topic = meta.topic_link();
-        if topic.is_none() && (meta.topic_origin.is_some() || meta.topic_origin_v2.is_some()) {
-            return None;
-        }
+        let raw = &r["_meta"]["demi"];
+        let meta: DemiMeta = serde_json::from_value(raw.clone()).ok()?;
+        let legacy_topic = if has_legacy_topic(raw) {
+            // V9 wrote exactly one origin. Option<T>'s handling of explicit
+            // null must not turn both keys or a mixed source into a proof.
+            if raw.get("topicOrigin").is_some() == raw.get("topicOriginV2").is_some()
+                || [
+                    "projectResult",
+                    "projectReplyTo",
+                    "coordinationNotice",
+                    "attachmentPromptExcerpt",
+                ]
+                .iter()
+                .any(|key| raw.get(key).is_some())
+                || r.get("streamingBehavior").is_some()
+            {
+                return None;
+            }
+            Some(meta.topic_link()?)
+        } else {
+            None
+        };
         if !r["images"].is_null()
-            || (topic.is_none()
+            || (legacy_topic.is_none()
                 && !attachment
                 && !matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp")))
         {
@@ -301,20 +326,16 @@ impl ProjectPrompt {
         {
             return None;
         }
-        if let Some(link) = &topic
-            && (provenance.is_some()
-                || meta.origin != Some(Origin::Human)
+        if let Some(link) = &legacy_topic
+            && (meta.origin != Some(Origin::Human)
                 || &link.scope.director_id != root
-                || link.scope.lead_id.as_ref() == Some(root)
-                || meta.project_reply_to.is_some()
-                || !r["streamingBehavior"].is_null())
+                || link.scope.lead_id.as_ref() == Some(root))
         {
             return None;
         }
         let notice = meta.coordination_notice;
         if let Some(notice) = &notice
             && (provenance.is_some()
-                || topic.is_some()
                 || meta.project_reply_to.is_some()
                 || meta.origin != Some(Origin::Demi)
                 || &notice.director_id != root
@@ -327,7 +348,7 @@ impl ProjectPrompt {
             id: id.to_owned(),
             text: text.to_owned(),
             provenance,
-            topic,
+            legacy_topic,
             notice,
             phase,
             report_path,
@@ -413,7 +434,7 @@ impl ProjectPrompt {
                     provenance: pending
                         .provenance
                         .filter(|_| !pending.report_path.report_only()),
-                    topic: pending.topic,
+                    legacy_topic: pending.legacy_topic,
                     notice: pending.notice,
                     system: pending.system,
                 });

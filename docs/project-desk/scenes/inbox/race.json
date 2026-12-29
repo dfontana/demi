@@ -114,7 +114,7 @@
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}            {muted:all}Quiet · idle",
-      " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                  {muted:thread}Demi handling",
+      " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                  {muted}Demi handling",
       " {pine-bold}Inbox › Atlas / Q17{muted}  closed",
       " {thin}──────────────────────────────────────────────────────────────────────────────",
       "",
@@ -140,7 +140,7 @@
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                    {muted:all}Quiet · idle",
-      " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                                                          {muted:thread}Demi handling",
+      " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                                                          {muted}Demi handling",
       " {pine-bold}Inbox › Atlas / Q17{muted}  closed",
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",

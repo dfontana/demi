@@ -13,7 +13,7 @@ use demi_protocol::agent::Lifecycle;
 use demi_protocol::artifact::{ArtifactListResult, ArtifactUnpublishResult};
 use demi_protocol::authority::{AuthorityFence, ProjectAuthorityResult, TransferReceipt};
 use demi_protocol::chat::{
-    ChatStateParams, ChatStateV2, SetChatBlockSeenParams, SetChatPresentationParams,
+    ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
@@ -180,7 +180,7 @@ pub(crate) enum Completion {
     DeskWrite(DeskWrite, OperationResult<DeskWriteResult>),
     ChatState {
         request: ChatStateRequest,
-        result: Result<ChatStateV2, String>,
+        result: Result<ChatState, String>,
     },
     SetChatBlockSeen {
         params: SetChatBlockSeenParams,
@@ -400,7 +400,7 @@ impl Worker {
                         Completion::DeskWrite(request, result)
                     }
                     Work::ChatState(request) => Completion::ChatState {
-                        result: host.chat_state_v2(request.params.clone()),
+                        result: host.chat_state(request.params.clone()),
                         request,
                     },
                     Work::SetChatBlockSeen(params) => Completion::SetChatBlockSeen {

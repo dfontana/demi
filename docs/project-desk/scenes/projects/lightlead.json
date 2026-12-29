@@ -1,7 +1,7 @@
 {
   "title": "Atlas · lead chat",
   "caption": "Atlas has its own session. The director has not received this exchange.",
-  "note": "Atlas is an ordinary owner-led project lead with a private cwd and no JJ workspace. “Discussion · no workspace” describes its location, not a role restriction. The bound /work/atlas checkout is a source, not this cwd. New writers use ordinary dispatch with that exact source and a scoped brief for isolated work; request_workspace is a legacy bridge tool. Space p w reads the exact lead cwd.",
+  "note": "Atlas is an ordinary owner-led project lead with a private cwd and no JJ workspace. “Discussion · no workspace” describes its placement, not a role restriction. The bound /work/atlas checkout is a source, not this cwd. New writers use ordinary dispatch with that exact source and a scoped brief for isolated work. Only a pre-Protocol 10 bridge may expose legacy request_workspace; it cannot connect to a Protocol 10 daemon. Space p w reads the exact lead cwd.",
   "pair": "",
   "actions": [
     [

@@ -265,7 +265,7 @@ fn desk_report_issues_survive_an_older_report_but_do_not_mask_current_work() {
     use demi_protocol::agent::{ReportOutcome, RunStatus, SettledTurnSummary};
     use demi_protocol::delivery::TurnStatus;
     use demi_protocol::ids::Timestamp;
-    use demi_protocol::topics::{ProjectUpdate, TopicScope};
+    use demi_protocol::project::{ProjectScope, ProjectUpdate};
 
     for (outcome, label) in [
         (ReportOutcome::Missing, "Report missing"),
@@ -277,7 +277,7 @@ fn desk_report_issues_survive_an_older_report_but_do_not_mask_current_work() {
         app.desk_updates_loaded(
             root.clone(),
             Ok(vec![ProjectUpdate {
-                scope: TopicScope {
+                scope: ProjectScope {
                     director_id: root,
                     lead_id: lead.clone(),
                 },
@@ -512,7 +512,7 @@ fn overview_keeps_context_and_navigable_rows_without_action_chrome() {
             "Enter view chat",
             "Space p h",
             "l lead",
-            "n topic",
+            "New discussion",
             "Check handler",
         ] {
             assert!(!overview.contains(hint), "{overview}");

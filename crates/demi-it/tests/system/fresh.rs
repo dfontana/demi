@@ -2,7 +2,7 @@
 //! PTY TUI. Pi is a strict offline scripted peer; no provider is contacted.
 use std::{fs, io::Write, time::Duration};
 
-use demi_protocol::daemon::RpcError;
+use demi_protocol::{PROTOCOL_VERSION, daemon::RpcError};
 use serde_json::{Value, json};
 
 use crate::{common, pty};
@@ -56,7 +56,7 @@ pub(super) fn normalized_screen(tui: &TuiPty) -> String {
 
 fn fresh_body() -> String {
     format!(
-        "Start a fresh conversation with {DIRECTOR}? Your director, projects and workers stay. Previous conversation history is archived. Shared discussion context starts fresh too. Future deliveries can still arrive."
+        "Start a fresh conversation with {DIRECTOR}? Your director, projects and workers stay. Previous conversation history is archived. Future deliveries can still arrive."
     )
 }
 
@@ -346,13 +346,16 @@ fn stale_kill_during_another_tuis_reset_does_not_stop_new_pi() {
     );
 
     let mut tui_wire = Client::connect(&world.runtime().join("demid.sock"));
-    tui_wire.ok("hello", json!({"client":"tui","protocolVersion":9}));
+    tui_wire.ok(
+        "hello",
+        json!({"client":"tui","protocolVersion":PROTOCOL_VERSION}),
+    );
     for params in [
         json!({"id":id,"mode":"kill","conversationGeneration":0}),
         json!({"id":id,"mode":"kill"}),
     ] {
-        // The explicit old review and a legacy v9 TUI submission without
-        // an expectation both have proved no effect after rotation.
+        // Both an explicit old review and an unbound TUI submission without
+        // a generation have proved no effect after rotation.
         let error = tui_wire.request("agents.stop", params).unwrap_err();
         assert_eq!(error["code"], RpcError::REFUSED, "{error}");
         assert_eq!(error["noEffect"], "refused", "{error}");
@@ -379,7 +382,7 @@ fn stale_kill_during_another_tuis_reset_does_not_stop_new_pi() {
 }
 
 #[test]
-fn legacy_tui_stop_still_targets_an_ordinary_worker_after_relaunch() {
+fn unbound_tui_stop_still_targets_an_ordinary_worker_after_relaunch() {
     let mut world = World::sandbox();
     world.expect_prompt("worker's original task", "worker's original reply");
     world.start_daemon(&[]);
@@ -392,7 +395,10 @@ fn legacy_tui_stop_still_targets_an_ordinary_worker_after_relaunch() {
     }));
     owner.idle(&id);
     let mut tui_wire = Client::connect(&world.runtime().join("demid.sock"));
-    tui_wire.ok("hello", json!({"client":"tui","protocolVersion":9}));
+    tui_wire.ok(
+        "hello",
+        json!({"client":"tui","protocolVersion":PROTOCOL_VERSION}),
+    );
     tui_wire.ok("agents.stop", json!({"id":id,"mode":"kill"}));
     owner.ok("agents.resume", json!({"id":id}));
     owner.idle(&id);
@@ -660,10 +666,13 @@ fn replacement_state(world: &World, id: &str) -> (Vec<Value>, Value) {
     (telemetry, state)
 }
 
-fn legacy_tui_client(world: &World) -> Client {
-    let mut legacy = Client::connect(&world.runtime().join("demid.sock"));
-    legacy.ok("hello", json!({"client":"tui","protocolVersion":9}));
-    legacy
+fn unbound_tui_client(world: &World) -> Client {
+    let mut client = Client::connect(&world.runtime().join("demid.sock"));
+    client.ok(
+        "hello",
+        json!({"client":"tui","protocolVersion":PROTOCOL_VERSION}),
+    );
+    client
 }
 
 fn assert_conversation_refusal(error: Value) {
@@ -740,7 +749,7 @@ fn adjacent_writer_stale_name_cannot_label_replacement_general() {
         "an old /name reached replacement Pi: {rename:?}; native ack={confirmed}, named get_state={named_state}"
     );
     assert_conversation_refusal(
-        legacy_tui_client(&world)
+        unbound_tui_client(&world)
             .request(
                 "agents.control",
                 json!({"id":id,"action":{"kind":"set_session_name","data":{"name":OLD_LABEL}}}),
@@ -954,9 +963,9 @@ fn adjacent_writer_stale_interrupt_cannot_abort_independently_started_replacemen
         "stale Ctrl+C reached replacement Pi after independent send; simulated turn aborted={aborted_started_turn}"
     );
     assert_eq!(owner.row(&id)["status"], "thinking");
-    let mut legacy = legacy_tui_client(&world);
+    let mut unbound = unbound_tui_client(&world);
     for params in [json!({"id":id}), json!({"id":id,"requireEligible":true})] {
-        assert_conversation_refusal(legacy.request("agents.interrupt", params).unwrap_err());
+        assert_conversation_refusal(unbound.request("agents.interrupt", params).unwrap_err());
     }
 
     // A current Tree review includes the generation-1 director and its
@@ -986,7 +995,7 @@ fn adjacent_writer_stale_interrupt_cannot_abort_independently_started_replacemen
             .iter()
             .any(|f| f["type"] == "abort")
     );
-    let skipped = legacy
+    let skipped = unbound
         .request("agents.interrupt", json!({"id":id,"requireEligible":true}))
         .unwrap_err();
     assert_eq!(skipped["code"], RpcError::NOT_ELIGIBLE, "{skipped}");

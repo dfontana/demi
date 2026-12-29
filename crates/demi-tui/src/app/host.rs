@@ -29,14 +29,10 @@ use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, Tran
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
 use demi_protocol::project::{
-    HandoffReplyParams, HandoffTarget, LeadRepliesParams, LeadReplyHistoryPage,
-    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectLaunchOptions,
-    ProjectLaunchOptionsParams, ProjectMcpCatalog, ProjectMcpCatalogParams, ProjectRenameParams,
-    ProjectRenamed,
-};
-use demi_protocol::topics::{
-    AckUpdatesParams, ObservedUpdate, ProjectTopic, ProjectUpdate, ProjectUpdatesParams,
-    TopicCreateParams, TopicHistoryPage, TopicHistoryParams, TopicScope, TopicSendParams,
+    AckUpdatesParams, HandoffReplyParams, HandoffTarget, LeadRepliesParams, LeadReplyHistoryPage,
+    ObservedUpdate, ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated,
+    ProjectLaunchOptions, ProjectLaunchOptionsParams, ProjectMcpCatalog, ProjectMcpCatalogParams,
+    ProjectRenameParams, ProjectRenamed, ProjectUpdate, ProjectUpdatesParams,
 };
 use std::collections::BTreeMap;
 
@@ -54,7 +50,6 @@ pub struct Snapshot {
     pub quiet_handback_available: bool,
     pub quiet_take_available: bool,
     pub live_handoff_available: bool,
-    pub director_topics_available: bool,
     pub lightweight_projects_available: bool,
     pub project_launch_options_available: bool,
     pub project_mcp_available: bool,
@@ -91,10 +86,6 @@ pub enum DeskRead {
         params: LeadRepliesParams,
         id: demi_protocol::ids::DeliveryId,
     },
-    Topics(TopicScope),
-    History(TopicHistoryParams),
-    DirectorTopics(demi_protocol::topics::DirectorTopicsParams),
-    DirectorHistory(demi_protocol::topics::DirectorTopicHistoryParams),
     ProjectCreateStatus(ProjectCreateStatusParams),
     ProjectLaunchOptions {
         params: ProjectLaunchOptionsParams,
@@ -114,9 +105,6 @@ pub enum DeskRead {
 pub enum DeskReadResult {
     Updates(Vec<ProjectUpdate>),
     Excerpt(LeadReplyHistoryPage),
-    Topics(Vec<ProjectTopic>),
-    History(TopicHistoryPage),
-    DirectorTopics(demi_protocol::topics::DirectorTopicsPage),
     ProjectCreateStatus(Option<ProjectCreated>),
     ProjectLaunchOptions(ProjectLaunchOptions),
     ProjectMcpCatalog(ProjectMcpCatalog),
@@ -126,15 +114,11 @@ pub enum DeskReadResult {
 #[derive(Debug, Clone)]
 pub enum DeskWrite {
     Acknowledge(AckUpdatesParams),
-    Create(TopicCreateParams),
-    RenameTopic(demi_protocol::topics::DirectorTopicRenameParams),
     RenameProject(ProjectRenameParams),
 }
 
 pub enum DeskWriteResult {
     Acknowledged(Vec<ObservedUpdate>),
-    Created(ProjectTopic),
-    DirectorTopic(demi_protocol::topics::DirectorTopic),
     ProjectRenamed(ProjectRenamed),
 }
 
@@ -278,12 +262,6 @@ pub trait Host {
     }
     fn chat_state(&mut self, _: ChatStateParams) -> Result<ChatState, String> {
         Err("Quiet Chat state unavailable".into())
-    }
-    fn chat_state_v2(
-        &mut self,
-        params: ChatStateParams,
-    ) -> Result<demi_protocol::chat::ChatStateV2, String> {
-        self.chat_state(params).map(Into::into)
     }
     fn set_chat_block_seen(&mut self, _: SetChatBlockSeenParams) -> OperationResult<()> {
         Err(OperationError::NotAttempted(
@@ -458,19 +436,6 @@ pub trait ReceiptTransport: Send + Sync + 'static {
     fn project_create(&self, _: ProjectCreateParams) -> OperationResult<ProjectCreated> {
         Err(OperationError::NotAttempted(
             "Lightweight projects unavailable".into(),
-        ))
-    }
-    fn topic_send(&self, _: TopicSendParams) -> OperationResult<Disposition> {
-        Err(OperationError::NotAttempted(
-            "Topic send unavailable".into(),
-        ))
-    }
-    fn director_topic_send(
-        &self,
-        _: demi_protocol::topics::DirectorTopicSendParams,
-    ) -> OperationResult<Disposition> {
-        Err(OperationError::NotAttempted(
-            "Director topic send unavailable".into(),
         ))
     }
     fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;

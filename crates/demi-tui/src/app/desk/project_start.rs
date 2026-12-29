@@ -170,7 +170,6 @@ impl App {
 
     pub(in crate::app) fn can_start_project_from_general(&self) -> bool {
         !self.desk_is_open()
-            && self.active_topic().is_none()
             && matches!(self.focus, Focus::Transcript | Focus::Input)
             && self.selected.as_ref().is_some_and(|id| {
                 self.desk_root().as_ref() == Some(id)
@@ -800,7 +799,7 @@ impl App {
                 if text.trim().is_empty() && files.is_none() {
                     return;
                 }
-                if text.len() > demi_protocol::topics::MAX_TOPIC_TEXT_BYTES
+                if text.len() > demi_protocol::project::MAX_PROJECT_TEXT_BYTES
                     || crate::app::text::classify_input(&text)
                         == crate::app::text::ComposerText::Shell
                 {

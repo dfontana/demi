@@ -359,4 +359,22 @@ async fn an_outer_settlement_is_required_even_if_driver_probe_reports_idle() {
         is_protected(a),
         "the persisted settlement precedes protection release"
     );
+    let reg = &a.d.reg;
+    assert!(
+        reg.result(&a.id, false).unwrap().is_some(),
+        "owner can read the settlement"
+    );
+    assert!(
+        reg.result_visible(&a.id, false, Some(&"director".into()))
+            .unwrap()
+            .is_none(),
+        "handback does not expose a protected settlement"
+    );
+    let deliveries = reg.pending_deliveries().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].worker_id, a.id);
+    assert!(
+        deliveries[0].parent_id.is_none(),
+        "no push route to the director"
+    );
 }

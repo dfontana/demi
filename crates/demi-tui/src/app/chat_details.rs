@@ -227,9 +227,7 @@ impl App {
     }
 
     fn shell_workspace_from_desk(&self) -> bool {
-        self.input_owner() == InputOwner::Desk
-            && self.desk_is_open()
-            && !self.desk_topic_entry_active()
+        self.input_owner() == InputOwner::Desk && self.desk_is_open()
     }
 
     fn open_chat_detail(&mut self, kind: DetailKind, origin: AgentId, recipient: AgentId) {

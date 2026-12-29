@@ -355,7 +355,6 @@ fn general_command_target_routes_artifacts_without_retargeting_chat_or_draft() {
     assert!(app.key_project_reader_available(LeaderAction::Artifacts));
     for action in [
         LeaderAction::LookAtLead,
-        LeaderAction::NewTopic,
         LeaderAction::RenameOverview,
         LeaderAction::ToggleHandler,
         LeaderAction::CheckHandler,
@@ -411,7 +410,6 @@ fn zero_project_target_chooser_help_lists_only_its_keys() {
     let mut app = app();
     let root = app.selected.clone().unwrap();
     app.agents.retain(|row| row.id == root);
-    app.set_director_topics_available(true);
     keys(&mut app, " p");
     paint(&mut app, 40, 22);
     assert_eq!(app.desk.selected(), Some(&RowId::General(root)));
@@ -1607,104 +1605,6 @@ fn implementation_workspace_requires_explicit_child_navigation() {
 }
 
 #[test]
-fn workspace_free_lead_can_start_a_project_topic_on_either_transport() {
-    use crate::app::TopicSendRoute;
-    use demi_protocol::topics::{
-        DirectorTopicsPage, DirectorTopicsParams, ProjectTopic, TopicOrigin,
-    };
-
-    for v2 in [false, true] {
-        let mut app = app();
-        let root = AgentId::from("director");
-        let lead = AgentId::from("new-lead");
-        add_lead(&mut app, &root, ProjectHandler::Owner);
-        app.editor.set_text("General draft stays with General");
-        app.set_director_topics_available(v2);
-        app.open_project_desk();
-        app.open_project_overview(lead.clone());
-        let overview = paint(&mut app, 54, 28);
-        assert!(
-            overview.contains("Demo repo")
-                && !overview.contains("lead chat")
-                && overview.contains("No workspace"),
-            "{overview}"
-        );
-        keys(&mut app, " p");
-        let menu = paint(&mut app, 54, 28);
-        assert!(menu.contains("Discuss with director"), "{menu}");
-        keys(&mut app, "n");
-        if v2 {
-            assert!(app.topic_id().is_some());
-        } else {
-            assert_eq!(app.desk.page(), Some(&Page::NewTopic(lead.clone())));
-            app.paste("Project subject");
-            enter(&mut app);
-            let Some(Work::DeskWrite(DeskWrite::Create(params))) = app.pending.take() else {
-                panic!("expected exact v1 topic create");
-            };
-            assert_eq!(params.scope.lead_id, lead);
-            assert_eq!(params.scope.director_id, root);
-            app.desk_topic_created(
-                params.clone(),
-                Ok(ProjectTopic {
-                    id: "project-discussion".into(),
-                    title: params.title,
-                    scope: params.scope,
-                }),
-            );
-            keys(&mut app, "i");
-        }
-        let topic = app.topic_id().unwrap().clone();
-        assert!(!app.topic_read_only());
-        app.paste("Project question");
-        if v2 {
-            enter(&mut app);
-            assert!(
-                app.pending.is_none(),
-                "v2 first send still requires a session guard"
-            );
-            app.director_topics_loaded(
-                DirectorTopicsParams {
-                    director_id: root.clone(),
-                },
-                Ok(DirectorTopicsPage {
-                    topics: vec![],
-                    session_guard: "exact writer".into(),
-                }),
-            );
-        }
-        enter(&mut app);
-        let Some(Work::Send(send)) = app.pending.take() else {
-            panic!("expected topic send");
-        };
-        assert_eq!(send.id, root);
-        assert_eq!(send.text, "Project question");
-        let (route, id, _) = send.topic.unwrap();
-        assert_eq!(id, topic);
-        match route {
-            TopicSendRoute::Legacy(scope) if !v2 => {
-                assert_eq!(scope.director_id, root);
-                assert_eq!(scope.lead_id, lead);
-            }
-            TopicSendRoute::Director {
-                scope,
-                create: Some(start),
-            } if v2 => {
-                assert_eq!(scope.director_id, root);
-                assert_eq!(scope.lead_id, lead);
-                assert_eq!(start.origin, TopicOrigin::Project { lead_id: lead });
-                assert_eq!(start.session_guard, "exact writer");
-            }
-            _ => panic!("wrong topic transport"),
-        }
-        assert_eq!(
-            app.drafts[&root].editor.text(),
-            "General draft stays with General"
-        );
-    }
-}
-
-#[test]
 fn attach_targets_the_exact_workspace_free_pi_lead_under_either_handler() {
     use crate::app::HostAction;
 
@@ -1749,7 +1649,7 @@ fn lightweight_lead_uses_the_catalog_and_retains_fenced_absolute_prompt_send() {
     };
     assert_eq!(send.id, lead);
     assert_eq!(send.text, "/home/owner/repo is the source");
-    assert!(send.authority.is_some() && send.topic.is_none());
+    assert!(send.authority.is_some());
 }
 
 #[test]
@@ -2372,119 +2272,4 @@ fn quit_explains_local_held_checks_and_durable_latest_recovery() {
             && notice.contains("open Recovered input")
             && notice.contains("without changing the draft")
     );
-}
-
-#[test]
-fn historical_director_scope_opens_read_only_even_if_display_linked() {
-    use demi_protocol::topics::{
-        DirectorTopic, DirectorTopicsPage, DirectorTopicsParams, TopicOrigin, TopicScopeV2,
-    };
-    let mut app = app();
-    let root = AgentId::from("director");
-    app.set_director_topics_available(true);
-    let id = TopicId::from("old-discussion");
-    let (_feed, target) = super::tests::attach_in_general(&mut app);
-    let general = "Keep this General draft";
-    app.editor.set_text(general);
-    app.agents
-        .iter_mut()
-        .find(|row| row.id.0 == "lead-a")
-        .unwrap()
-        .lightweight_name_revision = Some(1);
-    app.director_topics_loaded(
-        DirectorTopicsParams {
-            director_id: root.clone(),
-        },
-        Ok(DirectorTopicsPage {
-            topics: vec![DirectorTopic {
-                id: id.clone(),
-                director_id: root.clone(),
-                title: "Old notes".into(),
-                origin: TopicOrigin::Director,
-                linked_lead_id: Some("lead-a".into()),
-            }],
-            session_guard: "unrelated writer".into(),
-        }),
-    );
-    assert!(app.open_topic_link_v2(
-        &TopicScopeV2 {
-            director_id: root,
-            lead_id: None
-        },
-        &id
-    ));
-    let page = paint(&mut app, 40, 22);
-    assert!(
-        page.contains("Old notes") && page.contains("Read only"),
-        "{page}"
-    );
-    assert!(app.live_composer_address().is_none());
-    assert!(app.current_prompt_scope().is_none());
-    assert!(app.attachment_import_target().is_none());
-    assert!(app.current_attachment_refs().is_empty());
-    assert!(app.has_attachment_draft_identity(&target.draft));
-    assert!(!page.contains("general-only.png"));
-    assert!(app.interrupt_target().is_none());
-    assert!(!app.request_catalog());
-    keys(&mut app, "i");
-    app.paste("Cannot send this");
-    app.key(KeyEvent::new(
-        KeyCode::Char('c'),
-        crossterm::event::KeyModifiers::CONTROL,
-    ));
-    enter(&mut app);
-    assert_eq!(app.focus, Focus::Transcript);
-    assert!(app.pending.is_none());
-    assert!(app.editor.text().is_empty());
-    assert_eq!(
-        app.drafts[&AgentId::from("director")].editor.text(),
-        general
-    );
-
-    keys(&mut app, " wj");
-    paint(&mut app, 54, 28);
-    enter(&mut app);
-    assert!(paint(&mut app, 54, 28).contains("lead-a / Overview"));
-    keys(&mut app, " p");
-    let menu = paint(&mut app, 54, 28);
-    assert!(
-        menu.contains("Space p · Project") && menu.contains("Look at lead"),
-        "{menu}"
-    );
-    esc(&mut app);
-    esc(&mut app);
-    esc(&mut app);
-    assert!(app.topic_read_only());
-    assert_eq!(app.topic_id(), Some(&id));
-    assert!(app.pending.is_none());
-}
-
-#[test]
-fn overview_keeps_a_local_discussion_draft_visible_when_loading_fails() {
-    let mut app = app();
-    app.set_director_topics_available(true);
-    app.open_project_desk();
-    app.open_project_overview("lead-a".into());
-    app.new_project_topic();
-    app.paste("Held text");
-    let topic = app.topic_id().cloned();
-    esc(&mut app);
-    esc(&mut app);
-    esc(&mut app);
-    assert!(app.project_overview());
-    app.director_topics_loaded(
-        demi_protocol::topics::DirectorTopicsParams {
-            director_id: "director".into(),
-        },
-        Err("Unavailable".into()),
-    );
-    let view = paint(&mut app, 40, 22);
-    assert!(
-        view.contains("draft held") && view.contains("unavailable"),
-        "{view}"
-    );
-    keys(&mut app, " pn");
-    assert_eq!(app.topic_id(), topic.as_ref());
-    assert_eq!(app.editor.text(), "Held text");
-    assert!(app.pending.is_none());
 }

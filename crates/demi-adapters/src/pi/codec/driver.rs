@@ -22,7 +22,6 @@ impl Driver for PiCodec {
         for d in PiCodec::decode(self, line, at) {
             match d {
                 Decoded::Event(e) => out.push(Output::Event(e)),
-                Decoded::TopicReply(witness) => out.push(Output::TopicReply(witness)),
                 Decoded::Review(witness) => out.push(Output::Review(witness)),
                 Decoded::Settled(s) => out.push(Output::Settled(s)),
                 Decoded::TurnEnded => out.push(Output::TurnEnded),
@@ -60,14 +59,7 @@ impl Driver for PiCodec {
                     });
                 }
                 Decoded::Response(r) if r.command == wire::PROMPT => {
-                    if let Some(receipt) = r.topic_prompt.clone() {
-                        out.push(Output::Control {
-                            request_id: r.id.clone().expect("known topic command has an id"),
-                            result: Ok(crate::driver::ControlResponse::TopicPrompt(receipt)),
-                        });
-                    } else {
-                        out.extend(control_response(&r));
-                    }
+                    out.extend(control_response(&r));
                     // `queued` is not consumption: an interrupt's clear_queue,
                     // a kill or a forced attach can still drop it. Its receipt
                     // is `Consumed` (or `Cleared`/exit as a refusal).

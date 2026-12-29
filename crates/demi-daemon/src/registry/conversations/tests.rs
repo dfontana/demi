@@ -5,16 +5,13 @@ use crate::{
     daemon::test_support::{director_record, question, record, settle, temp_registry},
     util::ulid,
 };
-use demi_adapters::driver::{Settlement, TopicReplyWitness};
+use demi_adapters::driver::Settlement;
 use demi_protocol::{
     authority::TakeParams,
     board::{BoardDraft, BoardPostParams, BoardThreadParams, BoardTopic},
-    chat::{ChatBlockKey, ChatBlockKind, ChatStateParams},
-    daemon::{Disposition, SendMode},
+    daemon::SendMode,
     delivery::TurnStatus,
-    ids::Cursor,
-    project::ProjectCreateParams,
-    topics::*,
+    project::{AckUpdatesParams, ObservedUpdate, ProjectCreateParams, ProjectUpdatesParams},
 };
 
 fn session(name: &str) -> SessionRef {
@@ -65,72 +62,8 @@ fn exited_launch(reg: &Registry, id: &AgentId, n: u32) {
         .unwrap();
 }
 
-fn send_topic(
-    reg: &Registry,
-    director: &AgentRecord,
-    p: DirectorTopicSendParams,
-    launch: u32,
-    seq: u64,
-    suffix: &str,
-) -> (ChatBlockKey, ChatBlockKey) {
-    let (link, wire) = reg
-        .begin_director_topic_send(p, launch, &director.session_ref)
-        .unwrap();
-    let opening_id = format!("opening-{suffix}");
-    let reply = format!("reply-{suffix}");
-    reg.record_topic_opening(
-        &link,
-        Cursor {
-            launch,
-            seq,
-            idx: 0,
-        },
-        &opening_id,
-        &wire,
-    )
-    .unwrap();
-    reg.record_topic_send(
-        &link,
-        TopicSendState::Accepted {
-            disposition: Disposition::Sent,
-        },
-    )
-    .unwrap();
-    reg.settle_with_topic(
-        director,
-        launch,
-        seq + 1,
-        Timestamp(seq + 1),
-        Settlement {
-            source_message_id: Some(reply.clone()),
-            status: TurnStatus::Done,
-            text: format!("answer {suffix}"),
-            error: None,
-            usage: None,
-            report: None,
-        },
-        None,
-        Some(&TopicReplyWitness {
-            link,
-            message_id: reply.clone(),
-            opening_id: opening_id.clone(),
-        }),
-    )
-    .unwrap();
-    (
-        ChatBlockKey {
-            kind: ChatBlockKind::User,
-            id: opening_id,
-        },
-        ChatBlockKey {
-            kind: ChatBlockKind::Assistant,
-            id: reply,
-        },
-    )
-}
-
 #[test]
-fn rotation_preserves_identity_topics_verified_history_updates_and_receipts() {
+fn rotation_preserves_identity_updates_and_receipts() {
     let (dir, reg) = temp_registry();
     let root = director(&reg);
     let lead = child(&reg, &root, "topic-lead");
@@ -188,61 +121,9 @@ fn rotation_preserves_identity_topics_verified_history_updates_and_receipts() {
     let child_question = question("child-request", &lead.id, 10);
     reg.open_request(&child_question, 1).unwrap();
     let requests = reg.pending_request_routes().unwrap();
-    let list = DirectorTopicsParams {
-        director_id: root.id.clone(),
-    };
-    let original_guard = reg.director_topics(list.clone()).unwrap().session_guard;
-    let new_topic = |origin, text: &str| DirectorTopicSendParams {
-        conversation_generation: None,
-        director_id: root.id.clone(),
-        topic_id: TopicId(ulid()),
-        operation_id: ulid(),
-        text: text.into(),
-        create: Some(DirectorTopicStart {
-            origin,
-            session_guard: original_guard.clone(),
-        }),
-    };
-    let project = new_topic(
-        TopicOrigin::Project {
-            lead_id: lead.id.clone(),
-        },
-        "old project prompt",
-    );
-    let legacy = new_topic(TopicOrigin::Director, "legacy director prompt");
     exited_launch(&reg, &root.id, 1);
-    let (opening, reply) = send_topic(&reg, &root, project.clone(), 1, 2, "project");
-    let (legacy_open, legacy_reply) = send_topic(&reg, &root, legacy.clone(), 1, 6, "legacy");
-    reg.link_director_topic(DirectorTopicLinkParams {
-        director_id: root.id.clone(),
-        topic_id: legacy.topic_id.clone(),
-        expected_lead_id: None,
-        lead_id: Some(lead.id.clone()),
-    })
-    .unwrap();
-    let list_before = reg.director_topics(list.clone()).unwrap();
-    let unresolved = DirectorTopicSendParams {
-        operation_id: ulid(),
-        create: None,
-        ..project.clone()
-    };
-    let (unresolved, old_wire) = reg
-        .begin_director_topic_send(unresolved, 1, &root.session_ref)
-        .unwrap();
-    let history = |topic: &DirectorTopicSendParams| DirectorTopicHistoryParams {
-        director_id: root.id.clone(),
-        topic_id: topic.topic_id.clone(),
-        before: None,
-    };
-    let project_before = reg.director_topic_history(history(&project)).unwrap();
-    assert!(project_before.exchanges[1].reply.is_some());
-    let legacy_before = reg.director_topic_history(history(&legacy)).unwrap();
-    assert!(legacy_before.exchanges[0].reply.is_some());
-    let old_keys = ChatStateParams {
-        id: root.id.clone(),
-        keys: vec![opening, reply, legacy_open, legacy_reply],
-    };
-    assert_eq!(reg.chat_state_v2(&old_keys).unwrap().topic_links.len(), 4);
+    settle(&reg, &root, 3, TurnStatus::Done, "first ordinary reply");
+    settle(&reg, &root, 7, TurnStatus::Done, "second ordinary reply");
     reg.set_usage(
         &root.id,
         &UsageSnapshot {
@@ -311,58 +192,23 @@ fn rotation_preserves_identity_topics_verified_history_updates_and_receipts() {
     assert_eq!(reg.pending_request_routes().unwrap(), requests);
     assert_eq!(reg.authority(&private.id).unwrap(), authority);
     assert_eq!(reg.project_updates(updates.clone()).unwrap(), update_before);
-    let current = reg.director_topics(list.clone()).unwrap();
-    assert_eq!(current.topics, list_before.topics);
-    assert_ne!(current.session_guard, original_guard);
-    assert!(reg.chat_state_v2(&old_keys).unwrap().topic_links.is_empty());
-    assert!(reg.check_director_topic_send(&project).is_err());
-    assert!(
-        reg.record_topic_send(
-            &unresolved,
-            TopicSendState::Accepted {
-                disposition: Disposition::Sent
-            }
-        )
-        .is_err()
-    );
-    reg.record_topic_opening(
-        &unresolved,
-        Cursor {
-            launch: 1,
-            seq: 9,
-            idx: 0,
+    exited_launch(&reg, &root.id, 2);
+    reg.settle(
+        &next,
+        2,
+        3,
+        Timestamp(10),
+        Settlement {
+            source_message_id: Some("current-reply".into()),
+            status: TurnStatus::Done,
+            text: "reply in new conversation".into(),
+            error: None,
+            usage: None,
+            report: None,
         },
-        "stale-open",
-        &old_wire,
+        None,
     )
     .unwrap();
-    assert_eq!(
-        reg.director_topic_history(history(&project)).unwrap(),
-        project_before
-    );
-
-    exited_launch(&reg, &root.id, 2);
-    let new = DirectorTopicSendParams {
-        operation_id: ulid(),
-        text: "new project prompt".into(),
-        create: None,
-        ..project.clone()
-    };
-    let (new_open, new_reply) = send_topic(&reg, &next, new, 2, 2, "current");
-    let current_links = reg
-        .chat_state_v2(&ChatStateParams {
-            id: root.id.clone(),
-            keys: vec![new_open, new_reply],
-        })
-        .unwrap();
-    assert_eq!(current_links.topic_links.len(), 2);
-    let updated = reg.director_topic_history(history(&project)).unwrap();
-    assert_eq!(updated.exchanges[0].reply.as_ref().unwrap().turn, 3);
-    assert_eq!(
-        updated.exchanges[0].reply.as_ref().unwrap().source.session,
-        next.session_ref
-    );
-    assert_eq!(&updated.exchanges[1..], &project_before.exchanges);
 
     let second = params(&reg, &next);
     reg.rotate_conversation(&second, &next.session_ref, &session("third"))
@@ -405,14 +251,6 @@ fn rotation_preserves_identity_topics_verified_history_updates_and_receipts() {
         .unwrap();
     assert_eq!(ranges, [(1, 1), (2, 2)]);
     assert_eq!(reg.fresh_receipt(&first).unwrap(), Some(first_result));
-    assert_eq!(
-        reg.director_topic_history(history(&project)).unwrap(),
-        updated
-    );
-    assert_eq!(
-        reg.director_topic_history(history(&legacy)).unwrap(),
-        legacy_before
-    );
     assert_eq!(reg.authority(&private.id).unwrap(), authority);
     assert_eq!(
         reg.transfer_authority(&transfer, None).unwrap(),
@@ -941,24 +779,14 @@ fn corrupt_markers_and_archives_fail_closed() {
 }
 
 #[test]
-fn replacement_after_rotation_still_retires_the_lane_not_the_archive() {
+fn replacement_after_rotation_keeps_the_archive_bound_to_its_original_director() {
     let (_dir, reg) = temp_registry();
     let root = director(&reg);
     let lead = child(&reg, &root, "lead");
-    let scope = TopicScope {
-        director_id: root.id.clone(),
-        lead_id: lead.id.clone(),
-    };
-    reg.create_topic(TopicCreateParams {
-        scope: scope.clone(),
-        title: "Retired lane".into(),
-    })
-    .unwrap();
     let p = params(&reg, &root);
     let proof = reg
         .rotate_conversation(&p, &root.session_ref, &session("new"))
         .unwrap();
-    assert_eq!(reg.project_topics(scope).unwrap().len(), 1);
     let replacement = director_record("replacement".into());
     assert_eq!(
         reg.replace_director(&root.id, &replacement, None, None)
@@ -975,19 +803,4 @@ fn replacement_after_rotation_still_retires_the_lane_not_the_archive() {
         }]
     );
     assert!(reg.archives(&replacement.id, None, 8).unwrap().is_empty());
-    assert_eq!(
-        reg.project_topics(TopicScope {
-            director_id: replacement.id,
-            lead_id: lead.id
-        })
-        .unwrap(),
-        []
-    );
-    assert!(
-        reg.with(
-            |c| c.query_row("SELECT NOT EXISTS(SELECT 1 FROM project_topics)", [], |r| r
-                .get::<_, bool>(0))
-        )
-        .unwrap()
-    );
 }

@@ -1,6 +1,6 @@
 # Demi's Pi bridge
 
-Demi loads this extension only in its own Pi processes. There is no separate extension installation or runtime npm install; Pi supplies the extension API and TypeBox. [Quiesce the old runtime](../docs/guide.md#upgrade-and-rollback) before switching versions: a surviving Pi process does not replace its extension when demid restarts. The [v0.1.9 publication witness](../docs/architecture.md#protocol-and-generated-contracts) requires a matching bridge and daemon even though the protocol remains at 9.
+Demi loads this extension only in its own Pi processes. There is no separate extension installation or runtime npm install; Pi supplies the extension API and TypeBox. [Quiesce the old runtime](../docs/guide.md#upgrade-and-rollback) before switching: Protocol 10 requires matching daemon, CLI/TUI and bridge. A surviving Pi process does not replace its bundled bridge when demid restarts. Protocol 9 clients and bridges are not compatible with Protocol 10.
 
 Demi's `/model` picker asks the live, target agent's RPC bridge for its resolved Pi model scope. The additive `bridge.modelScope` query and `bridge.modelScopeReply` are scoped to that connection; they do not change the protocol version or affect other bridge operations. A missing, outdated or unresponsive bridge makes the picker unavailable; it never falls back to the provider catalogue. A Pi process surviving a daemon upgrade still has its old extension until reloaded or relaunched. The `demi data models` CLI and `/thinking` picker keep their existing behavior.
 

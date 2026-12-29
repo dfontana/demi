@@ -14,7 +14,7 @@ use super::project_result::{ProjectOpening, read_only};
 use super::project_wait::{WAIT, single_text};
 
 pub(super) struct ProjectReply {
-    reply_source: Option<ReplySource>,
+    reply_source: Option<ProjectReplyContext>,
     opening: [u8; 32],
     system: Option<u64>,
     wait: Option<Wait>,
@@ -30,16 +30,8 @@ enum Phase {
     Open,
     Stream { timestamp: u64, text: Sha256 },
     Final(Reply),
-    Ended(String, ReplySource),
-    Settling(String, ReplySource),
-}
-
-pub(super) enum ReplySource {
-    Project(ProjectReplyContext),
-    Topic {
-        link: demi_protocol::topics::TopicLinkV2,
-        opening_id: String,
-    },
+    Ended(String, ProjectReplyContext),
+    Settling(String, ProjectReplyContext),
 }
 
 struct Reply {
@@ -57,16 +49,9 @@ pub(super) struct TerminalText {
 impl ProjectReply {
     pub(super) fn from_opening(opening: ProjectOpening, user: &Value, source_id: String) -> Self {
         Self {
-            reply_source: if let Some(link) = opening.topic {
-                Some(ReplySource::Topic {
-                    link,
-                    opening_id: source_id,
-                })
-            } else {
-                opening
-                    .provenance
-                    .map(|project| ReplySource::Project(ProjectReplyContext { project, source_id }))
-            },
+            reply_source: opening
+                .provenance
+                .map(|project| ProjectReplyContext { project, source_id }),
             opening: fingerprint(user),
             system: opening.system,
             wait: None,
@@ -89,7 +74,7 @@ impl ProjectReply {
         r: &Value,
         message_id: Option<&str>,
         wait_source: Option<&ProjectReplyContext>,
-    ) -> Option<(String, ReplySource)> {
+    ) -> Option<(String, ProjectReplyContext)> {
         let mut reply = slot.take()?;
         let message = &r["message"];
         reply.phase = match (reply.phase, r["type"].as_str()?) {
@@ -241,9 +226,9 @@ fn verify_manifest(
     opening: [u8; 32],
     system: Option<u64>,
     final_reply: &Reply,
-    source: Option<ReplySource>,
+    source: Option<ProjectReplyContext>,
     wait: Option<Wait>,
-) -> Option<ReplySource> {
+) -> Option<ProjectReplyContext> {
     if let Some(timestamp) = system {
         let (first, rest) = messages.split_first()?;
         if first["role"] != "system" || first["timestamp"].as_u64() != Some(timestamp) {
@@ -262,9 +247,7 @@ fn verify_manifest(
     }
     match (source, wait) {
         (Some(source), None) if reply_tool_turns(intermediate, None) => Some(source),
-        (None, Some(wait)) if reply_tool_turns(intermediate, Some(&wait)) => {
-            Some(ReplySource::Project(wait.context))
-        }
+        (None, Some(wait)) if reply_tool_turns(intermediate, Some(&wait)) => Some(wait.context),
         _ => None,
     }
 }

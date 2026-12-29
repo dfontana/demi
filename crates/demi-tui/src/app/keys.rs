@@ -1,4 +1,4 @@
-use super::desk::DraftScope;
+use super::drafts::DraftScope;
 use super::help::{LeaderAction, LeaderMenu, LeaderState, help_key_press};
 use super::host::HostAction;
 use super::message::Severity;
@@ -15,7 +15,7 @@ use crate::terminal::input_key;
 use crate::worker::{Work, spawn_listing};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
-use demi_protocol::agent::{Lifecycle, Role};
+use demi_protocol::agent::Role;
 use demi_protocol::control::{AgentCommand, AgentControl, CommandAction, ModelsResult};
 use demi_protocol::daemon::SendMode;
 use demi_protocol::ids::AgentId;
@@ -289,11 +289,6 @@ impl App {
         if self.try_open_context_help(key) {
             return;
         }
-        if !matches!(self.focus, Focus::Artifacts | Focus::Board | Focus::Inbox)
-            && (self.active_topic_key(key) || self.topic_read_only())
-        {
-            return;
-        }
         let focus = self.focus;
         if !matches!(focus, Focus::Board | Focus::Artifacts)
             && (self.route_cancel_input_wait(key)
@@ -531,7 +526,7 @@ impl App {
             return self.project_prompt_shortcuts();
         }
         if self.key_desk_is_open() {
-            return !self.key_desk_topic_entry_active();
+            return true;
         }
         match self.focus {
             Focus::Input => self.editor.accepts_global_shortcuts(),
@@ -601,10 +596,6 @@ impl App {
             if key.kind != KeyEventKind::Press {
                 return true;
             }
-            if self.topic_id().is_some() {
-                self.notice(Severity::Info, "Review the director’s queue in General");
-                return true;
-            }
             if let Some(id) = self.selected.clone()
                 && self.route_recover_held(&id)
             {
@@ -639,7 +630,6 @@ impl App {
         match self.focus {
             Focus::Board => None,
             Focus::Inbox => self.key_inbox_request().map(|r| &r.agent_id),
-            _ if self.topic_read_only() => None,
             _ => self.selected.as_ref(),
         }
     }
@@ -1018,7 +1008,6 @@ impl App {
             .is_some_and(|id| self.agents.iter().any(|row| &row.id == id))
             && !self.panels.active()
             && !self.key_desk_is_open()
-            && !self.topic_read_only()
     }
 
     pub(super) fn leader_action_visible(&self, action: LeaderAction) -> bool {
@@ -1063,29 +1052,6 @@ impl App {
                     A::Open(LeaderMenu::Agent) | A::Agent(super::help::AgentAction::Resume)
                 );
         }
-        // A read-only discussion can sit behind a different project's
-        // Overview. Route the visible page's commands to its own exact lead.
-        if self.topic_read_only()
-            && !(self.project_overview()
-                && (action == A::Open(LeaderMenu::Project)
-                    || LeaderMenu::Project
-                        .bindings()
-                        .iter()
-                        .any(|b| b.action == action)))
-        {
-            return matches!(
-                action,
-                A::Desk
-                    | A::Directors
-                    | A::Updates
-                    | A::Inbox
-                    | A::Issues
-                    | A::Quit
-                    | A::Open(LeaderMenu::Chat)
-                    | A::Notice
-                    | A::Latest
-            );
-        }
         if self
             .leader
             .as_ref()
@@ -1099,7 +1065,7 @@ impl App {
             return action == A::Artifacts;
         }
         match action {
-            A::ToggleActivity => self.topic_id().is_none() && !self.key_desk_is_open(),
+            A::ToggleActivity => !self.key_desk_is_open(),
             A::StartProject => self.can_start_project_from_general(),
             A::ToggleHandler => self.project_direct_scope().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
@@ -1149,7 +1115,7 @@ impl App {
                 .project_direct_scope()
                 .is_some_and(|s| current && self.toggle_supported(s.before.handler)),
             A::RenameOverview => self.overview_rename_target().is_some(),
-            A::Desk | A::Updates | A::LookAtLead | A::NewTopic | A::CheckHandler | A::Workspace => {
+            A::Desk | A::Updates | A::LookAtLead | A::CheckHandler | A::Workspace => {
                 self.key_integrated_action_available(action)
             }
             A::Artifacts | A::Review => self.key_project_reader_available(action),
@@ -1181,13 +1147,11 @@ impl App {
             A::StartProject => self.open_project_prompt(),
             A::Quit => self.request_quit(),
             A::Latest => {
-                if !self.jump_topic_to_latest() {
-                    self.project_layout_only();
-                    self.transcript.view.align_heading = false;
-                    self.transcript.view.focused = None;
-                    self.transcript.view.scroll = self.transcript.previous_max;
-                    self.dirty = true;
-                }
+                self.project_layout_only();
+                self.transcript.view.align_heading = false;
+                self.transcript.view.focused = None;
+                self.transcript.view.scroll = self.transcript.previous_max;
+                self.dirty = true;
             }
             A::Model | A::Thinking if self.project_prompt_page() => {
                 let kind = if action == A::Model {
@@ -1208,13 +1172,7 @@ impl App {
             A::Agent(super::help::AgentAction::Delete) => self.open_remove(),
             A::Agent(_) | A::Tree(_) => unreachable!("handled by the session plan"),
             A::RenameOverview => self.open_overview_rename(),
-            A::Desk
-            | A::Updates
-            | A::Identity
-            | A::LookAtLead
-            | A::NewTopic
-            | A::CheckHandler
-            | A::Workspace => {
+            A::Desk | A::Updates | A::Identity | A::LookAtLead | A::CheckHandler | A::Workspace => {
                 self.key_integrated_action(action);
             }
             A::Open(_) | A::Notice | A::Stash | A::ToggleHandler => {
@@ -1290,8 +1248,7 @@ impl App {
                 visit,
             });
         }
-        if self.topic_read_only()
-            || !self.has_addressed_chat()
+        if !self.has_addressed_chat()
             || !self.key_chat_controls_visible()
             || self.editor_agent != self.selected
         {
@@ -1680,7 +1637,6 @@ impl App {
         if submission.command_scope.is_some() && !self.command_draft_current(&submission) {
             return;
         }
-        let topic = matches!(submission.command_scope, Some(DraftScope::Topic(..)));
         let input = classify_input(&submission.text);
         if matches!(input, ComposerText::Slash("new", _)) {
             // Reserved even with files. Only the local General confirmation
@@ -1688,10 +1644,10 @@ impl App {
             self.open_fresh_review(&submission);
             return;
         }
-        if !topic && self.block_attachment_check(&submission.id) {
+        if self.block_attachment_check(&submission.id) {
             return;
         }
-        if !topic && self.has_attachment_refs(&submission.id) {
+        if self.has_attachment_refs(&submission.id) {
             if let Err(reason) = self.prepare_attachment_send(&mut submission) {
                 self.send_failure_notice(&submission.id, Severity::Warning, reason);
                 return;
@@ -1730,14 +1686,12 @@ impl App {
                 // Native controls remain available under either handler.
                 // If this turns out to be an ordinary prompt, however, a
                 // pending catalog read cannot make a blocked Send valid.
-                if !topic {
-                    match self.direct_send_admission(&submission.id) {
-                        Ok(fence) => {
-                            submission.authority = fence;
-                            submission.authority_checked = true;
-                        }
-                        Err(reason) => submission.command_send_block = Some(reason),
+                match self.direct_send_admission(&submission.id) {
+                    Ok(fence) => {
+                        submission.authority = fence;
+                        submission.authority_checked = true;
                     }
+                    Err(reason) => submission.command_send_block = Some(reason),
                 }
                 self.popup.deferred_slash = Some(submission);
                 self.dirty = true;
@@ -1747,36 +1701,13 @@ impl App {
             if let Some(command) = command.filter(|command| command.action != CommandAction::Prompt)
             {
                 let args = arguments.to_owned();
-                if topic && !self.topic_command_writer_live(&submission.id) {
-                    return;
-                }
-                if !topic && command.action != CommandAction::NativePanel {
+                if command.action != CommandAction::NativePanel {
                     self.remember_input(&submission);
                 }
                 self.run_slash_command(submission, command, &args);
                 return;
             }
-            if topic {
-                let message = if name.contains('/')
-                    && !name.starts_with("skill:")
-                    && self.catalog_command(&submission.id, name).is_none()
-                {
-                    "A leading slash is not topic text · use @path or put the path in a sentence; draft kept".into()
-                } else {
-                    format!(
-                        "/{} cannot be attributed to this topic on {} · draft kept; nothing sent",
-                        super::board::safe_inline(name),
-                        self.agent_name(&submission.id)
-                    )
-                };
-                self.notice(Severity::Warning, message);
-                return;
-            }
             submission.catalogued_prompt = self.catalog_command(&submission.id, name).is_some();
-        }
-        if topic {
-            self.submit_topic_text(submission);
-            return;
         }
         if self.block_unconfirmed_submission(&submission) {
             return;
@@ -1807,25 +1738,6 @@ impl App {
             }
         }
         self.history_pos = None;
-    }
-
-    fn topic_command_writer_live(&mut self, id: &AgentId) -> bool {
-        if self
-            .agents
-            .iter()
-            .any(|row| &row.id == id && row.lifecycle == Lifecycle::Running)
-        {
-            true
-        } else {
-            self.notice(
-                Severity::Warning,
-                format!(
-                    "{} has no live writer · command not attempted; draft kept",
-                    self.agent_name(id)
-                ),
-            );
-            false
-        }
     }
 
     fn run_slash_command(
@@ -1989,9 +1901,6 @@ impl App {
     /// Focus the input ready to type, as `i` promises: an input left in
     /// Normal or Select mode is put back in Insert, as Helix's `i` would.
     pub(super) fn focus_input(&mut self) {
-        if self.topic_read_only() {
-            return;
-        }
         self.focus = Focus::Input;
         if !self.editor.is_inserting() {
             self.editor.handle_key(KeyEvent::new(
@@ -2260,9 +2169,7 @@ impl App {
                 .catalog_command(id, &name)
                 .is_some_and(|c| c.action == CommandAction::NativePanel)
         {
-            if !matches!(scope, DraftScope::Topic(..)) || self.topic_command_writer_live(id) {
-                self.begin_panel(id.clone(), &name, "");
-            }
+            self.begin_panel(id.clone(), &name, "");
             return false;
         }
         let completed = format!("/{name}");

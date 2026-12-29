@@ -1,6 +1,6 @@
 {
   "title": "General · /new typed",
-  "caption": "Type /new with no arguments in the owner’s General composer and press Enter to review. Do not use it in a topic or worker chat; New project is a different action.",
+  "caption": "Type /new with no arguments in the owner’s General composer and press Enter to review. It rotates only that director’s General session; New project is a different action.",
   "note": "Typing does not reset anything. Let active work, compaction, queued input, requests and handoffs settle before asking for a fresh conversation.",
   "actions": [
     [

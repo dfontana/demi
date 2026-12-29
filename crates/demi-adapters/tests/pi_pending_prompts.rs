@@ -783,3 +783,46 @@ fn explicit_legacy_and_native_rows_keep_their_owner_fallback() {
     assert_eq!(accepted(&out), [("d1", false)]);
     assert_eq!(cleared_owner(&out), ["legacy", "native"]);
 }
+
+#[test]
+fn clear_never_restores_legacy_topic_text_into_ordinary_chats() {
+    // Markers are negative evidence even if malformed (including null).
+    for key in ["topicOrigin", "topicOriginV2"] {
+        for (lane, origin) in [(None, Origin::Human), (Some("steer"), Origin::Agent)] {
+            let mut c = codec();
+            send(
+                &mut c,
+                "ordinary",
+                "followUp",
+                "ordinary draft",
+                Some(Origin::Human),
+            );
+            snapshot(&mut c, &[], &["ordinary draft"]);
+            receipt(&mut c, "ordinary", "queued");
+
+            let mut scoped = json!({"type":"prompt","id":"old","message":"scoped draft","_meta":{"demi":{"origin":origin}}});
+            scoped["_meta"]["demi"][key] = Value::Null;
+            if let Some(lane) = lane {
+                scoped["streamingBehavior"] = json!(lane);
+            }
+            input(&mut c, scoped);
+            // A transformed idle-only row cannot be attributed. A (malformed)
+            // legacy prompt with a lane can match a row, but is never restored.
+            let text = if lane.is_none() {
+                "rewritten draft"
+            } else {
+                "scoped draft"
+            };
+            snapshot(&mut c, &[text], &["ordinary draft"]);
+            receipt(&mut c, "old", "queued");
+            clearing(&mut c, "clear");
+            snapshot(&mut c, &[], &[]);
+            let out = clear(&mut c, "clear", true, &[text], &["ordinary draft"]);
+            assert!(
+                matches!(out.last(), Some(Output::QueueCleared { owner, others, warning, .. })
+                if owner == &["ordinary draft"] && others.is_empty() && warning.is_some() == lane.is_none()),
+                "{key}: {out:?}"
+            );
+        }
+    }
+}

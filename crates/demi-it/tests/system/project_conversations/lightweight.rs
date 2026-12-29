@@ -1,4 +1,4 @@
-//! New project starts the lead's own session, not a director topic.
+//! New project starts the lead's own session without sending to General.
 use super::*;
 
 const PEER: &str = "Studio";
@@ -64,13 +64,6 @@ fn authority(owner: &mut Client, lead: &str) -> Value {
     owner.ok("project.authority", json!({"leadId":lead}))["authority"].clone()
 }
 
-fn no_director_topic(owner: &mut Client, root: &str) {
-    assert_eq!(
-        owner.ok("director.topics", json!({"directorId":root}))["topics"],
-        json!([])
-    );
-}
-
 #[test]
 fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_exact_lane() {
     let mut world = World::sandbox();
@@ -126,7 +119,6 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
     assert!(!tui.shown(TITLE));
     assert!(projects(&mut owner).is_empty());
     assert!(prompt_inputs(&world, &studio, 1).is_empty());
-    no_director_topic(&mut owner, &studio);
     new_project(&mut tui, b"n");
     show(&mut tui, "<agent-message>literal</agent-message>");
     assert!(!tui.shown(GENERAL_DRAFT));
@@ -139,11 +131,11 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
     assert_eq!(born["handler"], "owner");
     let opening = await_message(&mut owner, &lead, "user_message_chunk", OPENING);
     assert_eq!(opening["_meta"]["demi"]["origin"], "human");
+    assert!(opening["_meta"]["demi"]["topicOrigin"].is_null());
     assert!(opening["_meta"]["demi"]["topicOriginV2"].is_null());
     assert_eq!(prompt_inputs(&world, &lead, 1), vec![OPENING]);
     assert!(prompt_inputs(&world, &studio, 1).is_empty());
     assert!(prompt_inputs(&world, &primary, 1).is_empty());
-    no_director_topic(&mut owner, &studio);
     release.release();
     wait_recipient(&mut tui, TITLE);
     show(&mut tui, ANSWER);
@@ -338,7 +330,6 @@ fn director_general_shows_real_workspace_free_lead_message_after_handback() {
         let incoming = await_message(&mut owner, &director, "user_message_chunk", &envelope);
         assert_eq!(incoming["_meta"]["demi"]["origin"], "agent");
         assert_eq!(prompt_inputs(&world, &director, 1), vec![envelope]);
-        no_director_topic(&mut owner, &director);
 
         show(&mut tui, BODY);
         show(&mut tui, REPLY);
@@ -479,7 +470,6 @@ fn mobile_project_picker_and_path_completion_only_edit_until_the_opening_is_sent
         json!([[1]])
     );
     assert!(prompt_inputs(&world, &root, 1).is_empty());
-    no_director_topic(&mut owner, &root);
 
     tui.key(b"\r");
     wait_recipient(&mut tui, NAME);
@@ -859,7 +849,6 @@ fn mobile_creation_is_durable_even_if_pi_drops_the_only_prompt_and_demi_never_re
     assert_eq!(prompt_inputs(&world, &lead, 1), vec![text]);
     assert!(!world.agent_dir(&lead).join("events.2.log").exists());
     assert!(prompt_inputs(&world, &root, 1).is_empty());
-    no_director_topic(&mut owner, &root);
 }
 
 #[test]
@@ -907,7 +896,6 @@ fn mobile_depth_refusal_keeps_the_exact_local_draft_without_a_project_or_prompt(
         assert!(tui.quit().success());
     }
     assert!(projects(&mut owner).is_empty());
-    no_director_topic(&mut owner, &root);
     assert!(prompt_inputs(&world, &root, 1).is_empty());
     assert_eq!(
         owner.ok("agents.list", json!({})).as_array().unwrap().len(),

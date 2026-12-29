@@ -672,7 +672,6 @@ fn two_busy_steers_with_native_order_prove_only_the_fresh_project_report() {
         origin(&mut c, "settled", 1);
         let outputs = out(&mut c, json!({"type":"agent_settled","aborted":false}));
         assert!(!outputs.iter().any(|r| match r {
-            Decoded::TopicReply(_) => true,
             Decoded::Event(AgentEvent::Update(SessionUpdate::AgentMessageChunk(chunk))) => {
                 DemiMeta::read(chunk.meta.as_ref())
                     .project_reply_to

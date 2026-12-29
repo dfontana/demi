@@ -221,7 +221,6 @@ order = [
     "Reading",
     "Desk",
     "Projects",
-    "Topics",
     "Direct",
     "Inbox",
     "Names",
@@ -247,7 +246,6 @@ grouptitles = {
     "Issues": "Issue triage",
     "Desk": "Project desk",
     "Projects": "Owner-led project leads",
-    "Topics": "Historical director discussion · read-only",
     "Historical": "Historical Project Desk · v0.1.1 · read only",
     "Chat": "General & usage",
     "Activity": "Working chat",
@@ -397,8 +395,6 @@ def scene_kind(k):
         return WORKING_ILLUSTRATION
     if scene["g"] == "Today":
         return "Historical PTY capture"
-    if scene["g"] == "Topics":
-        return "Historical illustration · read only"
     if scene.get("design_only"):
         return "Design only"
     return CURRENT_ILLUSTRATION
@@ -508,10 +504,6 @@ def begin(k):
             "permission": "Permission",
             "review": "Review stack",
             "project": "Atlas",
-            "newtopic": "New topic",
-            "directordesk": "Empty Desk",
-            "directorfirst": "First message",
-            "thread": "Atlas topic",
             "general": "General",
             "endpi": "Writer returned",
             "treecheck": "Interrupt tree?",
@@ -542,7 +534,7 @@ def begin(k):
         )
         for dest, t, cats in [
             ("general", "General", ["Chat"]),
-            ("desk", "Desk", ["Desk", "Projects", "Topics", "Direct", "Names"]),
+            ("desk", "Desk", ["Desk", "Projects", "Direct", "Names"]),
             (
                 "xbusy",
                 "Activity",
@@ -579,7 +571,7 @@ def render(k):
     g = m["g"]
     source = offline_sources.get(k, k)
     kind = scene_kind(k)
-    pair = None if g == "Topics" else m.get("pair")
+    pair = m.get("pair")
     items = m["actions"]
     tr = g == "Issues" and (
         any(i[0] == "d" for i in items)
@@ -757,7 +749,7 @@ def listing():
                 ("startunconfirmed", "Unconfirmed start → exact status check"),
                 ("implementation", "Project Overview → exact implementation worker"),
                 ("freshdraft", "General /new → review → fresh conversation"),
-                ("project", "Project Overview → discussion and commands"),
+                ("project", "Project Overview → lead & workers"),
                 ("workers", "Desk → reveal and open a descendant chat"),
                 ("updates", "Review one completed report per project"),
                 ("xbusy", "Who is working?"),
@@ -796,13 +788,6 @@ def listing():
             [
                 ("xhidden", "Set aside project · v0.1.1 only"),
                 ("xshelf", "Set aside list · v0.1.1 only"),
-            ],
-        ),
-        (
-            "05 / Historical director-discussion illustrations · read only",
-            [
-                ("directorzero", "Old director-topic creation, rename & link"),
-                ("directorhistory", "Historical director-topic evidence"),
             ],
         ),
     ]
@@ -851,7 +836,7 @@ def listing():
                                 (
                                     "Current working tree · unreleased · " if meta[k].get("working_tree")
                                     else "Historical · v0.1.1 · " if g == "Historical"
-                                    else "Historical · " if g in ("Topics", "Today")
+                                    else "Historical · " if g == "Today"
                                     else "Design only · " if meta[k].get("design_only")
                                     else ""
                                 ) + title(k),
@@ -883,12 +868,12 @@ def keyref():
     out += rule(
         "The big changes",
         "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>Space q</b> quits a clean TUI immediately; only a nonempty unsent local draft or the exact TUI-local ID needed to inspect an unsettled handoff/operation opens <b>Quit Demi?</b>. An empty New project composer, other active agents, or an attached Pi alone do not; <b>q quit TUI</b> accepts the warning. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
-        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. From General, choose General in the <b>Space p</b> target chooser and press Enter; <b>Space p · General</b> shows only <b>a Artifacts</b> for that director across <b>/new</b>. From a project/topic/Overview or exact worker chat, <b>Space p a</b> keeps that selected project or worker subtree. <b>Enter</b> asks the TUI host to open the link (the remote host over SSH). <b>y</b> copies the link to the latest edition; <b>Ctrl+r</b> refreshes only that scope, and <b>u</b> opens an edition-pinned Unpublish review. Stale scope never falls back or retries; changed or missing unpublish targets report <b>No unpublish: changed or gone</b>. <b>Space a</b> opens Agent: <b>a</b> attaches/rejoins, <b>r</b> resumes, <b>p</b> parks, <b>w</b> wakes and <b>c</b> compacts immediately when eligible. Resume shows <b>r resume</b> only when it may release held input. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> likewise acts immediately on eligible members of the addressed registered branch; only a Resume that may release held input needs an explicit review. Set aside and Set aside list are retired, not aliases. No shifted twins.",
+        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. From General, choose General in the <b>Space p</b> target chooser and press Enter; <b>Space p · General</b> shows only <b>a Artifacts</b> for that director across <b>/new</b>. From a project Overview or exact worker chat, <b>Space p a</b> keeps that selected project or worker subtree. <b>Enter</b> asks the TUI host to open the link (the remote host over SSH). <b>y</b> copies the link to the latest edition; <b>Ctrl+r</b> refreshes only that scope, and <b>u</b> opens an edition-pinned Unpublish review. Stale scope never falls back or retries; changed or missing unpublish targets report <b>No unpublish: changed or gone</b>. <b>Space a</b> opens Agent: <b>a</b> attaches/rejoins, <b>r</b> resumes, <b>p</b> parks, <b>w</b> wakes and <b>c</b> compacts immediately when eligible. Resume shows <b>r resume</b> only when it may release held input. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> likewise acts immediately on eligible members of the addressed registered branch; only a Resume that may release held input needs an explicit review. Set aside and Set aside list are retired, not aliases. No shifted twins.",
         "These are current bindings, not aliases for the retired keys. Direct means immediate <em>in the owning context</em>, not a key that overrides every dialog.",
     )
     out += rule(
         "Stash and restore without a panel",
-        "In Normal, <b>Space c s</b> works on the exact chat or writable discussion immediately, like <b>Alt+Shift+S</b> or <b>Alt+Ctrl+S</b> in the composer. Restore only into an empty editor; if both hold text, both stay. Pending and uncertain sends are left alone. New project stashes its launch and repository choices with its own draft. Drafts and stashes are TUI-local; opening another chat never redirects them.",
+        "In Normal, <b>Space c s</b> works on the exact chat immediately, like <b>Alt+Shift+S</b> or <b>Alt+Ctrl+S</b> in the composer. Restore only into an empty editor; if both hold text, both stay. Pending and uncertain sends are left alone. New project stashes its launch and repository choices with its own draft. Drafts and stashes are TUI-local; opening another chat never redirects them.",
     )
     out += rule(
         "Routine chords act immediately; keep only real consequence reviews",
@@ -967,12 +952,10 @@ def keyref():
             ],
         ),
         (
-            "Project Overview & discussions",
+            "Project Overview & workers",
             [
                 ("Enter", "From Desk project row: open Overview", "project"),
                 ("Enter", "Open the selected row in Overview", "implementation"),
-                ("Space p n", "Discuss with this project's director", "newtopic"),
-                ("Space p r", "Rename the selected writable discussion", "renamediscussion"),
                 ("Space p r", "Rename an eligible owner-led project", "renameproject"),
                 ("Space p c", "Check handler or exact transfer receipt", "check"),
                 ("Space p w", "Read the exact lead's cwd", "leadworkspace"),
@@ -1041,7 +1024,7 @@ def keyref():
         "The frontmost dialog or panel goes first. In Insert, Select, an unfinished editor command or a text answer, Space is local. In a picker, Tab completes. In the issue reader, Tab traverses reminders. In a panel, Space applies only the offered toggle on the visible row; Enter in its filter just enters the list. A cancellable job can offer c. No leader competes for these keystrokes.",
         "Space starts at a fresh Normal boundary: on the transcript, in a focused Normal composer for supported commands such as Space v, or from a non-editing list with no local Space action. While open, show the prefix, scope and available next keys. No timeout during reading. Backspace goes up one level, Esc cancels the whole prefix, and an unknown key stays in the menu. Abort on target drift.",
         "Local n opens director creation from Directors and a New project draft from the top-level Desk. In the Desk, ←/→ folds or expands the registered branch; Enter opens the selected row, and a project row opens Overview. Overview shows the project and handler without a second toolbar: ? lists row navigation; Space p lists scoped commands. Enter on the exact worker row opens that worker's chat. In this example, Mira is an eligible direct isolated creator, so Space p w/e in her exact chat targets her. A nested or shared worker may leave Workspace targeted at the project lead; External review is gated by the exact original creator's managed workspace. Highlighting alone does not retarget a command.",
-        "The Project menu is shared across project contexts. Space p n opens a project-origin discussion for an owner-led project regardless of workspace placement. In Overview, Space p r renames the selected writable discussion or, when no discussion is selected and the lead is eligible, the project name. Existing director-origin discussions remain read-only. Space p h toggles handling; only Take over with an actual open request shows a review. Space p c reads current handling and evidence for a retained transfer; it never repeats an operation.",
+        "The Project menu is shared across project contexts. Space p r renames only an eligible owner-led project. Space p h toggles handling; only Take over with an actual open request shows a review. Space p c reads current handling and evidence for a retained transfer; it never repeats an operation.",
         "Space p w on the exact owner-led lead or its Overview reads that lead's private cwd, which may say No managed workspace; a bound repository source is separate. In this example, Mira is an eligible direct isolated creator, so Workspace/External review from her exact chat targets Mira. A nested or shared worker can fall back to the project lead for Workspace; External review remains gated by the exact original creator and its own managed workspace. This is not a blanket requirement that all workers use isolated placement.",
         "In Inbox, ↑↓ selects, PgUp/PgDn scroll the question, [ and ] change non-text requests, and Alt+←/→ works across forms. Ordinary booleans may keep y/n; permissions require a visible deliberate choice. Ctrl+x declines. Esc backs out one layer; a provider-defined custom answer that declines on Esc must say so. Leave Inbox before using Project commands.",
         "A blank chat send reports <b>Message is empty</b>; a blank New project prompt does nothing. Separately, assistant Markdown that renders no content adds no heading, spacer, selectable text or hit target to chat in Quiet or All. A streaming reply becomes visible once it has renderable content.",
@@ -1172,7 +1155,7 @@ def design():
     )
     out += rule(
         "04 · Three intentions",
-        "<b>Look</b> changes no authority. <b>Answer once</b> closes one canonical request, with Demi still coordinating. <b>Take over</b> moves one named lead branch to you; <b>Hand back</b> returns handling without a note, decision disclosure or director turn. Other projects continue. A topic with Demi is not a separate model context.",
+        "<b>Look</b> changes no authority. <b>Answer once</b> closes one canonical request, with Demi still coordinating. <b>Take over</b> moves one named lead branch to you; <b>Hand back</b> returns handling without a note, decision disclosure or director turn. Other projects continue. Handling does not change which chat owns the draft or writer.",
         "Hand back lets admitted work finish. Private replies and open decisions stay with you, but future shared work reuses the conversation. Inbox Answer Once remains separate from authority transfer. Switching chats, setting a project aside, closing the terminal or borrowing Pi never substitutes for the explicit Space p h toggle. "
         + a("watch", "Inspect →")
         + " · "
@@ -1190,17 +1173,15 @@ def design():
         + a("reportraw", "See the All/raw outcome line →"),
     )
     out += rule(
-        "06 · New projects, project discussions & history",
+        "06 · New projects, Overview & history",
         "From General, <b>Space n</b> opens a local unsent New project composer; <b>n</b> at the top of <b>Space w</b> opens the same draft. Opening saves nothing. Only the first explicit Enter submits the original prompt and creates an owner-held project lead under the exact director, without a director turn or JJ workspace. The lead is an ordinary worker-role project coordinator with its own private cwd and ordinary project lead tools. A creation receipt proves the lead exists, not that the initial prompt was delivered. An uncertain start can be checked only with the same exact opaque operation ID while its originating TUI still holds it; that read never resubmits. The local First prompt copy is read-only. No automatic rerun or conversion occurs. For held-input recovery, use Alt+Up when the exact project chat offers `Alt+↑ recover`; it returns text to that lead's draft without starting a writer or sending. After a lost response, **Check held recovery** reads only the original receipt: present returns text to the same draft; missing remains unknown. It never re-arms. **Recovered input** is latest committed returned text, read-only after TUI restart and not proof about a specific unresolved operation. No typed-ID flow exists.",
-        "Every project, including an owner-led workspace-free lead, can retain project-origin discussions through <b>Space p n</b> in Overview or the exact project chat. Historical director-origin rows stay read only; the retired create, rename and link illustrations are preserved without active controls. The Project menu's <b>r</b> action follows the selected writable discussion, otherwise it can rename an eligible owner-led project. <b>Space p w</b> from the exact lead chat or Overview shows that lead's own cwd. In this example, open exact direct isolated creator Mira's chat before using Workspace or External review for her workspace; nested or shared workers may leave Workspace targeted at the project lead, and review remains limited to the exact original workspace creator. A highlighted row alone never retargets a command. New writers use ordinary <b>dispatch</b> for isolated work; an already-running legacy bridge may retain <code>request_workspace</code> until relaunched. "
-        + a("newproject", "Open New project →")
-        + " · "
-        + a("directorzero", "Historical director-topic illustrations →"),
+        "The Overview shows the exact project lead chat and its direct workers; deeper descendants remain in the Desk tree. The selected worker row opens that worker, and its highlight never retargets a command. There is no extra discussion row or empty placeholder. <b>Space p r</b> renames only an eligible owner-led project. <b>Space p w</b> from the exact lead chat or Overview shows that lead's own cwd. In this example, open exact direct isolated creator Mira's chat before using Workspace or External review for her workspace; nested or shared workers may leave Workspace targeted at the project lead, and review remains limited to the exact original workspace creator. New writers use ordinary <b>dispatch</b> for isolated work. Only a pre-Protocol 10 bridge may expose legacy <code>request_workspace</code>; it cannot connect to a Protocol 10 daemon. "
+        + a("newproject", "Open New project →"),
         "Repository binding belongs to the unsent draft. <b>/repo</b>, the Repository row or <b>Space c r</b> in Normal opens its local source choice, not a message to Pi. The exact external checkout and owning JJ store are verified on creation and fenced during placement. A bound source is neither the lead's cwd nor a managed workspace, trust grant, or authorization to implement. For an isolated dispatch, use that exact source (or an eligible verified managed source) and a scoped brief; shared placement is not a substitute and a failed check never falls back to another checkout. " + a("repofield", "Try the draft-local source field →"),
     )
     out += rule(
         "07 · Publications follow their creator",
-        "The selected project or chat limits the list. From General, choose the exact General target and press Enter; <b>Space p · General</b> has only <b>a Artifacts</b> and shows that director across /new. Project/topic/Overview uses the selected project; an exact worker chat uses its worker subtree. The agent that actually published an artifact owns it and receives its feedback. A director can publish from General even when a worker prepared the staging files; a project list may not show that publication. Deleting the worker does not remove a director-owned artifact. <b>Enter</b> asks the machine running the TUI to open the review, even over SSH. It does not confirm that a browser loaded the page. <b>y</b> copies the receipt’s link to its latest edition, <b>Ctrl+r</b> refreshes only the scope, and <b>u</b> opens edition-pinned Unpublish; confirm with Enter or a deliberate click on the painted action, or Esc to cancel. Unpublish revokes link access and deletes saved feedback, but already-sent input remains sent. If the target changed or disappeared, show <b>No unpublish: changed or gone</b> and do not substitute another artifact. Use <b>Review artifacts</b> in the owner guide for exact-creator lookup and removal. " + a("artifacts", "Read the artifact example →"),
+        "The selected project or chat limits the list. From General, choose the exact General target and press Enter; <b>Space p · General</b> has only <b>a Artifacts</b> and shows that director across /new. A project Overview uses the selected project; an exact worker chat uses its worker subtree. The agent that actually published an artifact owns it and receives its feedback. A director can publish from General even when a worker prepared the staging files; a project list may not show that publication. Deleting the worker does not remove a director-owned artifact. <b>Enter</b> asks the machine running the TUI to open the review, even over SSH. It does not confirm that a browser loaded the page. <b>y</b> copies the receipt’s link to its latest edition, <b>Ctrl+r</b> refreshes only the scope, and <b>u</b> opens edition-pinned Unpublish; confirm with Enter or a deliberate click on the painted action, or Esc to cancel. Unpublish revokes link access and deletes saved feedback, but already-sent input remains sent. If the target changed or disappeared, show <b>No unpublish: changed or gone</b> and do not substitute another artifact. Use <b>Review artifacts</b> in the owner guide for exact-creator lookup and removal. " + a("artifacts", "Read the artifact example →"),
     )
     out += rule(
         "08 · Five reference grids",
@@ -1234,7 +1215,7 @@ def plan():
     )
     out += rule(
         "3 · Desk & attention",
-        "Keep General a conversation, not a feed. Use stable topic identity for history and drafts; title and project association are labels, not routing keys. Check the exact director and verified project when linking. Preserve independent states for progress, message folds, tool expansion and request answers. Topics do not create harness sessions.",
+        "Keep General a conversation, not a feed. Use the exact chat and agent identity for drafts and actions; never infer routing or project provenance from titles or similar transcript text. Preserve independent states for progress, message folds, tool expansion and request answers. Legacy discussion metadata is passive source evidence, not active navigation.",
         "Use separate UI slots for active input, stash, known queue, held messages and unconfirmed operations. The Desk filter cannot pause or hide owner obligations. No replay on client restart.",
         "Test acknowledgment against the exact displayed report ID and visible detail: advance only after confirmation, preserve the frozen Turn N when newer reports arrive, and leave decisions, transcript reads and delivery receipts unchanged. Loading, unavailable, stale or already-covered detail does not ack; Lead navigates without acknowledgment unless the exact visible detail is eligible. There is no bulk acknowledgment.",
     )
@@ -1251,8 +1232,8 @@ def plan():
     out += rule(
         "Evidence & limits",
         "Current examples are terminal-cell illustrations, not new release captures. Today preserves older Demi PTY captures with offline scripted Pi. The animated PNG is a local illustration of Echo; older captures remain static. No provider, credential, clipboard or destructive action is exercised here.",
-        "Repository references: docs/guide.md (#find-an-action, #starting-fresh-in-general, #owner-led-projects, #project-discussions, #check-before-retrying, #native-extension-panels); docs/architecture.md (#architecture-boundary, #writer-and-session-lifecycle, #settlement-and-delivery, #project-discussions-and-cutoffs, #panel-producer-contract). Read these in the checkout; the static bundle is self-contained.",
-        "Code and test anchors: crates/demi-tui/src/app/{keys,help,message,fresh,desk}.rs, app/desk/{project_start,project_tests,compact_tests,topics}.rs, crates/demi-daemon/src/daemon/project_create.rs and crates/demi-it/tests/system/{fresh,project_conversations}.rs. These illustrations do not replace PTY and real-device testing.",
+        "Repository references: docs/guide.md (#find-an-action, #starting-fresh-in-general, #owner-led-projects, #check-before-retrying, #native-extension-panels, #upgrade-and-rollback); docs/architecture.md (#architecture-boundary, #writer-and-session-lifecycle, #settlement-and-delivery, #legacy-discussion-metadata, #panel-producer-contract). Read these in the checkout; the static bundle is self-contained.",
+        "Code and test anchors: crates/demi-tui/src/app/{keys,help,message,fresh,desk}.rs, app/desk/{project_start,project_tests,compact_tests}.rs, crates/demi-daemon/src/daemon/project_create.rs and crates/demi-it/tests/system/fresh.rs. These illustrations do not replace PTY and real-device testing.",
     )
     return out
 

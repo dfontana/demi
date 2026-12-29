@@ -5,12 +5,11 @@ use crate::model::{ItemBody, ItemId, Tool, ToolOut};
 use crate::selection::{CopyRow, Row};
 use crate::theme;
 use crate::wrap::{wrap_rows, wrap_rows_indent};
-use demi_protocol::chat::{ChatBlockKey, ChatBlockKind, ChatTopicLinkV2};
+use demi_protocol::chat::{ChatBlockKey, ChatBlockKind, HistoricalTopicBlock};
 use demi_protocol::ids::AgentId;
 use demi_protocol::meta::{
     CoordinationNotice, CoordinationNoticeKind, ProjectReplyContext, ProjectResultProvenance,
 };
-use demi_protocol::topics::TopicLinkV2;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
@@ -58,7 +57,6 @@ pub(crate) struct Scope {
 /// A presentation-only control. Opening it does not change any receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GeneralLink {
-    Topic(TopicLinkV2),
     Lead { director: AgentId, lead: AgentId },
 }
 
@@ -143,12 +141,13 @@ pub(crate) enum Projection {
         lead: String,
         kind: CoordinationNoticeKind,
     },
-    /// A verified topic reply whose earlier opening already provides the same route.
-    LinkedReply,
+    /// An exact historical Topic block, omitted only in Quiet General.
+    OmitHistoricalTopic,
 }
 
-struct TopicRows {
-    link: TopicLinkV2,
+struct HistoricalTopicRows {
+    director: AgentId,
+    lead: Option<AgentId>,
     opening: Option<ItemId>,
     reply: Option<ItemId>,
     ambiguous: bool,
@@ -159,13 +158,13 @@ pub(crate) struct SourceIndex {
     duplicate_keys: HashSet<ItemId>,
     // Reply context carries an untyped source ID. Either source domain can conflict.
     by_id: HashMap<String, Option<ItemId>>,
-    topic_operations: HashMap<String, TopicRows>,
+    topic_operations: HashMap<String, HistoricalTopicRows>,
 }
 
 impl SourceIndex {
     pub fn new(
         activities: &HashMap<ItemId, Activity>,
-        topic_links: &HashMap<ChatBlockKey, ChatTopicLinkV2>,
+        historical_topic_blocks: &HashMap<ChatBlockKey, HistoricalTopicBlock>,
     ) -> Self {
         let mut index = Self::default();
         let mut first = HashMap::new();
@@ -184,15 +183,15 @@ impl SourceIndex {
                 index.duplicate_keys.extend([other, id]);
             }
             if activity.topic_key().is_some()
-                && let Some(claim) = topic_links.get(key)
+                && let Some(claim) = historical_topic_blocks.get(key)
                 && claim.key == *key
             {
-                let link = &claim.link;
                 let rows = index
                     .topic_operations
-                    .entry(link.operation_id.clone())
-                    .or_insert_with(|| TopicRows {
-                        link: link.clone(),
+                    .entry(claim.operation_id.clone())
+                    .or_insert_with(|| HistoricalTopicRows {
+                        director: claim.director_id.clone(),
+                        lead: claim.lead_id.clone(),
                         opening: None,
                         reply: None,
                         ambiguous: false,
@@ -202,32 +201,31 @@ impl SourceIndex {
                 } else {
                     &mut rows.reply
                 };
-                rows.ambiguous |= slot.replace(id).is_some() || rows.link != *link;
+                rows.ambiguous |= slot.replace(id).is_some()
+                    || rows.director != claim.director_id
+                    || rows.lead != claim.lead_id;
             }
         }
         index
     }
 
-    fn topic(&self, scope: &Scope, id: ItemId, link: &TopicLinkV2) -> Option<bool> {
-        let rows = self.topic_operations.get(&link.operation_id)?;
-        if rows.ambiguous
-            || rows.opening.zip(rows.reply).is_some_and(|(a, b)| a >= b)
-            || [rows.opening, rows.reply]
-                .into_iter()
-                .flatten()
-                .any(|row| self.duplicate_keys.contains(&row))
-            || link.scope.director_id != scope.root
-            // A project origin still needs a live direct lead. A director origin
-            // belongs to the verified director alone, even if linked later.
-            || link
-                .scope
-                .lead_id
-                .as_ref()
-                .is_some_and(|lead| lead == &scope.root || !scope.leads.contains_key(lead))
-        {
-            return None;
-        }
-        Some(rows.opening.is_some_and(|opening| opening < id))
+    fn historical_topic(&self, scope: &Scope, claim: &HistoricalTopicBlock) -> bool {
+        self.topic_operations
+            .get(&claim.operation_id)
+            .is_some_and(|rows| {
+                !rows.ambiguous
+                && !rows.opening.zip(rows.reply).is_some_and(|(a, b)| a >= b)
+                && ![rows.opening, rows.reply]
+                    .into_iter()
+                    .flatten()
+                    .any(|row| self.duplicate_keys.contains(&row))
+                && claim.director_id == scope.root
+                // Project proof needs a live direct lead. Director proof is
+                // independent of any previous mutable association.
+                && claim.lead_id.as_ref().is_none_or(|lead| {
+                    lead != &scope.root && scope.leads.contains_key(lead)
+                })
+            })
     }
 
     pub fn source<'a>(
@@ -281,7 +279,7 @@ impl Groups<'_> {
         id: ItemId,
         activity: Option<&Activity>,
         conversation: bool,
-        topic_links: &HashMap<ChatBlockKey, ChatTopicLinkV2>,
+        historical_topic_blocks: &HashMap<ChatBlockKey, HistoricalTopicBlock>,
     ) -> Projection {
         let (Some(scope), Some(activity)) = (scope, activity) else {
             return Projection::Native;
@@ -308,26 +306,12 @@ impl Groups<'_> {
         if conversation
             && !scope.raw
             && let Some(key) = activity.topic_key()
-            && let Some(claim) = topic_links.get(key).filter(|claim| &claim.key == key)
-            && let Some(already_linked) = self.index.topic(scope, id, &claim.link)
+            && let Some(claim) = historical_topic_blocks
+                .get(key)
+                .filter(|claim| &claim.key == key)
+            && self.index.historical_topic(scope, claim)
         {
-            return if already_linked {
-                Projection::LinkedReply
-            } else {
-                let origin = claim
-                    .link
-                    .scope
-                    .lead_id
-                    .as_ref()
-                    .map_or_else(|| "Director".to_owned(), |lead| scope.child_label(lead));
-                Projection::Link {
-                    label: format!(
-                        "Enter Topic · {origin} / {}",
-                        display_name(&claim.title, "Discussion")
-                    ),
-                    target: GeneralLink::Topic(claim.link.clone()),
-                }
-            };
+            return Projection::OmitHistoricalTopic;
         }
         match activity {
             Activity::Source { .. } => {
@@ -562,7 +546,9 @@ pub(crate) fn rows(
         Projection::CoordinationNotice { lead, kind } => {
             return coordination_rows(lead, *kind, width);
         }
-        Projection::Native | Projection::LinkedReply => unreachable!("not a correspondence row"),
+        Projection::Native | Projection::OmitHistoricalTopic => {
+            unreachable!("not a correspondence row")
+        }
     };
     let all_wait = match (projection, body) {
         (Projection::Source { raw: true, .. }, ItemBody::Tool(tool)) => Some(tool),

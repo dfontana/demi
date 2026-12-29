@@ -7,8 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton::Left, Mouse
 use demi_protocol::acp::{ContentBlock, ContentChunk, MessageId, SessionUpdate, TextContent};
 use demi_protocol::agent::{AgentRow, ReportOutcome};
 use demi_protocol::chat::{
-    ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatStateV2 as ChatState,
-    SetChatBlockSeenParams,
+    ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatState, SetChatBlockSeenParams,
 };
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::Timestamp;
@@ -163,7 +162,7 @@ fn answer(request: &ChatStateRequest, replies: Vec<LeadReply>) -> ChatState {
     ChatState {
         all_activity: false,
         blocks,
-        topic_links: Vec::new(),
+        historical_topic_blocks: Vec::new(),
         lead,
     }
 }

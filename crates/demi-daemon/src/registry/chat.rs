@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use demi_protocol::chat::{
     ChatBlockKey, ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatState,
-    ChatStateParams, ChatStateV2, ChatTopicLink, MAX_CHAT_KEYS, MAX_CHAT_RECENT_LEAD_REPLIES,
-    SetChatBlockSeenParams, SetChatPresentationParams,
+    ChatStateParams, MAX_CHAT_KEYS, MAX_CHAT_RECENT_LEAD_REPLIES, SetChatBlockSeenParams,
+    SetChatPresentationParams,
 };
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::ids::{AgentId, DeliveryId};
@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::lead_replies::{bounded_replies, exact_reply_with_report, mark_seen, receipt_in_lane};
 use super::result_sources::live_root;
-use super::{ChatWriteError, Registry};
+use super::{ChatWriteError, Registry, retired_topics};
 use crate::util::Result;
 
 pub(super) const DDL: &str = "
@@ -174,26 +174,6 @@ impl Registry {
     /// Read durable preference and exact key receipts, plus the selected
     /// lead's exact matches and newest bounded fallback page.
     pub(crate) fn chat_state(&self, p: &ChatStateParams) -> Result<ChatState> {
-        let state = self.chat_state_v2(p)?;
-        Ok(ChatState {
-            all_activity: state.all_activity,
-            blocks: state.blocks,
-            lead: state.lead,
-            topic_links: state
-                .topic_links
-                .into_iter()
-                .filter_map(|row| {
-                    Some(ChatTopicLink {
-                        key: row.key,
-                        link: row.link.into_project()?,
-                        title: row.title,
-                    })
-                })
-                .collect(),
-        })
-    }
-
-    pub(crate) fn chat_state_v2(&self, p: &ChatStateParams) -> Result<ChatStateV2> {
         if p.keys.len() > MAX_CHAT_KEYS {
             return Err(format!(
                 "at most {MAX_CHAT_KEYS} chat keys may be requested"
@@ -215,9 +195,14 @@ impl Registry {
                 .optional()?
                 .unwrap_or(false);
             let root = live_root(tx, &p.id)?;
+            let historical = root.is_none()
+                && p.keys
+                    .iter()
+                    .any(|key| matches!(key.kind, ChatBlockKind::User | ChatBlockKind::Assistant))
+                && retired_topics::has_current_openings(tx, &p.id)?;
             let mut requested = HashSet::new();
             let mut blocks = Vec::new();
-            let mut topic_links = Vec::new();
+            let mut historical_topic_blocks = Vec::new();
             for key in &p.keys {
                 if !requested.insert(key) {
                     continue;
@@ -244,8 +229,9 @@ impl Registry {
                 } else {
                     (block_state(tx, &p.id, key)?, None)
                 };
-                if let Some(topic) = super::topics::chat_topic_link(tx, &p.id, key)? {
-                    topic_links.push(topic);
+                if historical && let Some(block) = retired_topics::historical_block(tx, &p.id, key)?
+                {
+                    historical_topic_blocks.push(block);
                 }
                 blocks.push(ChatBlockState {
                     key: key.clone(),
@@ -268,10 +254,10 @@ impl Registry {
             } else {
                 None
             };
-            Ok(ChatStateV2 {
+            Ok(ChatState {
                 all_activity,
                 blocks,
-                topic_links,
+                historical_topic_blocks,
                 lead,
             })
         })

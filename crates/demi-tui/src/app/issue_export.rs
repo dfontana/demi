@@ -111,10 +111,6 @@ fn issue_summary<'a>(origins: impl Iterator<Item = (&'a RecoveryOrigin, bool)>) 
                 "held recovery not confirmed",
                 "Choose Check held recovery in the exact lead’s Overview. Demi does not retry it.",
             ),
-            RecoveryOrigin::TopicSend(..) => (
-                "discussion send not confirmed",
-                "Check the exact topic’s history. Demi does not retry it.",
-            ),
             RecoveryOrigin::Mutation(..) if !needs_check => {
                 ("operation issue", "Read the explanation in Issue details.")
             }

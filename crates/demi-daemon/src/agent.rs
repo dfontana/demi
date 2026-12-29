@@ -24,7 +24,6 @@ mod send_tests;
 mod stale;
 mod stdio;
 mod stop;
-pub(crate) mod topics;
 
 pub(crate) use attachments::AttachmentSendError;
 use control::PendingControl;
@@ -188,15 +187,6 @@ pub enum Cmd {
         text: String,
         revision: Option<demi_protocol::artifact::ArtifactPublication>,
         reply: oneshot::Sender<Result<Disposition>>,
-    },
-    /// Scoped owner text sent to this exact director, not to its lead.
-    SendTopic {
-        params: demi_protocol::topics::TopicSendParams,
-        reply: topics::SendReply,
-    },
-    SendDirectorTopic {
-        params: demi_protocol::topics::DirectorTopicSendParams,
-        reply: topics::SendReply,
     },
     /// Replies with the texts cleared from the harness's queue.
     Interrupt {
@@ -630,7 +620,6 @@ impl RuntimeFacts<'_> {
                     p,
                     PendingControl::Prompt { .. }
                         | PendingControl::AttachmentPrompt(..)
-                        | PendingControl::Topic(_)
                         | PendingControl::SendPreflight { .. }
                         | PendingControl::CompactionPrompt(_)
                 )
@@ -1167,10 +1156,6 @@ impl Actor {
                     origin: Origin::Human,
                 };
                 self.send(prompt, reply, None).await;
-            }
-            Cmd::SendTopic { params, reply } => self.send_topic(params, reply).await,
-            Cmd::SendDirectorTopic { params, reply } => {
-                self.send_director_topic(params, reply).await
             }
             Cmd::Interrupt { reply, .. } => {
                 if let Err(e) = self.interrupt(Some(reply), guarded).await {

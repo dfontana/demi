@@ -5,11 +5,57 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::delivery::AgentResult;
-use crate::ids::{AgentId, DeliveryId};
+use crate::ids::{AgentId, DeliveryId, Timestamp};
 
 pub const CAPABILITY: &str = "project.lead-replies.v1";
 pub const HISTORY_CAPABILITY: &str = "project.lead-reply-history.v1";
 pub const REPORTS_CAPABILITY: &str = "project.reports.v1";
+
+/// Maximum UTF-8 byte length of a New project opening.
+pub const MAX_PROJECT_TEXT_BYTES: usize = 64 * 1024;
+
+/// An exact direct-lead lane for report reads and checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectScope {
+    pub director_id: AgentId,
+    pub lead_id: AgentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectUpdatesParams {
+    pub director_id: AgentId,
+}
+
+/// One latest verified completed lead report for a project newer than its cutoff.
+/// This is only an index into canonical lead reply history, not a mail claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUpdate {
+    pub scope: ProjectScope,
+    pub latest: DeliveryId,
+    pub turn: u32,
+    pub settled_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<DeliveryId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ObservedUpdate {
+    pub lead_id: AgentId,
+    pub delivery_id: DeliveryId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AckUpdatesParams {
+    pub director_id: AgentId,
+    /// Exactly one displayed report. The acknowledgment reply returns the
+    /// resulting cutoff, possibly newer if another client already advanced it.
+    pub observed: Vec<ObservedUpdate>,
+}
 
 /// Exact settlement and current coordination reviewed in the owner's Inbox.
 /// A change of handler invalidates a pending gesture, not the underlying report.

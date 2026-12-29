@@ -1,6 +1,6 @@
 {
   "title": "Director session usage",
-  "caption": "Everything in the header is about the addressed session. The project thread does not get a fictional context budget. Use full counts when precision matters.",
+  "caption": "Everything in the header is about the addressed session. A project lead has its own session; do not invent a context budget for it in General. Use full counts when precision matters.",
   "note": "Context is the current window, not lifetime input. Dollar spend and input/output are cumulative for this session. No worker or project costs are included.",
   "pair": "",
   "actions": [

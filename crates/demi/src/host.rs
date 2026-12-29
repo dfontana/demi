@@ -188,16 +188,6 @@ fn require_project_repository(client: &Client, paths: &Paths) -> CallResult<()> 
     Ok(())
 }
 
-fn require_director_topics(client: &Client) -> CallResult<()> {
-    if client.has_capability(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY) {
-        Ok(())
-    } else {
-        Err(CallError::not_attempted(
-            "Director topics require a newer daemon",
-        ))
-    }
-}
-
 fn require_reports(client: &Client) -> CallResult<()> {
     if !client.has_capability(demi_protocol::project::REPORTS_CAPABILITY) {
         return Err(CallError::not_attempted(
@@ -205,16 +195,6 @@ fn require_reports(client: &Client) -> CallResult<()> {
         ));
     }
     Ok(())
-}
-
-fn require_topics(client: &Client) -> CallResult<()> {
-    if client.has_capability(demi_protocol::topics::TOPICS_CAPABILITY) {
-        Ok(())
-    } else {
-        Err(CallError::not_attempted(
-            "This daemon does not support Project Desk discussions and updates",
-        ))
-    }
 }
 
 fn require_quiet_chat(client: &Client) -> CallResult<()> {
@@ -348,42 +328,6 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
                 method::PROJECT_CREATE,
                 &params,
                 "decode project creation receipt",
-            )
-            .map_err(operation_error)
-    }
-
-    fn topic_send(
-        &self,
-        params: demi_protocol::topics::TopicSendParams,
-    ) -> OperationResult<Disposition> {
-        let mut client = self.connect()?;
-        require_topics(&client).map_err(operation_error)?;
-        if params.conversation_generation.is_some() {
-            require_director_fresh(&client, &self.0).map_err(operation_error)?;
-        }
-        client
-            .request(
-                demi_protocol::daemon::method::PROJECT_TOPIC_SEND,
-                &params,
-                "decode discussion send receipt",
-            )
-            .map_err(operation_error)
-    }
-
-    fn director_topic_send(
-        &self,
-        params: demi_protocol::topics::DirectorTopicSendParams,
-    ) -> OperationResult<Disposition> {
-        let mut client = self.connect()?;
-        require_director_topics(&client).map_err(operation_error)?;
-        if params.conversation_generation.is_some() {
-            require_director_fresh(&client, &self.0).map_err(operation_error)?;
-        }
-        client
-            .request(
-                demi_protocol::daemon::method::DIRECTOR_TOPIC_SEND,
-                &params,
-                "decode director topic send receipt",
             )
             .map_err(operation_error)
     }
@@ -665,7 +609,6 @@ impl demi_tui::Host for TuiHost {
             quiet_handback_available: require_quiet_handback(client, &self.paths).is_ok(),
             quiet_take_available: require_quiet_take(client, &self.paths).is_ok(),
             live_handoff_available: require_live_handoff(client, &self.paths).is_ok(),
-            director_topics_available: require_director_topics(client).is_ok(),
             lightweight_projects_available: require_lightweight_projects(client, &self.paths)
                 .is_ok(),
             project_launch_options_available: require_project_launch_options(client, &self.paths)
@@ -794,92 +737,62 @@ impl demi_tui::Host for TuiHost {
         use demi_protocol::daemon::method::*;
         use demi_tui::{DeskRead as Q, DeskReadResult as R};
         let paths = self.paths.clone();
-        self.rpc(|c| {
-            if let Q::ProjectLaunchOptions { params, .. } = request {
+        self.rpc(|c| match request {
+            Q::ProjectLaunchOptions { params, .. } => {
                 require_project_launch_options(c, &paths)?;
-                return c
-                    .request(
-                        PROJECT_LAUNCH_OPTIONS,
-                        &params,
-                        "decode project launch options",
-                    )
-                    .map(R::ProjectLaunchOptions);
+                c.request(
+                    PROJECT_LAUNCH_OPTIONS,
+                    &params,
+                    "decode project launch options",
+                )
+                .map(R::ProjectLaunchOptions)
             }
-            if let Q::ProjectMcpCatalog { params, .. } = request {
+            Q::ProjectMcpCatalog { params, .. } => {
                 require_project_mcp(c, &paths)?;
-                return c
-                    .request(PROJECT_MCP_CATALOG, &params, "decode project MCP catalog")
-                    .map(R::ProjectMcpCatalog);
+                c.request(PROJECT_MCP_CATALOG, &params, "decode project MCP catalog")
+                    .map(R::ProjectMcpCatalog)
             }
-            if let Q::ProjectCreateStatus(params) = request {
+            Q::ProjectCreateStatus(params) => {
                 require_lightweight_projects(c, &paths)?;
-                return c
-                    .request(
-                        PROJECT_CREATE_STATUS,
-                        &params,
-                        "decode project creation status",
-                    )
-                    .map(R::ProjectCreateStatus);
+                c.request(
+                    PROJECT_CREATE_STATUS,
+                    &params,
+                    "decode project creation status",
+                )
+                .map(R::ProjectCreateStatus)
             }
-            if let Q::HeldRecoveryStatus { params, .. } = request {
+            Q::HeldRecoveryStatus { params, .. } => {
                 require_owner_authority(c, &paths)?;
-                return c
-                    .request(
-                        PROJECT_RECOVER_HELD_STATUS,
-                        &params,
-                        "decode held recovery status",
-                    )
-                    .map(R::HeldRecoveryStatus);
+                c.request(
+                    PROJECT_RECOVER_HELD_STATUS,
+                    &params,
+                    "decode held recovery status",
+                )
+                .map(R::HeldRecoveryStatus)
             }
-            require_topics(c)?;
-            if matches!(request, Q::Updates(_) | Q::Excerpt { .. }) {
+            Q::Updates(params) => {
                 require_reports(c)?;
+                c.request(
+                    PROJECT_UPDATE_CHECKPOINTS,
+                    &params,
+                    "decode project updates",
+                )
+                .map(R::Updates)
             }
-            match request {
-                Q::Updates(params) => c
-                    .request(
-                        PROJECT_UPDATE_CHECKPOINTS,
-                        &params,
-                        "decode project updates",
-                    )
-                    .map(R::Updates),
-                Q::Excerpt { params, id } => c
-                    .request(
-                        PROJECT_REPORT,
-                        &demi_protocol::topics::AckUpdatesParams {
-                            director_id: params.root_id,
-                            observed: vec![demi_protocol::topics::ObservedUpdate {
-                                lead_id: params.lead_id,
-                                delivery_id: id,
-                            }],
-                        },
-                        "decode exact project report",
-                    )
-                    .map(R::Excerpt),
-                Q::Topics(scope) => c
-                    .request(PROJECT_TOPICS, &scope, "decode project discussions")
-                    .map(R::Topics),
-                Q::History(params) => c
-                    .request(PROJECT_TOPIC_HISTORY, &params, "decode discussion history")
-                    .map(R::History),
-                Q::DirectorTopics(params) => {
-                    require_director_topics(c)?;
-                    c.request(DIRECTOR_TOPICS, &params, "decode director topics")
-                        .map(R::DirectorTopics)
-                }
-                Q::DirectorHistory(params) => {
-                    require_director_topics(c)?;
-                    c.request(
-                        DIRECTOR_TOPIC_HISTORY,
-                        &params,
-                        "decode director topic history",
-                    )
-                    .map(R::History)
-                }
-                Q::ProjectLaunchOptions { .. }
-                | Q::ProjectMcpCatalog { .. }
-                | Q::ProjectCreateStatus(_)
-                | Q::HeldRecoveryStatus { .. } => unreachable!(),
+            Q::Excerpt { params, id } => {
+                require_reports(c)?;
+                c.request(
+                    PROJECT_REPORT,
+                    &demi_protocol::project::AckUpdatesParams {
+                        director_id: params.root_id,
+                        observed: vec![demi_protocol::project::ObservedUpdate {
+                            lead_id: params.lead_id,
+                            delivery_id: id,
+                        }],
+                    },
+                    "decode exact project report",
+                )
+                .map(R::Excerpt)
             }
         })
     }
@@ -891,37 +804,16 @@ impl demi_tui::Host for TuiHost {
         use demi_protocol::daemon::method::*;
         use demi_tui::{DeskWrite as Q, DeskWriteResult as R};
         let paths = self.paths.clone();
-        self.operation(|c| {
-            if let Q::RenameProject(params) = request {
+        self.operation(|c| match request {
+            Q::RenameProject(params) => {
                 require_lightweight_projects(c, &paths)?;
-                return c
-                    .request(PROJECT_RENAME, &params, "decode project rename receipt")
-                    .map(R::ProjectRenamed);
+                c.request(PROJECT_RENAME, &params, "decode project rename receipt")
+                    .map(R::ProjectRenamed)
             }
-            require_topics(c)?;
-            match request {
-                Q::Acknowledge(params) => {
-                    require_reports(c)?;
-                    c.request(PROJECT_ACK_UPDATES, &params, "decode checkpoint receipt")
-                        .map(R::Acknowledged)
-                }
-                Q::Create(params) => c
-                    .request(
-                        PROJECT_TOPIC_CREATE,
-                        &params,
-                        "decode discussion creation receipt",
-                    )
-                    .map(R::Created),
-                Q::RenameTopic(params) => {
-                    require_director_topics(c)?;
-                    c.request(
-                        DIRECTOR_TOPIC_RENAME,
-                        &params,
-                        "decode topic rename receipt",
-                    )
-                    .map(R::DirectorTopic)
-                }
-                Q::RenameProject(_) => unreachable!(),
+            Q::Acknowledge(params) => {
+                require_reports(c)?;
+                c.request(PROJECT_ACK_UPDATES, &params, "decode checkpoint receipt")
+                    .map(R::Acknowledged)
             }
         })
     }
@@ -934,25 +826,6 @@ impl demi_tui::Host for TuiHost {
                 &params,
                 "decode chat state",
             )
-        })
-    }
-
-    fn chat_state_v2(
-        &mut self,
-        params: ChatStateParams,
-    ) -> Result<demi_protocol::chat::ChatStateV2> {
-        self.rpc(|c| {
-            require_quiet_chat(c)?;
-            if require_director_topics(c).is_ok() {
-                c.request(
-                    method::CHAT_STATE_V2,
-                    &params,
-                    "decode chat state with director topics",
-                )
-            } else {
-                c.request::<_, ChatState>(method::CHAT_STATE, &params, "decode legacy chat state")
-                    .map(Into::into)
-            }
         })
     }
 

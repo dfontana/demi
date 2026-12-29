@@ -42,7 +42,7 @@ mod project_result;
 mod project_wait;
 mod review;
 use pending::PendingPrompts;
-use project_reply::{ProjectReply, ReplySource};
+use project_reply::ProjectReply;
 use project_report::ProjectReport;
 use project_result::{ProjectOpening, ProjectPrompt, ProjectWitness};
 use project_wait::WaitSources;
@@ -78,7 +78,6 @@ pub enum Decoded {
     /// A command response, for the driver (correlated by `id`).
     Response(PiResponse),
     Settled(crate::driver::Settlement),
-    TopicReply(crate::driver::TopicReplyWitness),
     Review(ReviewWitness),
     /// A submitted prompt reached the session as a user message (a queued
     /// follow-up is consumed only here, not at its `queued` response).
@@ -108,8 +107,6 @@ pub struct PiResponse {
     pub success: bool,
     pub data: Value,
     pub error: Option<String>,
-    /// Known topic command, checked before retiring its input-ledger entry.
-    topic_prompt: Option<crate::driver::TopicPromptReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -784,18 +781,6 @@ impl PiCodec {
             self.message.as_deref(),
             wait_source.as_ref(),
         );
-        let project_reply = match project_reply {
-            Some((message_id, ReplySource::Topic { link, opening_id })) => {
-                out.push(Decoded::TopicReply(crate::driver::TopicReplyWitness {
-                    link,
-                    opening_id,
-                    message_id,
-                }));
-                None
-            }
-            Some((id, ReplySource::Project(context))) => Some((id, context)),
-            None => None,
-        };
         let s = |k: &str| r[k].as_str();
         match s("type").unwrap_or_default() {
             "agent_start" => {
@@ -892,9 +877,8 @@ impl PiCodec {
             "extension_ui_request" => self.ui_request(r, at, out),
             "response" => {
                 let was_starting = self.starting;
-                let topic_prompt = self.topic_receipt(r);
                 let cleared = self.response_bookkeeping(r, out);
-                self.response(r, at, out, topic_prompt);
+                self.response(r, at, out);
                 if self.starting && !was_starting {
                     self.set_status(out, RunStatus::Thinking, None);
                 }
@@ -1120,17 +1104,19 @@ impl PiCodec {
                 ProjectReport::user_end(&mut self.project_report, m, &out[start..]);
                 self.review.user_end(user.review, out);
                 let (origin, attachment_prompt_excerpt) = user.attribution.unwrap_or_default();
-                let (project_result, topic_origin, notice) = project_opening
+                let (project_result, legacy_topic, notice) = project_opening
                     .map(|opening| {
                         let sources = (
                             opening.provenance.clone(),
-                            opening.topic.clone(),
+                            opening.legacy_topic.clone(),
                             opening.notice.clone(),
                         );
                         if self.dialogs.is_empty() {
                             self.project_report = ProjectReport::from_opening(&opening, m);
                         }
-                        if !opening.report_path.report_only() {
+                        // A prior topic opening can corroborate an existing
+                        // history key, never a new reply (even through wait).
+                        if opening.legacy_topic.is_none() && !opening.report_path.report_only() {
                             self.project_reply =
                                 Some(ProjectReply::from_opening(opening, m, id.clone()));
                         }
@@ -1138,7 +1124,7 @@ impl PiCodec {
                     })
                     .unwrap_or_default();
                 let message_id = MessageId::new(id);
-                let origin = if topic_origin.is_some() {
+                let origin = if legacy_topic.is_some() {
                     Some(Origin::Human)
                 } else {
                     origin
@@ -1150,7 +1136,7 @@ impl PiCodec {
                     coordination_notice: notice.filter(|_| origin == Some(Origin::Demi)),
                     ..Default::default()
                 };
-                if let Some(link) = topic_origin {
+                if let Some(link) = legacy_topic {
                     meta.set_topic_link(link);
                 }
                 let chunk = ContentChunk::new(text_block(text))
@@ -1571,34 +1557,13 @@ impl PiCodec {
         self.set_status(out, RunStatus::WaitingInput, None);
     }
 
-    fn topic_receipt(&self, r: &Value) -> Option<crate::driver::TopicPromptReceipt> {
-        use crate::driver::TopicPromptReceipt;
-        if r["command"] != wire::PROMPT || !self.pending_prompts.is_pending_topic(r["id"].as_str()?)
-        {
-            return None;
-        }
-        match r["success"].as_bool()? {
-            true if r["data"]["disposition"] == "started" => Some(TopicPromptReceipt::Started),
-            true if r["data"]["disposition"] == "queued" => Some(TopicPromptReceipt::Queued),
-            false => Some(TopicPromptReceipt::Refused(r["error"].as_str()?.to_owned())),
-            _ => None,
-        }
-    }
-
-    fn response(
-        &mut self,
-        r: &Value,
-        at: Timestamp,
-        out: &mut Vec<Decoded>,
-        topic_prompt: Option<crate::driver::TopicPromptReceipt>,
-    ) {
+    fn response(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
         let resp = PiResponse {
             id: r["id"].as_str().map(str::to_owned),
             command: r["command"].as_str().unwrap_or_default().to_owned(),
             success: r["success"].as_bool().unwrap_or(false),
             data: r["data"].clone(),
             error: r["error"].as_str().map(str::to_owned),
-            topic_prompt,
         };
         if resp.success && resp.command == wire::GET_SESSION_STATS {
             // Malformed stats count as empty: the usage line is display-only.
@@ -1670,15 +1635,6 @@ impl PiCodec {
                         ..Default::default()
                     },
                 )]
-            }
-            HarnessCommand::SendTopic { text, link } => {
-                let mut meta = DemiMeta::default();
-                meta.set_topic_link(link.clone());
-                let mut prompt = self.prompt(text, SendMode::FollowUp, Origin::Human, meta);
-                // The topic has no restorable slot in Pi's queue. Refuse if
-                // another Pi run starts before this idle prompt reaches it.
-                prompt.as_object_mut().unwrap().remove("streamingBehavior");
-                vec![prompt]
             }
             // `abort` neither cancels a pending dialog nor runs queued
             // follow-ups, so cancel dialogs and clear the queue first.

@@ -5,13 +5,73 @@
 
 use crate::{
     acp::Meta,
-    ids::{AgentId, RequestId},
+    ids::{AgentId, RequestId, string_id},
+    project::ProjectScope,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The `_meta` key that holds [`DemiMeta`].
 pub const KEY: &str = "demi";
+
+// Old journals use two strict annotation shapes. Replay still needs their
+// exact opening witnesses; neither shape authorizes a send or a history read.
+string_id!(
+    /// ID carried by a historical discussion annotation.
+    TopicId
+);
+
+/// A local journal annotation; not proof Pi consumed its command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TopicLink {
+    pub scope: ProjectScope,
+    pub topic_id: TopicId,
+    pub operation_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TopicScopeV2 {
+    pub director_id: AgentId,
+    /// The immutable project origin, never the current association.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_id: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TopicLinkV2 {
+    pub scope: TopicScopeV2,
+    pub topic_id: TopicId,
+    pub operation_id: String,
+}
+
+impl From<TopicLink> for TopicLinkV2 {
+    fn from(link: TopicLink) -> Self {
+        Self {
+            scope: TopicScopeV2 {
+                director_id: link.scope.director_id,
+                lead_id: Some(link.scope.lead_id),
+            },
+            topic_id: link.topic_id,
+            operation_id: link.operation_id,
+        }
+    }
+}
+
+impl TopicLinkV2 {
+    pub fn into_project(self) -> Option<TopicLink> {
+        Some(TopicLink {
+            scope: ProjectScope {
+                director_id: self.scope.director_id,
+                lead_id: self.scope.lead_id?,
+            },
+            topic_id: self.topic_id,
+            operation_id: self.operation_id,
+        })
+    }
+}
 
 /// Who sent a user message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -96,13 +156,13 @@ pub struct DemiMeta {
     /// Only on the exactly witnessed opening of a structured coordination prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordination_notice: Option<CoordinationNotice>,
-    /// Witnessed opening of a topic prompt, not an authority or lane proof.
+    /// Witnessed opening of a historical topic prompt, not an authority or lane proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic_origin: Option<crate::topics::TopicLink>,
+    pub topic_origin: Option<TopicLink>,
     /// Witness for an immutable director origin. Project openings continue
     /// to use `topicOrigin` so historical readers see their original bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic_origin_v2: Option<crate::topics::TopicLinkV2>,
+    pub topic_origin_v2: Option<TopicLinkV2>,
     /// Text inputs that want a multi-line editor (Pi `editor` dialogs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiline: Option<bool>,
@@ -124,7 +184,7 @@ pub struct DemiMeta {
 
 impl DemiMeta {
     /// Normalize the witness without accepting mixed or misplaced origins.
-    pub fn topic_link(&self) -> Option<crate::topics::TopicLinkV2> {
+    pub fn topic_link(&self) -> Option<TopicLinkV2> {
         match (&self.topic_origin, &self.topic_origin_v2) {
             (Some(link), None) => Some(link.clone().into()),
             (None, Some(link)) if link.scope.lead_id.is_none() => Some(link.clone()),
@@ -132,7 +192,7 @@ impl DemiMeta {
         }
     }
 
-    pub fn set_topic_link(&mut self, link: crate::topics::TopicLinkV2) {
+    pub fn set_topic_link(&mut self, link: TopicLinkV2) {
         if link.scope.lead_id.is_some() {
             self.topic_origin = link.into_project();
             self.topic_origin_v2 = None;

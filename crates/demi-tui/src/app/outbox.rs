@@ -2,7 +2,7 @@
 //! independent of the feed; reconnecting, scrolling or dismissing an Issue
 //! neither resends a draft nor resolves a missing receipt.
 
-use super::desk::DraftScope;
+use super::drafts::DraftScope;
 use super::feedback_layout::PaneFeedback;
 use super::message::{RecoveryOrigin, Severity};
 use super::{App, Focus, Submission, take_rows};
@@ -238,10 +238,9 @@ impl App {
     }
 
     pub(super) fn block_unconfirmed_submission(&mut self, send: &Submission) -> bool {
-        if send.topic.is_some()
-            || self
-                .matching_unconfirmed_chat(&send.id, send.revision, &send.text)
-                .is_none()
+        if self
+            .matching_unconfirmed_chat(&send.id, send.revision, &send.text)
+            .is_none()
         {
             return false;
         }

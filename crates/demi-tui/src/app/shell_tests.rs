@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
 use demi_protocol::agent::{Lifecycle, RunStatus};
 use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
 use demi_protocol::ids::Timestamp;
-use demi_protocol::topics::{ProjectTopic, ProjectUpdate, ProjectUpdatesParams, TopicScope};
+use demi_protocol::project::{ProjectScope, ProjectUpdate, ProjectUpdatesParams};
 use demi_render::model::{Item, ItemBody};
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
@@ -106,14 +106,14 @@ fn press(app: &mut App, code: KeyCode) {
     app.key(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
-fn phone_fixture(handler: ProjectHandler) -> (App, TopicScope) {
+fn phone_fixture(handler: ProjectHandler) -> (App, ProjectScope) {
     let mut app = fixture();
     app.agents[0].name = "director".into();
     app.agents[0].status = RunStatus::Idle;
     app.agents[1].name = "Atlas".into();
     app.agents[1].usage = app.agents[0].usage.clone();
     app.agents[1].workspace_stale = false;
-    let scope = TopicScope {
+    let scope = ProjectScope {
         director_id: "root".into(),
         lead_id: "west".into(),
     };
@@ -149,7 +149,7 @@ fn phone_fixture(handler: ProjectHandler) -> (App, TopicScope) {
     (app, scope)
 }
 
-fn select_lead(app: &mut App, scope: &TopicScope) {
+fn select_lead(app: &mut App, scope: &ProjectScope) {
     app.selected = Some(scope.lead_id.clone());
     app.sync_editor_agent();
     app.transcript.agent = app.selected.clone();
@@ -311,33 +311,30 @@ fn phone_waiting_request_hint_matches_the_transcript_route() {
 }
 
 #[test]
-fn phone_topic_draft_uses_subject_without_repeating_the_director_or_idle() {
-    let (mut app, scope) = phone_fixture(ProjectHandler::Director);
-    app.agents[2].status = RunStatus::Idle;
-    app.agents[3].status = RunStatus::Idle;
-    let topic = ProjectTopic {
-        id: "topic-1".into(),
-        scope,
-        title: "CSV fix".into(),
-    };
-    app.complete(Completion::DeskRead(
-        DeskRead::Topics(topic.scope.clone()),
-        Ok(DeskReadResult::Topics(vec![topic.clone()])),
-    ));
-    assert!(app.open_topic_link(&topic.scope, &topic.id));
-    for (width, height) in SIZES {
-        let screen = screen(&mut app, width, height);
-        let rule = screen
-            .lines()
-            .nth(usize::from(app.hit_rects.input_rect.y))
-            .unwrap();
-        assert!(rule.contains("Topic · CSV fix"), "{rule}");
-        assert!(
-            !rule.contains("director") && !rule.contains("idle"),
-            "{rule}"
-        );
-        assert!(screen.contains("Atlas / CSV fix") && screen.contains("Director handling"));
-        assert!(screen.contains("To director  openai/gpt-6.3-astra:high"));
+fn project_menu_leaves_the_retired_suffix_unbound_without_losing_the_chat_draft() {
+    for (width, height) in [(40, 22), (120, 24)] {
+        let (mut app, scope) = phone_fixture(ProjectHandler::Owner);
+        app.set_lightweight_projects_available(true);
+        app.agents[1].lightweight_name_revision = Some(7);
+        select_lead(&mut app, &scope);
+        app.editor.set_text("Unsent Atlas draft");
+        let revision = app.editor_revision;
+        app.open_project_desk();
+        screen(&mut app, width, height);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.project_overview());
+
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('p'));
+        let menu = screen(&mut app, width, height);
+        assert!(menu.contains("r  Rename project"), "{menu}");
+        press(&mut app, KeyCode::Char('n'));
+        let unavailable = screen(&mut app, width, height);
+        assert!(unavailable.contains("No command for p n"), "{unavailable}");
+        assert!(app.project_overview());
+        assert!(app.pending.is_none() && app.send_wait.is_none());
+        assert_eq!(app.editor.text(), "Unsent Atlas draft");
+        assert_eq!(app.editor_revision, revision);
     }
 }
 

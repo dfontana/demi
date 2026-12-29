@@ -35,9 +35,6 @@ pub enum ControlResponse {
         /// Affirmative native evidence, not inferred from absence of a queue.
         started: bool,
     },
-    /// Only explicit dispositions for a known topic prompt. A startup
-    /// failure/malformed response must not masquerade as native refusal.
-    TopicPrompt(TopicPromptReceipt),
     Commands(Vec<AgentCommand>),
     Models(Vec<ModelInfo>),
     ThinkingLevels(Vec<String>),
@@ -56,13 +53,6 @@ pub enum ControlResponse {
     SessionNamed,
     Exported(String),
     AssistantText(Option<String>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TopicPromptReceipt {
-    Started,
-    Queued,
-    Refused(String),
 }
 
 pub trait Harness: Debug + Send + Sync {
@@ -168,8 +158,6 @@ pub enum Output {
     Probed,
     /// One model turn ended mid-run: a cheap point to refresh usage/context.
     TurnEnded,
-    /// A manifest-proven binding, emitted immediately before its settlement.
-    TopicReply(TopicReplyWitness),
     /// Live sideband only: never project this into the transcript or UI.
     Review(ReviewWitness),
     /// The answer to `HarnessCommand::Hydrate`. Never submit these entries to the harness.
@@ -207,13 +195,6 @@ pub enum ReviewWitness {
     Executing(String),
     Finished(String),
     Boundary,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopicReplyWitness {
-    pub link: demi_protocol::topics::TopicLinkV2,
-    pub opening_id: String,
-    pub message_id: String,
 }
 
 /// Harness evidence only; the daemon must still verify live project authority.

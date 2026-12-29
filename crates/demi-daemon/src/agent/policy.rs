@@ -134,8 +134,6 @@ impl Cmd {
             | Self::ReplyHandoff { .. }
             | Self::SendAttachments { .. }
             | Self::ArtifactFeedback { .. }
-            | Self::SendTopic { .. }
-            | Self::SendDirectorTopic { .. }
             | Self::Dequeue { .. }
             | Self::RecoverHeld { .. }
             | Self::Configure { .. }
@@ -210,9 +208,6 @@ impl Cmd {
             Self::BeginAttachments { reply, .. } => reply_error(reply, reason),
             Self::SendAttachments { reply, .. } => {
                 let _ = reply.send(Err(super::AttachmentSendError::Refused(reason.into())));
-            }
-            Self::SendTopic { reply, .. } | Self::SendDirectorTopic { reply, .. } => {
-                let _ = reply.send(Err(super::topics::TopicSendError::Refused(reason.into())));
             }
             Self::Interrupt { reply, .. } | Self::Dequeue { reply } => reply_error(reply, reason),
             Self::Fresh { reply, .. } => {
@@ -436,9 +431,9 @@ impl Actor {
             c.reject(reason, &mut rejected);
             return;
         }
-        // The TUI may have dispatched its old General or discussion draft
-        // while another owner's /new was closing this actor's previous Pi.
-        // Check in mailbox order, before reserving an operation or a prompt.
+        // The TUI may have dispatched a send from old General while another
+        // owner's /new was closing this actor's previous Pi. Check in mailbox
+        // order, before reserving a prompt.
         let generation = match &c {
             Cmd::Send {
                 conversation_generation,
@@ -446,8 +441,6 @@ impl Actor {
             } => *conversation_generation,
             Cmd::BeginAttachments { params, .. } => Some(params.conversation_generation),
             Cmd::SendAttachments { params, .. } => Some(params.conversation_generation),
-            Cmd::SendTopic { params, .. } => params.conversation_generation,
-            Cmd::SendDirectorTopic { params, .. } => params.conversation_generation,
             _ => None,
         };
         if let Some(expected) = generation

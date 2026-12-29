@@ -3,7 +3,6 @@
 
 use super::board::safe_inline;
 use super::chat_details::{ActivityRoot, confirms_work, session_status};
-use super::chat_identity::shorten_name;
 use super::feedback_layout::PaneFeedback;
 use super::message::RecoveryOrigin;
 use super::{App, Focus, InputOwner, MCP_STATUS_KEY, plain_text};
@@ -111,10 +110,7 @@ impl App {
     /// Some(empty) means only the recipient is working.
     pub(super) fn confirmed_composer_activity(&self) -> Option<Vec<&AgentRow>> {
         let selected = self.selected.as_ref()?;
-        if !self.telemetry_current()
-            || self.send_needs_check(selected)
-            || self.current_topic_send_unconfirmed().is_some()
-        {
+        if !self.telemetry_current() || self.send_needs_check(selected) {
             return None;
         }
         let mut activity = self.activity_scope(selected, ActivityRoot::Recipient)?;
@@ -224,34 +220,7 @@ impl App {
         } else {
             let room = room.saturating_sub(2 + ink_reserve);
             let workers = activity.as_deref().unwrap_or_default();
-            if let Some(topic) = self.active_topic() {
-                // The recipient and its idle state are already in the header.
-                // Keep the subject intact before adding optional live detail.
-                let prefix = if self.telemetry_current() {
-                    "Topic · "
-                } else if self.link.connected {
-                    "Unconfirmed · Topic · "
-                } else {
-                    "Offline · Topic · "
-                };
-                let title = shorten_name(
-                    &safe_inline(&topic.subject),
-                    room.saturating_sub(prefix.width()),
-                );
-                let mut spans = vec![
-                    Span::styled(prefix, theme::MUTED),
-                    Span::styled(title, theme::OWNER),
-                ];
-                if !workers.is_empty() {
-                    let workers = format!(" · {} working", workers.len());
-                    if spans.iter().map(Span::width).sum::<usize>() + workers.width() <= room {
-                        spans.push(Span::styled(workers, theme::RUNNING));
-                    }
-                }
-                Line::from(spans)
-            } else {
-                self.activity_label(agent, workers, room)
-            }
+            self.activity_label(agent, workers, room)
         };
         let labels = wrap::truncate(message, room.saturating_sub(2));
         let length = labels.width();
@@ -322,7 +291,6 @@ impl App {
         if owner == InputOwner::Pane
             && current
             && self.direct.live_supported
-            && self.topic_id().is_none()
             && !area.is_empty()
             && let Some(id) = self.selected.clone()
             && let Some(authority) = self.direct_ready_authority(&id)
@@ -466,7 +434,7 @@ impl App {
     }
 
     fn direct_footer_hints(&self, width: usize) -> Option<Vec<(&'static str, Style)>> {
-        if !matches!(self.focus, Focus::Transcript | Focus::Input) || self.topic_id().is_some() {
+        if !matches!(self.focus, Focus::Transcript | Focus::Input) {
             return None;
         }
         let id = self.selected.as_ref()?;

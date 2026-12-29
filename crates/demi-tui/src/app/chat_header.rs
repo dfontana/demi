@@ -386,10 +386,9 @@ impl App {
                 "Director is no longer available",
             );
         } else {
-            // Choosing a director opens General, even when the Desk or a
-            // topic is on top of that same director's chat.
+            // Choosing a director opens General, even when the Desk is open
+            // over that same director's chat.
             self.dismiss_project_desk();
-            self.clear_active_topic();
             self.selected = Some(id.clone());
             self.focus = Focus::Transcript;
             self.project_layout_only();
@@ -636,17 +635,13 @@ impl App {
     }
 
     // A command chooser may retain a different lead while this header still
-    // shows the actual chat/topic. Never let that scope borrow its badge.
+    // shows the actual chat. Never let that scope borrow its badge.
     pub(super) fn header_handler_target(&self, id: &AgentId) -> Option<AgentId> {
         if self.desk_is_open() {
             return None;
         }
         let target = self.desk_project_target()?;
-        let visible = if let Some(topic) = self.active_topic() {
-            topic.lead.clone()?
-        } else {
-            self.project_lead_for(&self.desk_root()?, id)?
-        };
+        let visible = self.project_lead_for(&self.desk_root()?, id)?;
         (target == visible).then_some(target)
     }
 
@@ -680,7 +675,7 @@ impl App {
         let project_row = root.and_then(|id| self.project_child(id, &agent.id));
         let history_gap = project_row.is_some_and(|row| self.project_history_incomplete(&row.id));
         // Desk shows per-lead history gaps itself.
-        let history_mark = if history_gap && !self.desk_is_open() && self.active_topic().is_none() {
+        let history_mark = if history_gap && !self.desk_is_open() {
             "! "
         } else {
             ""
@@ -715,17 +710,10 @@ impl App {
             badges.push((None, "! Offline".into(), theme::ATTENTION));
         }
         let handler_target = self.header_handler_target(&agent.id);
-        if let Some(target) = &handler_target {
-            // Topics address the director, but the adjacent location is the
-            // topic's project. Ordinary chats use the recipient's own proof.
-            let id = if self.active_topic().is_some() {
-                target
-            } else {
-                &agent.id
-            };
-            if let Some(label) = self.direct_handler_label(id) {
-                badges.push((Some(Badge::Handler), label.to_owned(), theme::ATTENTION));
-            }
+        if handler_target.is_some()
+            && let Some(label) = self.direct_handler_label(&agent.id)
+        {
+            badges.push((Some(Badge::Handler), label.to_owned(), theme::ATTENTION));
         }
         let updates = self
             .desk_update_count()

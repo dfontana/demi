@@ -22,7 +22,6 @@ use demi_protocol::daemon::{
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId, WorkspaceId};
-use demi_protocol::topics::TopicId;
 use demi_protocol::transcript::Transcript;
 use demi_render::TranscriptView;
 use std::collections::{BTreeMap, HashSet};
@@ -48,7 +47,6 @@ struct RegistryAddress {
     workspace: Option<WorkspaceId>,
     director: Option<AgentId>,
     lead: Option<AgentId>,
-    topic: Option<TopicId>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,15 +57,8 @@ pub(super) struct Epoch {
 
 pub(super) struct SendWait {
     pub key: ReceiptId,
-    pub id: AgentId,
     epoch: Epoch,
-    pub clear_revision: Option<u64>,
-    chat: Option<super::Submission>,
-    topic: Option<(
-        super::TopicSendRoute,
-        demi_protocol::topics::TopicId,
-        String,
-    )>,
+    submission: super::Submission,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,14 +180,6 @@ impl App {
             Work::DeskWrite(DeskWrite::RenameProject(params)) => (
                 ProgressOwner::Pane,
                 format!("Project rename · {}", name(&params.lead_id)),
-            ),
-            Work::DeskWrite(DeskWrite::RenameTopic(params)) => (
-                ProgressOwner::Pane,
-                format!("Discussion rename · {}", params.title),
-            ),
-            Work::DeskWrite(DeskWrite::Create(params)) => (
-                ProgressOwner::Pane,
-                format!("Discussion creation · {}", params.title),
             ),
             Work::Interrupt { id, .. } => {
                 (ProgressOwner::Pane, format!("Interrupting {}…", name(id)))
@@ -406,7 +389,6 @@ impl App {
                 self.direct.live_supported =
                     snapshot.project_authority_available && snapshot.live_handoff_available;
                 self.direct_snapshot(snapshot.project_authority_available);
-                self.set_director_topics_available(snapshot.director_topics_available);
                 self.set_lightweight_projects_available(snapshot.lightweight_projects_available);
                 self.set_project_files_available(snapshot.project_attachments);
                 self.set_project_launch_options_available(
@@ -520,7 +502,6 @@ impl App {
             workspace: row.workspace_id.clone(),
             director,
             lead,
-            topic: self.topic_id().cloned(),
         })
     }
 
@@ -603,10 +584,7 @@ impl App {
                 .or_else(|| self.agents.first())
                 .map(|row| row.id.clone());
         }
-        if before != self.registry_address()
-            || self.editor_agent != self.selected
-            || self.bound_topic() != self.topic_id()
-        {
+        if before != self.registry_address() || self.editor_agent != self.selected {
             self.disarm_registry_retarget();
         }
         self.sync_editor_agent();
@@ -688,10 +666,6 @@ impl App {
             Work::Tree(job) => &job.root,
             Work::SetChatBlockSeen(params) => &params.id,
             Work::SetChatPresentation(params) => &params.id,
-            Work::DeskRead(super::DeskRead::Topics(scope)) => &scope.director_id,
-            Work::DeskRead(super::DeskRead::History(params)) => &params.scope.director_id,
-            Work::DeskRead(super::DeskRead::DirectorTopics(params)) => &params.director_id,
-            Work::DeskRead(super::DeskRead::DirectorHistory(params)) => &params.director_id,
             _ => return None,
         };
         Some(self.epoch(id))
@@ -706,7 +680,6 @@ impl App {
         self.history.remove(id);
         self.compacting.remove(id);
         self.invalidate_outbox_review(id);
-        self.invalidate_discussion_epoch(id);
         // Commit requires no open requests in the old writer. Its queued
         // Close events cannot now be applied to the new epoch.
         if self
@@ -882,13 +855,6 @@ impl App {
                     return;
                 }
                 self.observe_compaction_start(&row.id, row.status);
-                if row.status == RunStatus::Idle
-                    && self
-                        .active_topic()
-                        .is_some_and(|topic| topic.director == row.id)
-                {
-                    self.refresh_active_topic(false);
-                }
                 if self.transcript.agent.as_ref() == Some(&row.id) {
                     self.refresh_chat();
                 }
@@ -903,9 +869,6 @@ impl App {
                     && self.desk_root().as_ref() == Some(root)
                 {
                     self.refresh_desk_updates(root);
-                    if root == &row.id && (self.desk_is_open() || self.active_topic().is_some()) {
-                        self.load_director_topics(root);
-                    }
                 }
                 if self
                     .agents
@@ -1237,13 +1200,11 @@ impl App {
                 self.send_failure_notice(&submission.id, Severity::Warning, reason);
                 return false;
             }
-            if submission.topic.is_none() && self.block_attachment_check(&submission.id) {
+            if self.block_attachment_check(&submission.id) {
                 return false;
             }
         }
-        if let Work::Send(submission) = &mut work
-            && submission.topic.is_none()
-        {
+        if let Work::Send(submission) = &mut work {
             if submission.held_review.is_some() {
                 // The reviewed submission already passed the painted composer
                 // fence; the outbox (not the composer) owned the last frame.
@@ -1346,15 +1307,7 @@ impl App {
         if let Some((id, revision)) = slash_draft {
             // Session controls consume at admission. Chat prompts always
             // keep their exact draft until a matching Send receipt.
-            if let Some(super::desk::DraftScope::Topic(writer, topic)) =
-                self.live_composer_address()
-                && &writer == id
-                && self.bound_topic() == Some(&topic)
-            {
-                self.clear_topic_draft_after_send(&topic, revision);
-            } else {
-                self.clear_sent_draft(id, revision);
-            }
+            self.clear_sent_draft(id, revision);
             self.popup.picker = None;
             self.reset_popup_choice();
             self.dirty = true;
@@ -1737,43 +1690,37 @@ impl App {
         self.pending.as_ref().is_some_and(|work| {
             matches!(work, Work::Send(submission)
             if &submission.id == id && submission.attachments.is_some())
-        }) || self.send_wait.as_ref().is_some_and(|wait| {
-            &wait.id == id
-                && wait
-                    .chat
-                    .as_ref()
-                    .is_some_and(|send| send.attachments.is_some())
-        })
+        }) || self
+            .send_wait
+            .as_ref()
+            .is_some_and(|wait| &wait.submission.id == id && wait.submission.attachments.is_some())
     }
 
     pub(super) fn current_draft_send_pending(&self) -> bool {
-        if self.current_topic_send_unconfirmed().is_some() || self.chat_draft_is_unconfirmed() {
+        if self.chat_draft_is_unconfirmed() {
             return true;
         }
         let Some(agent) = &self.editor_agent else {
             return false;
         };
-        let topic = self.bound_topic();
-        let revision = self.editor_revision;
-        if topic.is_none() && self.attachment_send_pending(agent) {
+        if self.attachment_send_pending(agent) {
             return true;
         }
-        self.pending.as_ref().is_some_and(|work| matches!(work, Work::Send(submission)
-            if &submission.id == agent && submission.revision == revision && submission.topic.as_ref().map(|(_, id, _)| id) == topic))
-            || self.send_wait.as_ref().is_some_and(|wait| &wait.id == agent
-                && wait.clear_revision == Some(revision)
-                && wait.topic.as_ref().map(|(_, id, _)| id) == topic)
+        let revision = self.editor_revision;
+        self.pending.as_ref().is_some_and(|work| {
+            matches!(work, Work::Send(submission)
+            if &submission.id == agent && submission.revision == revision)
+        }) || self.send_wait.as_ref().is_some_and(|wait| {
+            &wait.submission.id == agent && wait.submission.revision == revision
+        })
     }
 
     pub(super) fn register_send(&mut self, submission: &super::Submission) -> ReceiptId {
         let key = self.receipt_key();
         self.send_wait = Some(SendWait {
             key,
-            id: submission.id.clone(),
             epoch: self.epoch(&submission.id),
-            clear_revision: Some(submission.revision),
-            chat: submission.topic.is_none().then(|| submission.clone()),
-            topic: submission.topic.clone(),
+            submission: submission.clone(),
         });
         key
     }
@@ -1838,35 +1785,33 @@ impl App {
                 )
             }
             Work::Send(submission) => {
-                if submission.topic.is_none() {
-                    // Apply already-arrived Rows before starting the separate
-                    // transport, then re-check both the held and handler fences.
-                    let caught_up = self.drain_feed();
-                    if epoch.is_some_and(|bound| !self.epoch_current(bound)) {
-                        self.chat_send_not_attempted(
-                            &submission,
-                            "Conversation changed; review the draft before sending",
-                        );
-                        return None;
-                    }
-                    if let Some(reason) = self.attachment_send_block(&submission) {
-                        self.chat_send_not_attempted(&submission, reason);
-                        return None;
-                    }
-                    if let Some(reason) = self.chat_send_dispatch_block(&submission, caught_up) {
-                        self.chat_send_not_attempted(&submission, reason);
-                        return None;
-                    }
-                    if !self.direct_valid_send_fence(&submission) {
-                        self.chat_send_not_attempted(
-                            &submission,
-                            "Project authority changed; draft kept",
-                        );
-                        return None;
-                    }
+                // Apply already-arrived Rows before starting the separate
+                // transport, then re-check both the held and handler fences.
+                let caught_up = self.drain_feed();
+                if epoch.is_some_and(|bound| !self.epoch_current(bound)) {
+                    self.chat_send_not_attempted(
+                        &submission,
+                        "Conversation changed; review the draft before sending",
+                    );
+                    return None;
+                }
+                if let Some(reason) = self.attachment_send_block(&submission) {
+                    self.chat_send_not_attempted(&submission, reason);
+                    return None;
+                }
+                if let Some(reason) = self.chat_send_dispatch_block(&submission, caught_up) {
+                    self.chat_send_not_attempted(&submission, reason);
+                    return None;
+                }
+                if !self.direct_valid_send_fence(&submission) {
+                    self.chat_send_not_attempted(
+                        &submission,
+                        "Project authority changed; draft kept",
+                    );
+                    return None;
                 }
                 let id = submission.id.clone();
-                let shared_reply = submission.topic.is_none() && self.direct_shared_reply(&id);
+                let shared_reply = self.direct_shared_reply(&id);
                 let conversation_generation = epoch
                     .filter(|bound| self.fresh.available && self.tracked_conversation(bound))
                     .map(|bound| bound.generation);
@@ -1875,29 +1820,6 @@ impl App {
                     move |transport| {
                         if let Some(bundle) = submission.attachments {
                             transport.send_with_attachments(bundle.params)
-                        } else if let Some((route, topic_id, operation_id)) = submission.topic {
-                            match route {
-                                super::TopicSendRoute::Legacy(scope) => {
-                                    transport.topic_send(demi_protocol::topics::TopicSendParams {
-                                        conversation_generation,
-                                        scope,
-                                        topic_id,
-                                        operation_id,
-                                        text: submission.text,
-                                    })
-                                }
-                                super::TopicSendRoute::Director { scope, create } => transport
-                                    .director_topic_send(
-                                        demi_protocol::topics::DirectorTopicSendParams {
-                                            conversation_generation,
-                                            director_id: scope.director_id,
-                                            topic_id,
-                                            operation_id,
-                                            text: submission.text,
-                                            create,
-                                        },
-                                    ),
-                            }
                         } else {
                             transport.send_with_fences(
                                 submission.id,
@@ -2528,14 +2450,11 @@ impl App {
                 let Some(wait) = self
                     .send_wait
                     .as_ref()
-                    .filter(|wait| wait.key == key && wait.id == id)
+                    .filter(|wait| wait.key == key && wait.submission.id == id)
                 else {
                     return;
                 };
-                let attachment = wait
-                    .chat
-                    .as_ref()
-                    .and_then(|chat| chat.attachments.as_ref());
+                let attachment = wait.submission.attachments.as_ref();
                 // This RPC only admits a direct send to an idle, running
                 // agent. Never infer take-back identity from an unexpected
                 // disposition or let an unexpected queue admission resend.
@@ -2569,11 +2488,7 @@ impl App {
                             Severity::Info,
                             "Not sent · conversation changed; review the draft before sending",
                         );
-                    } else if let Some(bundle) = wait
-                        .chat
-                        .as_ref()
-                        .and_then(|chat| chat.attachments.as_ref())
-                    {
+                    } else if let Some(bundle) = wait.submission.attachments.as_ref() {
                         self.clear_accepted_attachment_draft(&bundle.params, None);
                         self.notice(
                             Severity::Info,
@@ -2584,27 +2499,17 @@ impl App {
                     }
                     return;
                 }
-                if let Some(topic) = wait.topic {
-                    let refresh = current && caught_up && self.telemetry_current();
-                    self.complete_topic_send(topic, wait.clear_revision, result, refresh);
-                    self.dirty = true;
-                    return;
-                }
                 let name = self.agent_name(&id);
                 match result {
                     Ok(disposition) => {
-                        if let Some(bundle) = wait
-                            .chat
-                            .as_ref()
-                            .and_then(|chat| chat.attachments.as_ref())
-                        {
+                        if let Some(bundle) = wait.submission.attachments.as_ref() {
                             self.clear_send_failure_notice(&id);
                             self.clear_accepted_attachment_draft(
                                 &bundle.params,
-                                wait.clear_revision,
+                                Some(wait.submission.revision),
                             );
-                        } else if let Some(revision) = wait.clear_revision {
-                            self.clear_sent_draft(&id, revision);
+                        } else {
+                            self.clear_sent_draft(&id, wait.submission.revision);
                         }
                         if disposition == Disposition::Queued {
                             self.notice(Severity::Info, format!("Message queued for {name}"));
@@ -2625,14 +2530,12 @@ impl App {
                         );
                     }
                     Err(OperationError::Unconfirmed(error)) => {
-                        if let Some(submission) = wait.chat {
-                            self.chat_send_unconfirmed(
-                                submission,
-                                wait.epoch.generation,
-                                name,
-                                error,
-                            );
-                        }
+                        self.chat_send_unconfirmed(
+                            wait.submission,
+                            wait.epoch.generation,
+                            name,
+                            error,
+                        );
                     }
                 }
             }
@@ -2914,14 +2817,10 @@ impl App {
     /// Switches the composer to the selected agent. Keep the whole editor
     /// with its draft so undo cannot pull another agent's text into this pane.
     pub(super) fn sync_editor_agent(&mut self) {
-        let topic = self.topic_id().cloned();
-        if self.editor_agent == self.selected && self.bound_topic() == topic.as_ref() {
+        if self.editor_agent == self.selected {
             return;
         }
-        let agent_changed = self.editor_agent != self.selected;
-        if agent_changed {
-            self.desk_agent_changed();
-        }
+        self.desk_agent_changed();
         if let Some(previous) = self.editor_agent.as_ref()
             && let Some(root) = self.director_root_for(previous)
         {
@@ -2930,19 +2829,13 @@ impl App {
         // Retargeting ends this composer visit, even for an A → B → A round trip.
         self.dismiss_pickers();
         self.popup.deferred_slash = None;
-        if topic.is_some() || self.bound_topic().is_some() {
-            self.dismiss_panel();
-        }
         if let Some(leader) = &mut self.leader {
             leader.stash_target = None;
         }
 
         let was_unbound = self.editor_agent.is_none();
         self.editor.finish_edit();
-        let stored_topic = self.store_bound_topic_draft();
-        if let Some(previous) = self.editor_agent.take()
-            && !stored_topic
-        {
+        if let Some(previous) = self.editor_agent.take() {
             self.leave_attachment_chat(&previous);
             self.drafts.insert(
                 previous,
@@ -2953,9 +2846,7 @@ impl App {
             );
         }
 
-        if let Some(topic) = self.topic_id().cloned() {
-            self.restore_target_topic_draft(topic);
-        } else if let Some(next) = self.selected.clone() {
+        if let Some(next) = self.selected.clone() {
             if let Some(draft) = self.drafts.remove(&next) {
                 self.editor = draft.editor;
                 self.editor_revision = draft.revision;
@@ -2968,9 +2859,7 @@ impl App {
         }
         self.editor_agent = self.selected.clone();
         self.request_catalog();
-        if agent_changed {
-            self.refresh_visible_desk_updates();
-        }
+        self.refresh_visible_desk_updates();
         self.dirty = true;
     }
 
@@ -2983,7 +2872,7 @@ impl App {
     }
 
     pub(super) fn clear_chat_revision(&mut self, id: &AgentId, revision: u64) {
-        if self.editor_agent.as_ref() == Some(id) && self.bound_topic().is_none() {
+        if self.editor_agent.as_ref() == Some(id) {
             if self.editor_revision == revision {
                 // Keep the mode: a late reply must not undo an Esc pressed
                 // while this send was in flight.
@@ -3111,13 +3000,12 @@ impl App {
             return 0;
         }
 
-        let (editor, revision) =
-            if self.editor_agent.as_ref() == Some(id) && self.bound_topic().is_none() {
-                (&mut self.editor, &mut self.editor_revision)
-            } else {
-                let draft = self.drafts.entry(id.clone()).or_default();
-                (&mut draft.editor, &mut draft.revision)
-            };
+        let (editor, revision) = if self.editor_agent.as_ref() == Some(id) {
+            (&mut self.editor, &mut self.editor_revision)
+        } else {
+            let draft = self.drafts.entry(id.clone()).or_default();
+            (&mut draft.editor, &mut draft.revision)
+        };
         // As in Pi: the queued messages first, then whatever was being typed.
         let draft = editor.text();
         let mut restored = cleared.join("\n\n");

@@ -5,8 +5,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::agent::{AgentRow, Lifecycle, ReportOutcome, Role, RunStatus};
 use demi_protocol::chat::{
-    ChatBlockKey, ChatBlockKind, ChatLeadState, ChatStateParams, ChatStateV2 as ChatState,
-    ChatTopicLinkV2 as ChatTopicLink, SetChatBlockSeenParams, SetChatPresentationParams,
+    ChatBlockKey, ChatBlockKind, ChatLeadState, ChatState, ChatStateParams, HistoricalTopicBlock,
+    SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::{AgentId, DeliveryId};
@@ -59,7 +59,7 @@ pub(super) struct Chat {
     pub(super) keys: HashMap<ItemId, ChatBlockKey>,
     // Opening keys are lookup-only; they never become durable read targets.
     topic_openings: HashSet<ChatBlockKey>,
-    topic_links: HashMap<ChatBlockKey, ChatTopicLink>,
+    historical_topic_blocks: HashMap<ChatBlockKey, HistoricalTopicBlock>,
     pub(super) lead: Option<ChatLeadState>,
     pub(super) all_activity: bool,
     explicit: Option<ChatBlockIntent>,
@@ -170,20 +170,20 @@ fn topic_opening_keys(entries: &[TranscriptEntry]) -> HashSet<ChatBlockKey> {
         .collect()
 }
 
-fn confirmed_topic_links(
+fn confirmed_historical_topic_blocks(
     request: &ChatStateParams,
-    links: Vec<ChatTopicLink>,
-) -> impl Iterator<Item = (ChatBlockKey, ChatTopicLink)> {
+    blocks: Vec<HistoricalTopicBlock>,
+) -> impl Iterator<Item = (ChatBlockKey, HistoricalTopicBlock)> {
     let mut unique = HashMap::new();
-    for link in links {
-        if request.keys.contains(&link.key)
+    for block in blocks {
+        if request.keys.contains(&block.key)
             && matches!(
-                link.key.kind,
+                block.key.kind,
                 ChatBlockKind::User | ChatBlockKind::Assistant
             )
         {
-            let key = link.key.clone();
-            let value = (link.link.scope.director_id == request.id).then_some(link);
+            let key = block.key.clone();
+            let value = (block.director_id == request.id).then_some(block);
             unique
                 .entry(key)
                 .and_modify(|slot| *slot = None)
@@ -192,7 +192,7 @@ fn confirmed_topic_links(
     }
     unique
         .into_iter()
-        .filter_map(|(key, link)| Some((key, link?)))
+        .filter_map(|(key, block)| Some((key, block?)))
 }
 
 impl App {
@@ -226,6 +226,9 @@ impl App {
 
     pub(super) fn reset_chat(&mut self) {
         self.transcript.view.set_report_outcomes(HashMap::new());
+        self.transcript
+            .view
+            .set_historical_topic_blocks(&HashMap::new());
         self.chat = Chat {
             visit: self.chat.visit.wrapping_add(1),
             refresh: true,
@@ -459,13 +462,13 @@ impl App {
         self.transcript.view.set_indexed_chat_blocks(indexed);
         self.transcript.view.set_chat_blocks(folds);
         self.transcript.view.set_report_outcomes(report_outcomes);
-        self.transcript.view.set_topic_links(&self.chat.topic_links);
+        self.transcript
+            .view
+            .set_historical_topic_blocks(&self.chat.historical_topic_blocks);
     }
 
     pub(super) fn chat_presentation_available(&self) -> bool {
-        // Topics display their own exchange history, not the director transcript.
         matches!(self.focus, Focus::Transcript | Focus::Input)
-            && self.topic_id().is_none()
             && self.chat_transcript_selected()
             && !self.key_desk_is_open()
     }
@@ -509,16 +512,8 @@ impl App {
                 && self.chat.painted_link.as_ref() == Some(&painted)
             {
                 self.project_layout_only();
-                match painted.2 {
-                    GeneralLink::Topic(link) => {
-                        if !self.open_topic_link_v2(&link.scope, &link.topic_id) {
-                            self.notice(Severity::Info, "This topic is no longer available");
-                        }
-                    }
-                    GeneralLink::Lead { director, lead } => {
-                        self.open_general_lead_link(&director, lead);
-                    }
-                }
+                let GeneralLink::Lead { director, lead } = painted.2;
+                self.open_general_lead_link(&director, lead);
             }
         } else if self.transcript.view.local_message_fold(item).is_some() {
             if self.chat.indicators.iter().any(|hit| {
@@ -743,10 +738,7 @@ impl App {
     }
 
     fn visible_general_link(&self) -> Option<(ItemId, usize, GeneralLink)> {
-        if !self.can_use_chat_controls()
-            || !self.chat_viewport_available()
-            || self.active_topic().is_some()
-        {
+        if !self.can_use_chat_controls() || !self.chat_viewport_available() {
             return None;
         }
         let view = &self.transcript.view;
@@ -938,16 +930,18 @@ impl App {
             }
         }
         // Each response replaces evidence for these exact keys, including
-        // absent/uncertain links; it cannot classify other loaded rows.
-        let mut topic_links = std::mem::take(&mut self.chat.topic_links);
-        topic_links.retain(|key, _| !request.params.keys.contains(key));
+        // absent/uncertain proof; it cannot classify other loaded rows.
+        self.chat
+            .historical_topic_blocks
+            .retain(|key, _| !request.params.keys.contains(key));
         if let Ok(state) = &mut result {
-            topic_links.extend(confirmed_topic_links(
-                &request.params,
-                std::mem::take(&mut state.topic_links),
-            ));
+            self.chat
+                .historical_topic_blocks
+                .extend(confirmed_historical_topic_blocks(
+                    &request.params,
+                    std::mem::take(&mut state.historical_topic_blocks),
+                ));
         }
-        self.chat.topic_links = topic_links;
         let Ok(state) = result else {
             self.install_chat_blocks();
             return;
@@ -1240,14 +1234,14 @@ mod tests {
     }
 
     #[test]
-    fn hinted_topic_openings_are_lookup_only_and_links_require_exact_requested_keys() {
-        use demi_protocol::topics::{TopicLink, TopicScope};
+    fn hinted_topic_openings_are_lookup_only_and_proof_requires_exact_requested_keys() {
+        use demi_protocol::{meta::TopicLink, project::ProjectScope};
         let root = AgentId::from("selected");
         let opening = ChatBlockKey::from_transcript(ChatBlockKind::User, "opening".into()).unwrap();
         let answer =
             ChatBlockKey::from_transcript(ChatBlockKind::Assistant, "answer".into()).unwrap();
         let link = TopicLink {
-            scope: TopicScope {
+            scope: ProjectScope {
                 director_id: root.clone(),
                 lead_id: "lead".into(),
             },
@@ -1270,19 +1264,20 @@ mod tests {
             id: root,
             keys: vec![opening.clone(), answer.clone()],
         };
-        let claim = |key| ChatTopicLink {
+        let claim = |key| HistoricalTopicBlock {
             key,
-            link: link.clone().into(),
-            title: "Exact topic".into(),
+            director_id: link.scope.director_id.clone(),
+            lead_id: Some(link.scope.lead_id.clone()),
+            operation_id: link.operation_id.clone(),
         };
         let forged =
             claim(ChatBlockKey::from_transcript(ChatBlockKind::User, "adjacent".into()).unwrap());
         let mut foreign = claim(answer.clone());
-        foreign.link.scope.director_id = "wrong".into();
+        foreign.director_id = "wrong".into();
         let opening_claim = claim(opening.clone());
         let answer_claim = claim(answer.clone());
         assert_eq!(
-            confirmed_topic_links(
+            confirmed_historical_topic_blocks(
                 &request,
                 vec![opening_claim.clone(), answer_claim.clone(), forged]
             )
@@ -1294,8 +1289,11 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            confirmed_topic_links(&request, vec![opening_claim.clone(), foreign, answer_claim])
-                .collect::<Vec<_>>(),
+            confirmed_historical_topic_blocks(
+                &request,
+                vec![opening_claim.clone(), foreign, answer_claim]
+            )
+            .collect::<Vec<_>>(),
             [(opening, opening_claim)],
         );
     }
@@ -1433,9 +1431,7 @@ mod tests {
             request,
             Ok(ChatState {
                 all_activity: true,
-                blocks: vec![],
-                topic_links: vec![],
-                lead: None,
+                ..ChatState::default()
             }),
         );
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -1457,57 +1453,41 @@ mod tests {
     }
 
     #[test]
-    fn painted_general_link_opens_only_the_exact_topic_without_receipt_or_send() {
-        use crate::app::host::{DeskRead, DeskReadResult};
+    fn historical_topic_proof_only_masks_exact_rows_and_fails_open_on_refresh() {
         use crate::app::test_support::row;
         use crate::app::{Snapshot, Transcript};
-        use demi_protocol::topics::{ProjectTopic, TopicLink, TopicScope};
+        use demi_protocol::meta::{TopicLinkV2, TopicScopeV2};
         use ratatui::{Terminal, backend::TestBackend};
 
         let mut director = row("director");
         director.role = Role::Director;
-        let mut lead = row("lead");
-        lead.parent_id = Some(director.id.clone());
+        let id = director.id.clone();
         let mut app = App::default();
         app.link.state = Link::Up;
         app.link.connected = true;
         app.apply_snapshot(Ok(Snapshot {
-            primary_director_id: Some(director.id.clone()),
-            agents: vec![director, lead],
+            primary_director_id: Some(id.clone()),
+            agents: vec![director],
             ..Snapshot::default()
         }));
         app.transcript.agent = app.selected.clone();
         app.transcript.hydration = Hydration::Ready(None);
-        let scope = TopicScope {
-            director_id: "director".into(),
-            lead_id: "lead".into(),
-        };
-        let topic = ProjectTopic {
-            scope: scope.clone(),
-            id: "exact".into(),
-            title: "Duplicate title".into(),
-        };
-        let other = ProjectTopic {
-            id: "other".into(),
-            ..topic.clone()
-        };
-        app.desk_read_done(
-            DeskRead::Topics(scope.clone()),
-            Ok(DeskReadResult::Topics(vec![other, topic.clone()])),
-        );
-        let link = TopicLink {
-            scope,
-            topic_id: topic.id.clone(),
-            operation_id: "operation".into(),
-        };
         let hint = DemiMeta {
             origin: Some(Origin::Human),
-            topic_origin: Some(link.clone()),
+            topic_origin_v2: Some(TopicLinkV2 {
+                scope: TopicScopeV2 {
+                    director_id: id.clone(),
+                    lead_id: None,
+                },
+                topic_id: "historical".into(),
+                operation_id: "operation".into(),
+            }),
             ..Default::default()
         };
         app.transcript.model = Transcript::from_entries(vec![
             message(true, "opening", hint),
             message(false, "reply", DemiMeta::default()),
+            message(false, "other", DemiMeta::default()),
         ]);
         app.transcript.reset_entries();
         app.rebuild_chat_keys();
@@ -1515,45 +1495,48 @@ mod tests {
         let Some(Work::ChatState(request)) = app.chat_work() else {
             panic!("exact lookup")
         };
-        assert_eq!(request.params.keys.len(), 2);
-        let response = |confirmed| ChatState {
-            all_activity: false,
-            blocks: vec![],
-            topic_links: if confirmed {
-                request
-                    .params
-                    .keys
-                    .iter()
-                    .map(|key| ChatTopicLink {
-                        key: key.clone(),
-                        link: link.clone().into(),
-                        title: topic.title.clone(),
-                    })
-                    .collect()
-            } else {
-                vec![]
-            },
-            lead: None,
+        assert_eq!(request.params.keys.len(), 3);
+        let response = || ChatState {
+            historical_topic_blocks: request
+                .params
+                .keys
+                .iter()
+                .filter(|key| key.id != "other")
+                .map(|key| HistoricalTopicBlock {
+                    key: key.clone(),
+                    director_id: id.clone(),
+                    lead_id: None,
+                    operation_id: "operation".into(),
+                })
+                .collect(),
+            ..ChatState::default()
         };
         let lookup = || ChatStateRequest {
             visit: request.visit,
             params: request.params.clone(),
         };
         let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
-        app.chat_state_loaded(lookup(), Ok(response(true)));
-        app.transcript.view.focused = Some(0);
+        app.chat_state_loaded(lookup(), Ok(response()));
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        assert!(app.chat.painted_link.is_some());
-        app.chat_state_loaded(lookup(), Ok(response(false)));
-        app.enter_chat_block();
-        assert!(app.topic_id().is_none()); // The stale paint has no authority.
-        app.chat_state_loaded(lookup(), Ok(response(true)));
-        app.transcript.view.focused = Some(0);
+        let presented = |app: &App| {
+            app.transcript
+                .view
+                .fully_visible_items(100)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(presented(&app), [2]); // Identical text at a different key remains.
+        assert!(app.chat.painted_link.is_none());
+        assert!(app.chat.explicit.is_none());
+
+        app.chat_state_loaded(lookup(), Err("unavailable".into()));
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        app.enter_chat_block();
-        assert_eq!(app.topic_id(), Some(&topic.id));
-        assert_eq!(app.selected, Some("director".into()));
-        assert!(app.pending.is_none() && app.chat.explicit.is_none());
+        assert_eq!(presented(&app), [0, 1, 2]);
+
+        app.reset_chat();
+        app.chat_state_loaded(lookup(), Ok(response())); // Response from the earlier visit.
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(presented(&app), [0, 1, 2]);
     }
 
     #[test]

@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, DeliveryId};
 use crate::project::LeadReplyHistoryItem;
-use crate::topics::{TopicLink, TopicLinkV2};
 
 /// Advertised by owner CLI/TUI connections that support durable Quiet Chat.
 pub const CAPABILITY: &str = "chat.quiet.v1";
@@ -76,66 +75,30 @@ pub struct SetChatBlockSeenParams {
 }
 
 /// Durable owner-only Quiet Chat state, with one answer per deduped requested key.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatState {
     pub all_activity: bool,
     pub blocks: Vec<ChatBlockState>,
-    /// Authoritative topic witnesses for requested transcript keys only.
+    /// Frozen proof for requested transcript keys only. No navigation target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub topic_links: Vec<ChatTopicLink>,
+    pub historical_topic_blocks: Vec<HistoricalTopicBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<ChatLeadState>,
 }
 
-/// One verified topic opening or paired settled reply in the director's chat.
+/// A previously verified opening or paired settled reply. Quiet may omit the
+/// block, but this proof grants no authority, receipt or conversation route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ChatTopicLink {
+pub struct HistoricalTopicBlock {
     pub key: ChatBlockKey,
-    pub link: TopicLink,
-    pub title: String,
-}
-
-/// Owner state with authoritative topic links for both immutable origins.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatStateV2 {
-    pub all_activity: bool,
-    pub blocks: Vec<ChatBlockState>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub topic_links: Vec<ChatTopicLinkV2>,
+    pub director_id: AgentId,
+    /// The immutable project origin, if any (not a mutable association).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lead: Option<ChatLeadState>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatTopicLinkV2 {
-    pub key: ChatBlockKey,
-    pub link: TopicLinkV2,
-    pub title: String,
-}
-
-impl From<ChatTopicLink> for ChatTopicLinkV2 {
-    fn from(link: ChatTopicLink) -> Self {
-        Self {
-            key: link.key,
-            link: link.link.into(),
-            title: link.title,
-        }
-    }
-}
-
-impl From<ChatState> for ChatStateV2 {
-    fn from(state: ChatState) -> Self {
-        Self {
-            all_activity: state.all_activity,
-            blocks: state.blocks,
-            topic_links: state.topic_links.into_iter().map(Into::into).collect(),
-            lead: state.lead,
-        }
-    }
+    pub lead_id: Option<AgentId>,
+    /// Opaque equality witness to check pairing and order across loaded blocks.
+    pub operation_id: String,
 }
 
 /// State of one exact requested block.

@@ -1,17 +1,12 @@
 {
   "title": "Project",
-  "caption": "The workspace-free owner-led lead uses the same Project menu as other project contexts. With its lead row selected, r renames the project; n still opens a project-origin discussion and w reads the lead’s own cwd.",
+  "caption": "The workspace-free owner-led lead uses the same Project menu as other project contexts. With its lead row selected, r renames the project and w reads the lead’s own cwd.",
   "note": "The bound repository source is not this lead’s cwd or a managed workspace. Workspace details may show No managed workspace. External review is unavailable here and is not inferred from the selected repository; it requires an eligible exact original lead with its own managed workspace. The Overview selection never retargets a command to a child.",
   "actions": [
     [
       "l",
       "Look at this lead",
       "lightlead"
-    ],
-    [
-      "n",
-      "Discuss with Demi",
-      "newtopic"
     ],
     [
       "r",
@@ -53,13 +48,13 @@
     "54": [
       "{pine-bold}Project{} {muted}Atlas · You handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -83,13 +78,13 @@
     "p": [
       "{pine-bold}Project{} {muted}Atlas · You handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -125,13 +120,13 @@
     "k": [
       "{pine-bold}Project{} {muted}Atlas · You handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -149,13 +144,13 @@
     "80": [
       "{pine-bold}Project{} {muted}Atlas · You handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -175,13 +170,13 @@
     "120": [
       "{pine-bold}Project{} {muted}Atlas · You handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",

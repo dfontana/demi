@@ -979,6 +979,173 @@ fn wait_marker(digest: &str) -> Value {
     wait_marker_for(lane(), digest)
 }
 
+// Keep the old raw wire spellings in fixtures. The current encoder has
+// no way to submit a topic prompt or generate either of these annotations.
+fn historical_topic_input(key: &str) -> Value {
+    let mut scope = json!({"directorId":"root"});
+    if key == "topicOrigin" {
+        scope["leadId"] = json!("lead");
+    }
+    let mut prompt =
+        json!({"type":"prompt","id":"d1","message":BODY,"_meta":{"demi":{"origin":"human"}}});
+    prompt["_meta"]["demi"][key] = json!({
+        "scope":scope,
+        "topicId":"01KAZZR04G0000000000000001",
+        "operationId":"01KAZZR04G0000000000000002"
+    });
+    prompt
+}
+
+#[test]
+fn legacy_topic_journal_proves_only_the_opening_even_after_a_witnessed_wait() {
+    for key in ["topicOrigin", "topicOriginV2"] {
+        let mut c = codec();
+        let mut transcript = Transcript::default();
+        ready(&mut c);
+        let input = historical_topic_input(key);
+        c.decode_input(input.to_string().as_bytes(), Timestamp(1));
+        witnessed(&mut c, "d1", "started", 1);
+        let user = user(BODY, 3);
+        let events: Vec<_> = opening(&user).iter().flat_map(|r| out(&mut c, r)).collect();
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            Decoded::Review(demi_adapters::driver::ReviewWitness::Input(Some(_)))
+        )));
+        let [chunk] = <[_; 1]>::try_from(
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Decoded::Event(AgentEvent::Update(SessionUpdate::UserMessageChunk(chunk))) => {
+                        Some(chunk)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(chunk.message_id.as_ref().unwrap().to_string(), "L1u1");
+        assert_eq!(
+            chunk.meta.as_ref().unwrap()["demi"],
+            input["_meta"]["demi"],
+            "{key}"
+        );
+        assert!(DemiMeta::read(chunk.meta.as_ref()).topic_link().is_some());
+
+        let wait = wait_marker(&format!("{:x}", Sha256::digest(BODY.as_bytes())));
+        let tool = tool_turn(&mut c, &mut transcript, "wait", &[wait]);
+        let assistant = complete_assistant("Raw historical reply");
+        for record in assistant_records(&assistant) {
+            apply(&mut c, &mut transcript, &record);
+        }
+        apply(
+            &mut c,
+            &mut transcript,
+            &json!({"type":"agent_end","messages":[user,tool[0],tool[1],assistant],"willRetry":false}),
+        );
+        apply(&mut c, &mut transcript, &marker("settled", 1));
+        let events = out(&mut c, &json!({"type":"agent_settled","aborted":false}));
+        let [settlement] = <[_; 1]>::try_from(
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Decoded::Settled(s) => Some(s),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(settlement.text, "Raw historical reply");
+        assert!(settlement.report.is_none());
+        for e in events {
+            if let Decoded::Event(AgentEvent::Update(update)) = e {
+                transcript.apply(Timestamp(2), &update);
+            }
+        }
+        assert_eq!(
+            replies(&transcript),
+            [("Raw historical reply", None)],
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn malformed_or_mixed_legacy_topic_journals_do_not_prove_a_source() {
+    for (key, other) in [
+        ("topicOrigin", "topicOriginV2"),
+        ("topicOriginV2", "topicOrigin"),
+    ] {
+        for scenario in [
+            "bad origin",
+            "wrong director",
+            "null marker",
+            "both origins",
+            "second null",
+            "relay",
+            "notice",
+            "reply",
+            "attachment",
+            "streaming",
+            "queued",
+            "rewritten",
+            "competing prompt",
+            "log gap",
+        ] {
+            let mut c = codec();
+            ready(&mut c);
+            let mut input = historical_topic_input(key);
+            let meta = &mut input["_meta"]["demi"];
+            match scenario {
+                "bad origin" => meta["origin"] = json!("agent"),
+                "wrong director" => meta[key]["scope"]["directorId"] = json!("elsewhere"),
+                "null marker" => meta[key] = Value::Null,
+                "both origins" => {
+                    meta[other] = historical_topic_input(other)["_meta"]["demi"][other].clone()
+                }
+                "second null" => meta[other] = Value::Null,
+                "relay" => meta["projectResult"] = json!(lane()),
+                "notice" => {
+                    meta["coordinationNotice"] =
+                        json!({"directorId":"root","leadId":"lead","kind":"handback"})
+                }
+                "reply" => meta["projectReplyTo"] = json!({"project":lane(),"sourceId":"other"}),
+                "attachment" => meta["attachmentPromptExcerpt"] = json!("private name"),
+                "streaming" => input["streamingBehavior"] = json!("followUp"),
+                _ => {}
+            }
+            c.decode_input(input.to_string().as_bytes(), Timestamp(1));
+            if scenario == "competing prompt" {
+                submit(&mut c, &send(Origin::Human));
+            }
+            let disposition = if scenario == "queued" {
+                "queued"
+            } else {
+                "started"
+            };
+            witnessed(&mut c, "d1", disposition, 1);
+            if scenario == "log gap" {
+                c.history_gap();
+            }
+            let mut records = opening(&user(BODY, 3));
+            if scenario == "rewritten" {
+                records[3]["message"]["content"][0]["text"] = json!("A different body");
+            }
+            let [(text, meta)] = <[_; 1]>::try_from(users(&mut c, &records)).unwrap();
+            assert!(!text.is_empty());
+            assert!(
+                meta.topic_origin.is_none() && meta.topic_origin_v2.is_none(),
+                "{key}: {scenario}"
+            );
+            assert!(
+                meta.project_result.is_none()
+                    && meta.coordination_notice.is_none()
+                    && meta.project_reply_to.is_none(),
+                "{key}: {scenario}"
+            );
+        }
+    }
+}
+
 #[test]
 fn worker_wait_projects_one_nested_child_reply_with_existing_witnesses() {
     let project = nested_lane();

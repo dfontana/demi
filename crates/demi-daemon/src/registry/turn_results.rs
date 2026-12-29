@@ -84,8 +84,7 @@ fn decode_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
 impl Registry {
     /// Idempotent even if demid dies before advancing last_seq. Old replay
     /// records never call this, so upgrading does not replay historical results.
-    #[cfg(test)]
-    pub fn settle(
+    pub(crate) fn settle(
         &self,
         a: &AgentRecord,
         launch: u32,
@@ -93,20 +92,6 @@ impl Registry {
         at: Timestamp,
         s: demi_adapters::driver::Settlement,
         owner_prompt: Option<String>,
-    ) -> Result<()> {
-        self.settle_with_topic(a, launch, seq, at, s, owner_prompt, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn settle_with_topic(
-        &self,
-        a: &AgentRecord,
-        launch: u32,
-        seq: u64,
-        at: Timestamp,
-        s: demi_adapters::driver::Settlement,
-        owner_prompt: Option<String>,
-        topic: Option<&demi_adapters::driver::TopicReplyWitness>,
     ) -> Result<()> {
         self.with_tx(|tx| {
             let turn = settled_through(tx, &a.id)?
@@ -184,9 +169,6 @@ impl Registry {
                     "INSERT INTO result_routes(result_id,parent_id,state) VALUES (?1,?2,?3)",
                     params![id, recipient, DeliveryState::Pending],
                 )?;
-                if let Some(witness) = topic {
-                    super::topics::record_reply(tx, witness, &result, launch, &id)?;
-                }
                 if edge.is_some_and(|e| e.root == e.parent) {
                     tx.execute("INSERT INTO lead_reply_attention(result_id) VALUES (?1)", [id])?;
                 }

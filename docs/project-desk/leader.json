@@ -36,7 +36,6 @@
     "label": "Project · lead chat",
     "commands": {
       "l": "Look at lead",
-      "n": "Discuss with Demi",
       "h": "Project handler",
       "c": "Handler status",
       "a": "Artifacts",
@@ -49,7 +48,6 @@
     "label": "Project · owner-led Overview",
     "commands": {
       "l": "Look at lead",
-      "n": "Discuss with Demi",
       "r": "Rename",
       "h": "Project handler",
       "c": "Handler status",
@@ -108,7 +106,6 @@
     "label": "Project · Overview",
     "commands": {
       "l": "Look at lead",
-      "n": "Discuss with Demi",
       "r": "Rename",
       "h": "Project handler",
       "c": "Handler status",

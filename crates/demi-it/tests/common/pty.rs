@@ -888,7 +888,6 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                         demi_protocol::chat::CAPABILITY,
                         demi_protocol::project::CAPABILITY,
                         demi_protocol::project::REPORTS_CAPABILITY,
-                        demi_protocol::topics::TOPICS_CAPABILITY,
                     ]
                 } else if mode == "feedback-panel-late" {
                     // This fixture serves the exact parent-board read while
@@ -979,7 +978,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                             link: None,
                         })
                         .collect(),
-                    topic_links: Vec::new(),
+                    historical_topic_blocks: Vec::new(),
                     lead: None,
                 })
             }

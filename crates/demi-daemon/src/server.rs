@@ -57,9 +57,6 @@ use crate::registry::{
     AgentRecord, ChatWriteError, RequestState, Transfer, TxError, WorkspaceRecord,
 };
 
-#[path = "topics_rpc.rs"]
-mod topics_rpc;
-
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 type RpcResult = std::result::Result<Value, RpcError>;
@@ -1150,9 +1147,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
                 capabilities.push(project::PROJECT_LAUNCH_OPTIONS_CAPABILITY.into());
             }
         }
-        capabilities.push(demi_protocol::topics::TOPICS_CAPABILITY.into());
         capabilities.push(project::REPORTS_CAPABILITY.into());
-        capabilities.push(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_PARK_CAPABILITY.into());
     }
@@ -1648,7 +1643,6 @@ async fn call(
     if matches!(
         method,
         rpc_method::CHAT_STATE
-            | rpc_method::CHAT_STATE_V2
             | rpc_method::CHAT_SET_PRESENTATION
             | rpc_method::CHAT_SET_BLOCK_SEEN
     ) && !is_owner_client(caller_kind, caller_id.as_ref())
@@ -1660,19 +1654,21 @@ async fn call(
         rpc_method::PROJECT_NEW_LEAD_REPLIES
             | rpc_method::PROJECT_SEE_LEAD_REPLIES
             | rpc_method::PROJECT_LEAD_REPLY_HISTORY
+            | rpc_method::PROJECT_UPDATE_CHECKPOINTS
+            | rpc_method::PROJECT_REPORT
+            | rpc_method::PROJECT_ACK_UPDATES
     ) && !is_owner_client(caller_kind, caller_id.as_ref())
     {
         return Err(no_effect(
             NoEffect::Refused,
-            "lead reply attention is owner-only",
+            "lead reply attention and Updates are owner-only",
         ));
     }
     let owner = is_owner_client(caller_kind, caller_id.as_ref());
-    // Protocol-9 TUIs without a draft fence only know generation zero.
+    // A TUI send without a draft fence only knows generation zero.
     // Let the actor compare in mailbox order, including during Fresh shutdown.
     let implicit_send_generation =
         (caller_id.is_none() && caller_kind == Some(ClientKind::Tui)).then_some(0);
-    let topic = |p| topics_rpc::dispatch(d, method, p, owner, implicit_send_generation);
     match method {
         rpc_method::PROJECT_MCP_CATALOG => {
             require_project_owner(owner)?;
@@ -1777,17 +1773,22 @@ async fn call(
                 .await
                 .map_err(transaction_write_error)?)
         }
-        rpc_method::DIRECTOR_TOPICS => topic(p).await,
-        rpc_method::DIRECTOR_TOPIC_HISTORY => topic(p).await,
-        rpc_method::DIRECTOR_TOPIC_SEND => topic(p).await,
-        rpc_method::DIRECTOR_TOPIC_RENAME => topic(p).await,
-        rpc_method::DIRECTOR_TOPIC_LINK => topic(p).await,
-        rpc_method::PROJECT_TOPICS => topic(p).await,
-        rpc_method::PROJECT_TOPIC_CREATE => topic(p).await,
-        rpc_method::PROJECT_TOPIC_HISTORY => topic(p).await,
-        rpc_method::PROJECT_TOPIC_SEND => topic(p).await,
-        rpc_method::PROJECT_UPDATE_CHECKPOINTS => topic(p).await,
-        rpc_method::PROJECT_REPORT => topic(p).await,
+        rpc_method::PROJECT_UPDATE_CHECKPOINTS => {
+            ok(d.reg.project_updates(params(p)?).map_err(refused)?)
+        }
+        rpc_method::PROJECT_REPORT => ok(d.reg.project_report(params(p)?).map_err(refused)?),
+        rpc_method::PROJECT_ACK_UPDATES => {
+            let p: project::AckUpdatesParams = params(p)?;
+            let director = p.director_id.clone();
+            let receipt = d
+                .reg
+                .acknowledge_updates(p)
+                .map_err(transaction_write_error)?;
+            if !receipt.is_empty() {
+                d.publish_replayed_row(&director);
+            }
+            ok(receipt)
+        }
         rpc_method::PROJECT_REPLY_HANDOFF => {
             require_authority_owner(caller_kind, caller_id.as_ref())?;
             let params: project::HandoffReplyParams = params(p)?;
@@ -1807,7 +1808,6 @@ async fn call(
             d.publish_row(&target.authority.lead_id);
             ok(())
         }
-        rpc_method::PROJECT_ACK_UPDATES => topic(p).await,
         rpc_method::PROJECT_NEW_LEAD_REPLIES => {
             let p: NewLeadRepliesParams = params(p)?;
             ok(d.reg.new_lead_replies(&p.root_id).map_err(refused)?)
@@ -1827,10 +1827,6 @@ async fn call(
         rpc_method::CHAT_STATE => {
             let p = params::<ChatStateParams>(p)?;
             ok(d.reg.chat_state(&p).map_err(refused)?)
-        }
-        rpc_method::CHAT_STATE_V2 => {
-            let p = params::<ChatStateParams>(p)?;
-            ok(d.reg.chat_state_v2(&p).map_err(refused)?)
         }
         rpc_method::CHAT_SET_PRESENTATION => {
             let p = params::<SetChatPresentationParams>(p)?;
@@ -3740,25 +3736,14 @@ mod tests {
             let hello = response.result.unwrap();
             let caps = hello["capabilities"].as_array().unwrap();
             assert!(!caps.contains(&json!(chat::CAPABILITY)));
-            assert!(!caps.contains(&json!(demi_protocol::topics::TOPICS_CAPABILITY)));
-            assert!(!caps.contains(&json!(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY)));
+            assert!(!caps.contains(&json!(project::REPORTS_CAPABILITY)));
             for method in [
                 rpc_method::CHAT_STATE,
-                rpc_method::CHAT_STATE_V2,
-                rpc_method::DIRECTOR_TOPICS,
-                rpc_method::DIRECTOR_TOPIC_HISTORY,
-                rpc_method::DIRECTOR_TOPIC_SEND,
-                rpc_method::DIRECTOR_TOPIC_RENAME,
-                rpc_method::DIRECTOR_TOPIC_LINK,
                 rpc_method::CHAT_SET_PRESENTATION,
                 rpc_method::CHAT_SET_BLOCK_SEEN,
                 rpc_method::PROJECT_NEW_LEAD_REPLIES,
                 rpc_method::PROJECT_SEE_LEAD_REPLIES,
                 rpc_method::PROJECT_LEAD_REPLY_HISTORY,
-                rpc_method::PROJECT_TOPICS,
-                rpc_method::PROJECT_TOPIC_CREATE,
-                rpc_method::PROJECT_TOPIC_HISTORY,
-                rpc_method::PROJECT_TOPIC_SEND,
                 rpc_method::PROJECT_UPDATE_CHECKPOINTS,
                 rpc_method::PROJECT_REPORT,
                 rpc_method::PROJECT_DISMISS_HANDOFF,
@@ -3806,50 +3791,9 @@ mod tests {
                 .unwrap()
                 .contains(&json!(chat::CAPABILITY))
         );
-        assert!(
-            hello["capabilities"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(demi_protocol::topics::TOPICS_CAPABILITY))
-        );
-        let scope = json!({"directorId":root.id,"leadId":lead.id});
-        let topic = rpc(
-            &mut client,
-            json!({"jsonrpc":"2.0","id":10,"method":rpc_method::PROJECT_TOPIC_CREATE,
-            "params":{"scope":scope,"title":"Release timing"}}),
-        )
-        .await
-        .result
-        .unwrap();
-        let listed = rpc(
-            &mut client,
-            json!({"jsonrpc":"2.0","id":11,"method":rpc_method::PROJECT_TOPICS,
-            "params":scope}),
-        )
-        .await
-        .result
-        .unwrap();
-        assert_eq!(listed, json!([topic]));
-        assert!(
-            hello["capabilities"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY))
-        );
-        let desk = rpc(
-            &mut client,
-            json!({"jsonrpc":"2.0","id":110,"method":rpc_method::DIRECTOR_TOPICS,
-            "params":{"directorId":root.id}}),
-        )
-        .await
-        .result
-        .unwrap();
-        assert!(desk["sessionGuard"].is_string());
-        assert_eq!(
-            desk["topics"],
-            json!([{"directorId":root.id,"id":topic["id"],
-            "title":"Release timing","origin":{"kind":"project","leadId":lead.id}}])
-        );
+        let caps = hello["capabilities"].as_array().unwrap();
+        assert!(!caps.contains(&json!("project.topics.v1")));
+        assert!(!caps.contains(&json!("director.topics.v2")));
         let updates = rpc(
             &mut client,
             json!({"jsonrpc":"2.0","id":12,"method":rpc_method::PROJECT_UPDATE_CHECKPOINTS,

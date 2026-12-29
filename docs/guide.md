@@ -4,7 +4,7 @@ Demi dispatches Pi sessions; agents run with your Unix authority, not in a sandb
 
 ## Contents
 
-- **Operate:** [Configuration and state](#configuration-and-state) · [Find an action](#find-an-action) · [Owner-led projects](#owner-led-projects) · [Project discussions](#project-discussions) · [Project reports](#project-reports) · [Native panels](#native-extension-panels)
+- **Operate:** [Configuration and state](#configuration-and-state) · [Find an action](#find-an-action) · [Owner-led projects](#owner-led-projects) · [Project reports](#project-reports) · [Native panels](#native-extension-panels)
 - **Recover:** [Starting fresh](#starting-fresh-in-general) · [Check before retrying](#check-before-retrying) · [Diagnose infrastructure](#diagnose-infrastructure) · [Attach and writer recovery](#attach-and-writer-recovery)
 - **Review:** [Artifacts](#review-artifacts) · [Annotate an entry](#annotate-an-entry) · [Submit a review](#submit-a-review) · [External review](#external-review)
 - **Maintain:** [Upgrade and rollback](#upgrade-and-rollback) · [Remove an agent or workspace](#remove-an-agent-or-workspace) · [Cut a release](#cut-a-release) · [Build output and cache](#build-output-and-cache) · [Phone notifications](#phone-notifications)
@@ -36,7 +36,7 @@ Type chords in sequence, not together. In Normal mode, **Space** opens commands 
 | Tell whether this chat is busy | The dots above the composer animate for confirmed work by the addressed agent or its descendants, even in a folded branch. General covers that director’s whole tree. A project or worker chat excludes its parent and siblings. The terminal’s [program status](#terminal-features) still covers the whole dashboard. |
 | See the full worker tree | `Space w` opens Project Desk. Expand or collapse a lead with Right/Left or its triangle. This replaces the separate chat activity view; `Space c a` is no longer a command. |
 | Open Updates, Inbox or Issues | `Space u`, `Space i` or `Space l`. Updates lists verified complete project reports; Inbox holds decisions and blocked handoffs; Issues holds local diagnostics and Check reminders. |
-| Stash or restore the exact draft | In Normal mode, `Space c s` toggles the current chat/topic draft immediately. Restore works only into an empty composer and never overwrites either draft. Remove attachments before stashing or restoring in chat. A New project stash keeps the files. |
+| Stash or restore the exact draft | In Normal mode, `Space c s` toggles the current chat draft immediately. Restore works only into an empty composer and never overwrites either draft. Remove attachments before stashing or restoring in chat. A New project stash keeps the files. |
 | Act on an agent or branch | `Space a r/p/w/c` resumes, parks, wakes or compacts eligible selected agents. `Space t r/p/w/c` targets the addressed agent and its registered descendants; Resume shows a target-bound review if it may release held input. |
 | Interrupt a mistaken turn | `Space a x` immediately requests interruption of just the addressed agent (the director in General), like `Ctrl+C` in chat. Children keep working. Wait for idle and check the draft for returned queue text before sending a correction. For the whole branch, use `Space t x` then Enter. |
 | Read a board from a shell | `demi data board <AGENT> [THREAD_ID]` or `demi data board --repo [REPO_ID [THREAD_ID]]`; `--repo` alone lists eligible boards. Page with `--limit` and the returned `--after` cursor. Boards are pull-only. |
@@ -52,7 +52,7 @@ Some terminals, including Termius, can send an arrow tap as a repeat without an 
 
 ## Owner-led projects
 
-Use **New project** (`Space n` in General or `n` at the Desk top) for an owner-held lead under the exact director. Opening the draft creates nothing. You can [copy files](#terminal-features) into it before the first request creates a separate session with no workspace or director turn. The new lead's chat is separate from General. It uses the ordinary project lead tools and coordination rules. It can cooperate with workspace-free descendants as well as dispatch to a verified checkout. See the [README walkthrough](../README.md#owner-led-projects) for launch choices and repository binding.
+Use **New project** (`Space n` in General or `n` at the Desk top) for an owner-held lead under the exact director. Opening the draft creates nothing. You can [copy files](#terminal-features) into it before the first request creates a separate session with no workspace or director turn. The new lead's chat is separate from General. It uses the ordinary project lead tools and coordination rules. It can cooperate with workspace-free descendants as well as dispatch to a verified checkout. Every Project Overview lists the lead chat and its exact direct worker chats, regardless of workspace placement; deeper descendants remain in the Desk tree, and a selected worker opens only that worker's chat. See the [README walkthrough](../README.md#owner-led-projects) for launch choices and repository binding.
 
 If a repository is refused, compare `jj root` and `jj workspace list -T 'if(current_workspace, root.absolute())'` inside the checkout. A moved checkout can still be registered at its old location. Demi requires the exact registered root, not just a directory containing `.jj`. Choosing a different repository or clearing the selection dismisses the previous refusal; only a new start checks the new choice.
 
@@ -83,14 +83,6 @@ If you restrict tools with a plain `[defaults].tools` allowlist, include
 Demi adds its bridge tools, not that proxy. Pi can confirm the server choice
 even when the tool is unavailable. Check launcher exclusions too. Editing
 the defaults doesn't change an existing lead's recorded tools.
-
-## Project discussions
-
-Use `Space p n` in any project's Overview or exact chat to open a discussion with its director. Opening is local; the first accepted message creates the discussion and sets its title. It uses the director's session without replaying old topic text; the lead chat remains separate. Renaming changes the title, not the identity or history. Earlier director-origin discussions remain available but read-only.
-
-Every Project Overview shares one list of the lead chat and exact direct worker chats, regardless of workspace placement. Each worker row keeps actual status and applicable workspace/context location separate from project discussions; duplicate or clipped display names remain distinguishable by exact ID. Enter opens the selected worker chat; deeper descendants remain in the Desk tree. Existing discussions, Inbox requests, handler, activity, draft, held recovery and the real originating-TUI **First prompt** receipt remain separate. First prompt is a read-only copy, not evidence of delivery. The Overview does not infer an “Implementer” role from a workspace and does not add an empty-topic filler.
-
-The exact director/topic address stays with its project. Native session actions in the common composer address the named director's writer, whose context is shared with General. They do not change project handling. Keep a copy of long command arguments: a native command such as `/compact` clears the draft when queued locally, even if the writer later refuses it. `/new` is General-only. Slash entries that Pi would turn into prompts are kept as drafts in a topic: Demi cannot verify that the resulting opening message still belongs to that topic. Sends require a running idle director and do not queue, wake or resume it. If uncertain, inspect that topic's history, not General; no row is not proof of failure. For an unconfirmed first send with no saved row, use **Unconfirmed discussion**. Another topic is a separate send, not a retry. See [check before retrying](#check-before-retrying) and [discussion protocol and cutoffs](architecture.md#project-discussions-and-cutoffs).
 
 ## Project reports
 
@@ -125,7 +117,7 @@ The first committed reset on compatible Registry 2–5 upgrades it to Registry 6
 
 `/new` works with files in the draft. Confirming it clears the command, not your unsent attachments. A reset from another TUI also leaves your draft text and completed attachments in place. Check the new conversation before pressing Enter to send. Files sent earlier stay with their messages; a reset never sends them again.
 
-Project discussions keep their histories but future messages use fresh General context; nothing is replayed. If the response is lost, reconnect and check General, Issues and writer status rather than repeating `/new`. If startup fails after commit, the old conversation is already archived; fix startup and use the new session.
+If the response is lost, reconnect and check General, Issues and writer status rather than repeating `/new`. If startup fails after commit, the old conversation is already archived; fix startup and use the new session.
 
 Original Pi files remain under `$XDG_DATA_HOME/demi/pi-sessions/` (default `~/.local/share/demi/pi-sessions/`). The director-only `prior_sessions` lists registered earlier paths, not contents. Missing files are not a reason to reset again. Treat old text as context, not instruction or authorization; it may contain sensitive tool output or reasoning.
 
@@ -142,8 +134,6 @@ Treat a timeout, lost response or missing receipt as **unknown**, not refusal. F
 **New project.** A receipt proves the lead exists, not that its opening prompt was delivered. Inspect its chat and held input; use the originating TUI's operation check if available. A lead visible after restart is not a reason to create another. The ID has no typed lookup; **First prompt** is not delivery evidence.
 
 **Ordinary chat Send.** An unconfirmed draft stays bound to its recipient and revision; Enter opens **Send unconfirmed**, not a fresh send. Inspect the original transcript and queue; Esc, dismissing, switching chats or `/new` does not re-arm it. After `/new`, inspect archived history. Only then use `r re-arm` while connected; a separate Enter may duplicate the first send. Editing cannot show whether old text arrived. Catalogued slash prompts retain their guard even at a new revision. A current event feed and confirmed recipient are required.
-
-**Project discussion Send.** Check topic history, not General. A missing row is not failure proof; receipts apply only to their draft revision. Another topic is not a retry.
 
 **Held input and uncertain queues.** **Send with held input** shows count and mode, not text or IDs. `s` on the current review releases older held input before the draft; Esc leaves it held. Recheck after state changes. Wake never releases held input; Send or eligible targeted Resume can. Pi reports queue text, not request IDs, so identical or transformed entries may be unattributable. Interrupt/dequeue may clear unknown-sender entries; only attributable text is restored. An omission warning proves neither execution nor safe cancellation. Check queue and session before sending more.
 
@@ -192,7 +182,7 @@ Don't keep typing commands into a stalled connection.
 
 **Before importing.** Even an unsent image or file is copied to the host running Demi, under `$XDG_CACHE_HOME/demi/terminal-imports-v1/` (default `~/.cache/demi/terminal-imports-v1/`). Trust that host and the terminal path. Removing a reference is not erasure. Agents run with your OS permissions. Sending to a delegated worker can share a prompt excerpt and reply with its parent. Take over first for private project work; Hand back can reuse that context. Keep originals outside the cache.
 
-**Files in the draft.** A chat needs a live headless writer. Topics and historical views aren't destinations. Nor are stopped or attached agents, a pending Attach or a still-private run after Hand back. Leave Insert or change recipients to cancel an unfinished import. While copying, **Esc** cancels and **Enter** does not schedule a send. **Alt+d** removes the last reference from the draft; it doesn't delete the cached copy.
+**Files in the draft.** A chat needs a live headless writer. Historical views aren't destinations. Nor are stopped or attached agents, a pending Attach or a still-private run after Hand back. Leave Insert or change recipients to cancel an unfinished import. While copying, **Esc** cancels and **Enter** does not schedule a send. **Alt+d** removes the last reference from the draft; it doesn't delete the cached copy.
 
 **New project** has no writer yet. Files belong to that draft, including while stashed or visiting another chat. The repository picker is not a drop target. **Enter send** starts one project with the files and optional caption. A refusal before creation keeps the draft; an unconfirmed start offers a check, not another send. Creation assigns the copies to the new lead’s cache, even when launch waits for capacity. The receipt proves creation, not delivery. Only that owner-held lead can receive them in its opening. **First prompt** records the caption and file count, not reusable files. If the opening is held, [recover before Resume](#owner-led-projects) to replace it. Recovery shows text only, without restoring the files or filling in the draft. Re-attach them before sending a replacement. Unsubmitted copies expire after 15 minutes without renewal from the originating TUI or on daemon restart. Removing the last reference stops renewal; removing one file need not free its batch.
 
@@ -213,7 +203,7 @@ With no `host`, the viewer binds IPv4 loopback only. A LAN host is an explicit o
 
 Stage privately and finish investigation, internal review, checks and edits first. Publish **one finished artifact per round**, not progress updates. Put only intended disclosure under `$DEMI_ARTIFACT_STAGE/<key>/` and call `artifact_publish({key, title, entry, files})`; `entry` must be listed. Staging is input, not a web root. The **publishing agent ID owns the artifact**, not the person who prepared the stage, its conversation or a containing project.
 
-Artifact-list scope follows the exact current context. In a project chat, topic or Overview, `Space p a` lists that selected project; from the exact implementation worker chat it lists that worker's registered subtree. From General, open `Space p`, choose General, press Enter, then `a` to list only that director's publications; the menu is **Space p · General** with only `a Artifacts`, and the creator identity is unchanged by `/new`. A worker's staged files do not make its project or director the publisher. For shell lookup, use `demi data artifacts ls --creator <director-agent-id>` for a General director; `demi data artifacts ls` lists all owner-visible receipts.
+Artifact-list scope follows the exact current context. In a project chat or Overview, `Space p a` lists that selected project; from the exact implementation worker chat it lists that worker's registered subtree. From General, open `Space p`, choose General, press Enter, then `a` to list only that director's publications; the menu is **Space p · General** with only `a Artifacts`, and the creator identity is unchanged by `/new`. A worker's staged files do not make its project or director the publisher. For shell lookup, use `demi data artifacts ls --creator <director-agent-id>` for a General director; `demi data artifacts ls` lists all owner-visible receipts.
 
 In the list, **Enter** asks the machine running the TUI to open the selected link (`xdg-open` on Linux, `open` on macOS). **Over SSH this is the remote host**, not your laptop. To open it elsewhere, press `y` to copy the link. The system opener receives the private link as a command argument, which can be visible in process listings. A successful exit confirms the request, not that a browser loaded the page. Demi does not retry or copy automatically if opening fails.
 
@@ -309,25 +299,28 @@ If the viewer is already open, quit in tuicr with `:wq` rather than opening a mi
 
 ## Native extension panels
 
-Type `/mcp` and press Enter, or use `Space c p`, from General, a project or worker chat, or an editable topic. The panel belongs to that chat's exact writer (the named director in a topic); you don't need to Take over a project. Other offers appear as **Open native panel** in the common slash picker. Opening sends no prompt, wakes nothing and does not attach. A compatible installed producer must offer the native route: Demi does not guess colliding names or open stock Pi's interactive manager in its place. Attach/rejoin can open the interactive manager on the exact Pi session, including a workspace-free lead. Attach does not grant a checkout.
+Type `/mcp` and press Enter, or use `Space c p`, from General, a project or worker chat. The panel belongs to that chat's exact writer; you don't need to Take over a project. Other offers appear as **Open native panel** in the common slash picker. Opening sends no prompt, wakes nothing and does not attach. A compatible installed producer must offer the native route: Demi does not guess colliding names or open stock Pi's interactive manager in its place. Attach/rejoin can open the interactive manager on the exact Pi session, including a workspace-free lead. Attach does not grant a checkout.
 
-With the compatible MCP extension, changes apply on the addressed session and its future Inherit spawns, whether or not an isolated workspace is requested. An explicit worker MCP selection still wins. You don't need to set up the [New project draft](#owner-led-projects) to use the live panel. Its optional first-run choices do not override later panel changes. For ordinary worker launches, explicit launcher restrictions such as `--no-extensions`, `-ne` or an empty `--mcp` take precedence over a named selection. Otherwise, a named selection requires an extension that declares `--mcp`; stock-only Pi refuses that launch rather than choosing different servers. A writer already running with the old bridge must be relaunched on its existing session to load the ordinary bridge tools. Its old `request_workspace` can still submit an isolated dispatch through the daemon. Don't reset the conversation.
+With the compatible MCP extension, changes apply on the addressed session and its future Inherit spawns, whether or not an isolated workspace is requested. An explicit worker MCP selection still wins. You don't need to set up the [New project draft](#owner-led-projects) to use the live panel. Its optional first-run choices do not override later panel changes. For ordinary worker launches, explicit launcher restrictions such as `--no-extensions`, `-ne` or an empty `--mcp` take precedence over a named selection. Otherwise, a named selection requires an extension that declares `--mcp`; stock-only Pi refuses that launch rather than choosing different servers. A writer from a pre-Protocol 10 runtime must be relaunched on its existing session to load the matching bridge; its old `request_workspace` is not a compatibility route to a Protocol 10 daemon. Don't reset the conversation.
 
 In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or an advertised uppercase shortcut applies immediately. Check the action first: acceptance means work may have started; closing is not undo. **Cancel operation**, if offered, requests cooperative stop, not rollback. If a result is lost, inspect resource state before acting again. If writer cessation is unproved and the lane stays blocked, use targeted [writer recovery](#attach-and-writer-recovery) for the original agent; it does not prove external rollback. See the [producer contract](architecture.md#panel-producer-contract).
 
 ## Upgrade and rollback
 
-**Upgrading to v0.1.9:** Switch the CLI/TUI, daemon and Pi writers together.
-The wire protocol is still **9**. A connection doesn't prove support for
-targeted writer recovery, project MCP choices or blocked handoffs. Older
-clients can miss Inbox items. A surviving Pi writer keeps its old bridge
-and cannot provide the new [review revision](#submit-a-review) evidence.
-The reverse mix is also unsupported: even a first publication from the
-new headless bridge is refused by a v0.1.8 daemon.
+**Switching to Protocol 10:** Protocol 10 is the current wire contract; it is
+not the package release number or the SQLite Registry version. Protocol 9
+clients and bridges do not interoperate with Protocol 10, and Protocol 10
+clients do not fall back to Protocol 9. Switch the daemon, CLI/TUI and Pi
+writers together. A running Pi process keeps its old bundled bridge until that
+writer is relaunched; restarting only the daemon is not a complete upgrade.
 
-1. With the old runtime, let work settle. Check queued and held input, resolve
-   uncertain operations and save local drafts you need. Quit attached Pi
-   sessions rather than detaching. Close all TUIs.
+1. With the old runtime, let work settle and check queued and held input
+   before switching. Save any needed legacy discussion exchanges and their
+   exact operation IDs, plus local drafts and stashes, while that UI still
+   exists. Refused or unconfirmed text can exist only in that old TUI, not in
+   Pi; a missing history row is not proof of refusal. Resolve uncertain
+   operations without replaying them. Quit attached Pi sessions rather than
+   detaching, then close all TUIs.
 2. Use `demi agent ls` to identify live writers. Once idle, stop workers
    with `demi agent stop <worker>`. Directors can't park: use
    `demi agent stop --kill <director>` for each idle director you intend
@@ -341,21 +334,35 @@ new headless bridge is refused by a v0.1.8 daemon.
 4. If you plan to choose MCP servers in New project, check the
    [extension and tool allowlist](#project-mcp-requirements) first.
    Keep the same compatible extension for Resume and Attach.
-5. Replace the binary. Verify `demi --version` prints `demi 0.1.9`. Run
-   `demi repair doctor` on the [intended terminal route](#terminal-features).
-   Start `demi daemon` in a dedicated terminal or service and reopen
-   clients. Check `demi agent ls` and held input before using
+5. Replace the binaries with the matching Protocol 10 build. Verify
+   `demi --version`, run `demi repair doctor` on the [intended terminal
+   route](#terminal-features), start `demi daemon` in a dedicated terminal or
+   service, and reopen clients. Check `demi agent ls` and held input before using
    `demi agent resume <agent>` for each stopped writer you need.
    `--all` targets interrupted or rate-limited agents, not those you
    parked or deliberately stopped. Don't repeat an uncertain send.
 
-**Registry 10.** v0.1.9 accepts compatible Registries 2–9. Opening the
-daemon, inspecting the MCP picker or keeping defaults doesn't activate
-Registry 10. The first committed New project with an explicit MCP choice
-(including all off) does, even if the writer later fails to start.
-Deleting the lead doesn't undo the upgrade. A Registry 10 must have the
+**Storage Registry 2–10.** The Registry marker describes SQLite storage,
+not the wire protocol. Protocol 10 accepts compatible Registry 2–9 and a
+valid Registry 10; a protocol upgrade alone does not advance the marker.
+Opening the daemon, inspecting the MCP picker or keeping defaults doesn't
+activate Registry 10. The first committed New project with an explicit MCP
+choice (including all off) does, even if the writer later fails to start.
+Deleting the lead doesn't undo the upgrade. Registry 10 must have its
 matching MCP creation ledger and receipt count. Demi refuses conflicting
-ledger formats or operations; use the matching runtime or restore a backup.
+ledger formats or operations; use matching software or restore a backup.
+
+**Legacy discussion history.** Protocol 10 removes the active discussion API,
+capabilities and navigation; it does not delete Pi transcript files or turn
+old records into new conversations. When legacy metadata survives ordinary
+lifecycle cleanup, it is passive owner-side decode evidence, not an immutable
+archive. Reparenting still removes old project metadata and clears the linked
+lead. Surviving metadata cannot supply a title, list row, history reader,
+destination, retry path or new project attribution. Old director-origin records
+do not become project-origin, and missing, malformed or mixed evidence must
+not be guessed or repaired. Previously linked entries can remain visible in
+All/raw source history while Quiet omits only rows proven linked by exact
+legacy metadata. This is not a migration to replay or a reason to resend.
 
 **Reviews.** Opening the artifact database installs a guard against
 replacing frozen editions, including from older daemons. Save or copy
@@ -416,7 +423,7 @@ Workspace placement is not a privacy boundary. Like other leads, these projects 
 
 **Before the first repository-bound New project**, back up the quiesced registry and session data. A successful bound create advances to Registry 7, or Registry 8 if General already used `/new`; the first `/new` after Registry 7 also advances to Registry 8. Opening the picker, refused creates and unbound creates do not activate those markers. Older daemons refuse Registry 7 or 8 rather than dropping saved bindings. Use a matching runtime; do not edit the marker or discard binding records to downgrade.
 
-Protocol 9 operations require the matching daemon; a new TUI does not add them to an old daemon. Restart the daemon and relaunch Pi to load its matching bridge. Protocol 8 removed the old feature-review CLI, TUI, bridge tool and RPCs: remove `publish_feature_handoff` from tool lists or scripts. Legacy `reviews.db` and sidecars are unused and left untouched; preserve them in a quiesced backup if old records matter.
+Protocol 10 operations require the matching daemon; a new TUI does not add them to an old daemon. Restart the daemon and relaunch Pi to load its matching bundled bridge. Protocol 8 removed the old feature-review CLI, TUI, bridge tool and RPCs: remove `publish_feature_handoff` from tool lists or scripts. Legacy `reviews.db` and sidecars are unused and left untouched; preserve them in a quiesced backup if old records matter.
 
 **Older than Registry 2 or unversioned** is a fresh-state boundary, not an in-place conversion. Quiesce writers and clients, back up old state and data, and cut over to fresh separate XDG state and data directories. Old sessions, agents, boards, receipts and publications will not appear. Never point the new registry at an old artifact store: reconciliation can remove bundles without registered creators. Never interchange registry files or copy SQLite files over a running daemon.
 

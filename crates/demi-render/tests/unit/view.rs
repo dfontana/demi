@@ -4,7 +4,7 @@ use demi_protocol::acp::{
     ContentBlock, ContentChunk, MessageId, SessionUpdate, TextContent, ToolCall, ToolCallContent,
     ToolCallStatus,
 };
-use demi_protocol::chat::ChatBlockKind;
+use demi_protocol::chat::{ChatBlockKind, HistoricalTopicBlock};
 use demi_protocol::ids::Timestamp;
 use demi_protocol::meta::{
     CoordinationNotice, CoordinationNoticeKind, DemiMeta, ExtraToolKind, Origin,
@@ -461,33 +461,26 @@ fn general(v: &mut TranscriptView, director: &str, lead: &str, raw: bool) {
     )));
 }
 
-fn topic_link(kind: ChatBlockKind, message: &str) -> ChatTopicLinkV2 {
-    use demi_protocol::topics::{TopicLinkV2, TopicScopeV2};
+fn topic_block(kind: ChatBlockKind, message: &str) -> HistoricalTopicBlock {
     let ProjectResultProvenance { root_id, lead_id } = lane();
-    ChatTopicLinkV2 {
+    HistoricalTopicBlock {
         key: ChatBlockKey::from_transcript(kind, message.into()).unwrap(),
-        link: TopicLinkV2 {
-            scope: TopicScopeV2 {
-                director_id: root_id,
-                lead_id: Some(lead_id),
-            },
-            topic_id: "topic".into(),
-            operation_id: "operation".into(),
-        },
-        title: "CSV headers".into(),
+        director_id: root_id,
+        lead_id: Some(lead_id),
+        operation_id: "operation".into(),
     }
 }
 
-fn director_topic_link(kind: ChatBlockKind, message: &str) -> ChatTopicLinkV2 {
-    let mut claim = topic_link(kind, message);
-    claim.link.scope.lead_id = None;
+fn director_topic_block(kind: ChatBlockKind, message: &str) -> HistoricalTopicBlock {
+    let mut claim = topic_block(kind, message);
+    claim.lead_id = None;
     claim
 }
 
 #[test]
-fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_reads() {
-    let opening = topic_link(ChatBlockKind::User, "opening");
-    let answer = topic_link(ChatBlockKind::Assistant, "answer");
+fn director_quiet_links_verified_leads_and_omits_historical_topics_without_reads() {
+    let opening = topic_block(ChatBlockKind::User, "opening");
+    let answer = topic_block(ChatBlockKind::Assistant, "answer");
     let human = DemiMeta {
         origin: Some(Origin::Human),
         ..Default::default()
@@ -510,7 +503,7 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
     ];
     let mut v = TranscriptView::from_entries(&entries);
     v.set_director_conversation(true);
-    v.set_topic_links(
+    v.set_historical_topic_blocks(
         &[
             (opening.key.clone(), opening.clone()),
             (answer.key.clone(), answer),
@@ -521,7 +514,7 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
     general(&mut v, "Demi", "Atlas", false);
     for width in [38, 52, 78, 118] {
         let quiet = plain(&v.snapshot_lines(width)).join("\n");
-        assert!(quiet.contains("Enter Topic · Atlas / CSV headers"));
+        assert!(!quiet.contains("Topic"));
         assert_eq!(quiet.matches("Enter Lead · Atlas").count(), 2);
         assert!(!quiet.contains("Enter Updates"));
         assert_eq!(quiet.matches("Keep both headers.").count(), 1);
@@ -539,9 +532,7 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
             v.fully_visible_bodies(usize::MAX)
                 .all(|(id, _)| ![1, 3, 5, 6].contains(&id))
         );
-        let (row, target) = v.general_link(5).unwrap();
-        assert_eq!(*target, GeneralLink::Topic(opening.link.clone()));
-        assert!(v.click(row) && v.focused == Some(5));
+        assert!([5, 6].into_iter().all(|id| v.general_link(id).is_none()));
     }
     general(&mut v, "Demi", "Atlas", true);
     v.expanded.extend([1, 3, 8]);
@@ -572,9 +563,9 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
 fn director_origin_compacts_the_exact_typed_pair_without_requiring_a_lead() {
     // The same transcript ID in two domains isn't a duplicate. Identical
     // visible text under a different ID isn't evidence of a second reply.
-    let opening = director_topic_link(ChatBlockKind::User, "shared-id");
-    let answer = director_topic_link(ChatBlockKind::Assistant, "shared-id");
-    let unrelated = director_topic_link(ChatBlockKind::Assistant, "project-reply");
+    let opening = director_topic_block(ChatBlockKind::User, "shared-id");
+    let answer = director_topic_block(ChatBlockKind::Assistant, "shared-id");
+    let unrelated = director_topic_block(ChatBlockKind::Assistant, "project-reply");
     let entries = [
         msg(
             true,
@@ -602,26 +593,22 @@ fn director_origin_compacts_the_exact_typed_pair_without_requiring_a_lead() {
     let mut v = TranscriptView::from_entries(&entries);
     v.set_director_conversation(true);
     general(&mut v, "Demi", "Atlas", false);
-    v.set_topic_links(
+    v.set_historical_topic_blocks(
         &[opening.clone(), answer, unrelated]
             .into_iter()
             .map(|claim| (claim.key.clone(), claim))
             .collect(),
     );
-    let caption = "Enter Topic · Director / CSV headers";
     let quiet = plain(&v.snapshot_lines(78)).join("\n");
-    assert_eq!(quiet.matches(caption).count(), 1, "{quiet}");
+    assert!(!quiet.contains("Topic"), "{quiet}");
     assert!(quiet.contains("Demi · re Atlas") && quiet.contains("Independent reply."));
 
     v.general_scope(Some((&lane().root_id, "Demi", HashMap::new(), false)));
     let quiet = plain(&v.snapshot_lines(78)).join("\n");
-    assert_eq!(quiet.matches(caption).count(), 1, "{quiet}");
+    assert!(!quiet.contains("Topic"), "{quiet}");
     assert_eq!(quiet.matches("Keep both headers.").count(), 1, "{quiet}");
     assert!(!quiet.contains("Check the CSV headers?"));
-    let (row, target) = v.general_link(0).unwrap();
-    assert_eq!(target, &GeneralLink::Topic(opening.link));
-    assert!(v.click(row) && v.focused == Some(0));
-    assert!((1..4).all(|id| v.general_link(id).is_none()));
+    assert!((0..4).all(|id| v.general_link(id).is_none()));
 
     general(&mut v, "Demi", "Atlas", true);
     let all = plain(&v.snapshot_lines(78)).join("\n");
@@ -632,8 +619,12 @@ fn director_origin_compacts_the_exact_typed_pair_without_requiring_a_lead() {
     assert!(v.general_link(0).is_none());
 
     general(&mut v, "Demi", "Atlas", false);
-    assert!(plain(&v.snapshot_lines(78)).join("\n").contains(caption));
-    v.set_topic_links(&HashMap::new());
+    assert!(
+        !plain(&v.snapshot_lines(78))
+            .join("\n")
+            .contains("Check the CSV headers?")
+    );
+    v.set_historical_topic_blocks(&HashMap::new());
     let withdrawn = plain(&v.snapshot_lines(78)).join("\n");
     assert!(!withdrawn.contains("Enter Topic"));
     assert!(withdrawn.contains("Check the CSV headers?"));
@@ -799,17 +790,17 @@ fn coordination_notices_fail_open_outside_the_exact_unambiguous_quiet_user_sourc
 
 #[test]
 fn director_quiet_fails_open_on_unverified_ambiguous_and_foreign_topic_keys() {
-    use demi_protocol::topics::{TopicLink, TopicScope};
-    let reused = topic_link(ChatBlockKind::Assistant, "reused");
-    let mut foreign = topic_link(ChatBlockKind::Assistant, "foreign");
-    foreign.link.scope.director_id = "someone-else".into();
-    let mut conflicts = topic_link(ChatBlockKind::Assistant, "conflicts");
-    conflicts.link.topic_id = "another-topic".into();
+    use demi_protocol::{meta::TopicLink, project::ProjectScope};
+    let reused = topic_block(ChatBlockKind::Assistant, "reused");
+    let mut foreign = topic_block(ChatBlockKind::Assistant, "foreign");
+    foreign.director_id = "someone-else".into();
+    let mut conflicts = topic_block(ChatBlockKind::Assistant, "conflicts");
+    conflicts.lead_id = Some("another-lead".into());
     let ProjectResultProvenance { root_id, lead_id } = lane();
     let human = DemiMeta {
         origin: Some(Origin::Human),
         topic_origin: Some(TopicLink {
-            scope: TopicScope {
+            scope: ProjectScope {
                 director_id: root_id,
                 lead_id,
             },
@@ -835,11 +826,11 @@ fn director_quiet_fails_open_on_unverified_ambiguous_and_foreign_topic_keys() {
     let mut v = TranscriptView::from_entries(&entries);
     v.set_director_conversation(true);
     general(&mut v, "Demi", "Atlas", false);
-    let mut opening = topic_link(ChatBlockKind::User, "conflicting-opening");
-    opening.link.operation_id = "conflict".into();
-    conflicts.link.operation_id = "conflict".into();
-    foreign.link.operation_id = "foreign".into();
-    v.set_topic_links(
+    let mut opening = topic_block(ChatBlockKind::User, "conflicting-opening");
+    opening.operation_id = "conflict".into();
+    conflicts.operation_id = "conflict".into();
+    foreign.operation_id = "foreign".into();
+    v.set_historical_topic_blocks(
         &[opening, conflicts, reused, foreign]
             .into_iter()
             .map(|claim| (claim.key.clone(), claim))
@@ -866,7 +857,14 @@ fn director_origin_fails_open_on_foreign_mistyped_duplicate_and_conflicting_proo
         origin: Some(Origin::Human),
         ..Default::default()
     };
-    let annotated = director_topic_link(ChatBlockKind::User, "annotation-only");
+    let annotated = demi_protocol::meta::TopicLinkV2 {
+        scope: demi_protocol::meta::TopicScopeV2 {
+            director_id: lane().root_id,
+            lead_id: None,
+        },
+        topic_id: "historical-topic".into(),
+        operation_id: "annotation-only".into(),
+    };
     let entries = [
         msg(false, "foreign", "Foreign director", DemiMeta::default()),
         msg(
@@ -874,7 +872,7 @@ fn director_origin_fails_open_on_foreign_mistyped_duplicate_and_conflicting_proo
             "annotation-only",
             "No current ledger witness",
             DemiMeta {
-                topic_origin_v2: Some(annotated.link),
+                topic_origin_v2: Some(annotated),
                 ..human.clone()
             },
         ),
@@ -884,22 +882,49 @@ fn director_origin_fails_open_on_foreign_mistyped_duplicate_and_conflicting_proo
         msg(false, "paired", "Reply to duplicate", DemiMeta::default()),
         msg(true, "mixed-opening", "Director opening", human),
         msg(false, "mixed-answer", "Project reply", DemiMeta::default()),
+        msg(
+            false,
+            "early-answer",
+            "Out of order reply",
+            DemiMeta::default(),
+        ),
+        msg(
+            true,
+            "late-opening",
+            "Out of order opening",
+            DemiMeta {
+                origin: Some(Origin::Human),
+                ..Default::default()
+            },
+        ),
     ];
-    let mut foreign = director_topic_link(ChatBlockKind::Assistant, "foreign");
-    foreign.link.scope.director_id = "another-director".into();
-    foreign.link.operation_id = "foreign-operation".into();
-    let mut mistyped = director_topic_link(ChatBlockKind::Assistant, "mistyped");
-    mistyped.link.operation_id = "mistyped-operation".into();
-    let duplicate = director_topic_link(ChatBlockKind::User, "duplicate");
-    let paired = director_topic_link(ChatBlockKind::Assistant, "paired");
-    let mut mixed_opening = director_topic_link(ChatBlockKind::User, "mixed-opening");
-    let mut mixed_answer = topic_link(ChatBlockKind::Assistant, "mixed-answer");
-    mixed_opening.link.operation_id = "mixed-operation".into();
-    mixed_answer.link.operation_id = mixed_opening.link.operation_id.clone();
-    let mut links: HashMap<_, _> = [foreign, duplicate, paired, mixed_opening, mixed_answer]
-        .into_iter()
-        .map(|claim| (claim.key.clone(), claim))
-        .collect();
+    let mut foreign = director_topic_block(ChatBlockKind::Assistant, "foreign");
+    foreign.director_id = "another-director".into();
+    foreign.operation_id = "foreign-operation".into();
+    let mut mistyped = director_topic_block(ChatBlockKind::Assistant, "mistyped");
+    mistyped.operation_id = "mistyped-operation".into();
+    let duplicate = director_topic_block(ChatBlockKind::User, "duplicate");
+    let paired = director_topic_block(ChatBlockKind::Assistant, "paired");
+    let mut mixed_opening = director_topic_block(ChatBlockKind::User, "mixed-opening");
+    let mut mixed_answer = topic_block(ChatBlockKind::Assistant, "mixed-answer");
+    mixed_opening.operation_id = "mixed-operation".into();
+    mixed_answer.operation_id = mixed_opening.operation_id.clone();
+    let mut early_answer = director_topic_block(ChatBlockKind::Assistant, "early-answer");
+    let mut late_opening = director_topic_block(ChatBlockKind::User, "late-opening");
+    early_answer.operation_id = "out-of-order".into();
+    late_opening.operation_id = early_answer.operation_id.clone();
+    let mut links: HashMap<_, _> = [
+        foreign,
+        duplicate,
+        paired,
+        mixed_opening,
+        mixed_answer,
+        early_answer,
+        late_opening,
+    ]
+    .into_iter()
+    .map(|claim| (claim.key.clone(), claim))
+    .collect();
     // Even a hit under the right map key must match the witness key itself.
     links.insert(
         ChatBlockKey::from_transcript(ChatBlockKind::User, "mistyped".into()).unwrap(),
@@ -908,7 +933,7 @@ fn director_origin_fails_open_on_foreign_mistyped_duplicate_and_conflicting_proo
     let mut v = TranscriptView::from_entries(&entries);
     v.set_director_conversation(true);
     general(&mut v, "Demi", "Atlas", false);
-    v.set_topic_links(&links);
+    v.set_historical_topic_blocks(&links);
     let text = plain(&v.snapshot_lines(78)).join("\n");
     assert!(!text.contains("Enter Topic"), "{text}");
     for body in [
@@ -920,6 +945,8 @@ fn director_origin_fails_open_on_foreign_mistyped_duplicate_and_conflicting_proo
         "Reply to duplicate",
         "Director opening",
         "Project reply",
+        "Out of order reply",
+        "Out of order opening",
     ] {
         assert!(text.contains(body), "missing {body}\n{text}");
     }
@@ -927,7 +954,7 @@ fn director_origin_fails_open_on_foreign_mistyped_duplicate_and_conflicting_proo
 
 #[test]
 fn verified_topic_reply_without_loaded_opening_tracks_withdrawn_proof_and_live_scope() {
-    let answer = topic_link(ChatBlockKind::Assistant, "answer");
+    let answer = topic_block(ChatBlockKind::Assistant, "answer");
     let mut v = TranscriptView::from_entries(&[msg(
         false,
         "answer",
@@ -942,19 +969,16 @@ fn verified_topic_reply_without_loaded_opening_tracks_withdrawn_proof_and_live_s
             .contains("Settled topic text")
     );
     let links = [(answer.key.clone(), answer)].into();
-    v.set_topic_links(&links);
-    assert!(
-        plain(&v.snapshot_lines(52))
-            .join("\n")
-            .contains("Enter Topic")
-    );
-    v.set_topic_links(&HashMap::new());
+    v.set_historical_topic_blocks(&links);
+    let quiet = plain(&v.snapshot_lines(52)).join("\n");
+    assert!(!quiet.contains("Settled topic text") && !quiet.contains("Topic"));
+    v.set_historical_topic_blocks(&HashMap::new());
     assert!(
         plain(&v.snapshot_lines(52))
             .join("\n")
             .contains("Settled topic text")
     );
-    v.set_topic_links(&links);
+    v.set_historical_topic_blocks(&links);
     v.general_scope(Some((&lane().root_id, "Demi", HashMap::new(), false)));
     assert!(
         plain(&v.snapshot_lines(52))

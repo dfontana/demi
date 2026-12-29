@@ -10,7 +10,7 @@ use demi_protocol::authority::{AuthorityFence, ProjectAuthority};
 use demi_protocol::daemon::SendMode;
 use demi_protocol::ids::AgentId;
 
-use super::desk::DraftScope;
+use super::drafts::DraftScope;
 use super::message::Severity;
 use super::text::{ComposerText, classify_input};
 use super::{App, Submission};
@@ -96,8 +96,7 @@ impl App {
     fn addressed_attachment_chat(&self) -> Option<&AgentId> {
         let id = self.editor_agent.as_ref()?;
         (self.composer_owns_input()
-            && matches!(self.live_composer_address(), Some(DraftScope::Chat(at)) if &at == id)
-            && self.bound_topic().is_none())
+            && matches!(self.live_composer_address(), Some(DraftScope::Chat(at)) if &at == id))
         .then_some(id)
     }
 
@@ -423,7 +422,7 @@ impl App {
     pub(super) fn leave_attachment_chat(&mut self, id: &AgentId) {
         self.forget_empty_attachment_draft(id);
         if let Some(slot) = self.attachments.drafts.get_mut(id) {
-            // Even A → topic → A is a new visit, not a staging or Send retry.
+            // Even A → B → A is a new visit, not a staging or Send retry.
             slot.attempt = slot.attempt.wrapping_add(1);
         }
     }
@@ -479,7 +478,8 @@ impl App {
 
     pub(super) fn attachment_send_block(&self, send: &Submission) -> Option<&'static str> {
         let Some(bundled) = &send.attachments else {
-            return (send.topic.is_none() && self.has_attachment_refs(&send.id))
+            return self
+                .has_attachment_refs(&send.id)
                 .then_some("Send from the original attachment draft; nothing sent");
         };
         let params = &bundled.params;
@@ -489,8 +489,7 @@ impl App {
         if classify_input(&send.text) != ComposerText::Text {
             return Some("Commands cannot carry attachments; draft kept");
         }
-        if send.topic.is_some()
-            || send.held_review.is_some()
+        if send.held_review.is_some()
             || params.draft.id != send.id
             || params.draft.authority != send.authority
             || params.text != send.text

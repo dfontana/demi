@@ -94,7 +94,6 @@ impl App {
         }
         self.sync_editor_agent();
         let (severity, detail) = if self.selected.as_ref() != Some(&notes.lead)
-            || self.bound_topic().is_some()
             || self.review_workspace(&notes.lead).as_ref() != Some(&notes.workspace)
             || !self
                 .agents

@@ -23,7 +23,6 @@ const NESTED: &str = "Twig";
 const STANDALONE: &str = "Solo";
 const GENERAL_DRAFT: &str = "Unsent General note";
 const WORKER_DRAFT: &str = "Unsent worker note";
-const TOPIC_DRAFT: &str = "Unsent topic note";
 const REVIEW: &str = "Unpublish artifact?";
 const PRESS_ENTER: &[u8] = b"\x1b[13;1:1u\x1b[13;1:3u";
 const REPEAT_ENTER: &[u8] = b"\x1b[13;1:2u\x1b[13;1:3u";
@@ -333,7 +332,7 @@ fn artifact_url_copy_over_ssh_without_5522_is_one_unconfirmed_write() {
 }
 
 #[test]
-fn artifact_scope_follows_general_chooser_desk_overview_topic_and_chat_routes() {
+fn artifact_scope_follows_general_chooser_desk_overview_and_chat_routes() {
     let f = Fixture::new();
     let lead = f.worker(PROJECT, Some(&f.primary));
     let worker = f.worker(WORKER, Some(&lead));
@@ -382,27 +381,10 @@ fn artifact_scope_follows_general_chooser_desk_overview_topic_and_chat_routes() 
     tui.key(ESC);
     show(&mut tui, "Atlas / Overview");
 
-    // A project discussion has the director as recipient but must not read
-    // General's artifacts. Visiting the shelf is not submitting the topic.
-    project_menu(&mut tui, None);
-    show(&mut tui, "n  Discuss with director");
-    tui.send(b"n");
-    show(&mut tui, "Topic · Untitled discussion");
-    tui.paste(TOPIC_DRAFT.as_bytes());
-    tui.wait_for("project topic draft", WAIT, |t| t.inserting(TOPIC_DRAFT));
+    // From Overview, one Escape restores the selected row in the Desk.
     tui.key(ESC);
-    open_shelf(&mut tui, None);
-    scope(&mut tui, &lead, &project);
-    tui.key(ESC);
-    show(&mut tui, "Topic · Untitled discussion");
-    show(&mut tui, TOPIC_DRAFT);
-    tui.key(&[ESC, ESC].concat());
-    show(&mut tui, "Atlas / Overview");
-    tui.key(ESC);
-    chat(&mut tui, PRIMARY);
-    tui.send(b" w");
-    show(&mut tui, "› General");
-    step_to(&mut tui, b"j", PROJECT);
+    show(&mut tui, "Project desk ▾");
+    assert!(highlighted(&tui, PROJECT), "{}", tui.screen());
     tui.send(b"\x1b[C");
     show(&mut tui, "▾ Atlas");
     show(&mut tui, WORKER);

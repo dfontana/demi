@@ -229,9 +229,8 @@ pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
     terminal.wait_for("Project Desk queues its initial reads", WAIT, |t| {
         t.shown("Project desk") && t.shown("Esc back") && t.shown("› General")
     });
-    // The first topics and Updates replies invalidate painted Desk hits even
-    // when both lists are empty. Topics run before Updates on the same lane.
-    // Witness a completed Updates read before trying a single real click.
+    // The first Updates reply can invalidate painted Desk hits even when
+    // the list is empty. Witness that read before trying a single real click.
     terminal.send(pty::ESC);
     terminal.wait_for("back at director General", WAIT, |t| {
         !t.shown("Project desk") && t.shown("To director  ")

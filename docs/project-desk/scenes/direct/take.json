@@ -114,7 +114,7 @@
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}          {iris-bold:rawlead}Quiet · waiting",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                  {muted:thread}Demi handling",
+      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                  {muted}Demi handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8",
       "",
       "",
@@ -140,7 +140,7 @@
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}                                                  {iris-bold:rawlead}Quiet · waiting",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                          {muted:thread}Demi handling",
+      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                          {muted}Demi handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8{}                                                       {muted}source · Mira",
       "",
       "",

@@ -167,7 +167,7 @@ impl App {
     // include. Keep previous Send checks and failed attempts in the pane,
     // not on top of that rule. Don't displace feedback in another draft.
     pub(super) fn route_import_feedback(&self, row: &AgentRow, feedback: &mut super::PaneFeedback) {
-        if self.bound_topic().is_some() || self.editor_agent.as_ref() != Some(&row.id) {
+        if self.editor_agent.as_ref() != Some(&row.id) {
             return;
         }
         let key = ImportKey::Chat(row.id.clone());
@@ -197,7 +197,7 @@ impl App {
     }
 
     pub(super) fn import_label(&self, row: &AgentRow, width: usize) -> Option<Line<'static>> {
-        if self.bound_topic().is_some() || self.editor_agent.as_ref() != Some(&row.id) {
+        if self.editor_agent.as_ref() != Some(&row.id) {
             return None;
         }
         let key = ImportKey::Chat(row.id.clone());

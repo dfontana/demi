@@ -1,7 +1,7 @@
 {
   "title": "Project",
-  "caption": "Overview opens this shared Project menu. It shows the selected writable discussion’s Rename command, the lead-targeted Workspace command, and other exact project actions.",
-  "note": "Rename applies to the selected writable discussion; otherwise it can rename an eligible owner-led project. Workspace from Overview reads the exact lead, not the highlighted worker. In this example, Mira is the eligible direct isolated creator; open her exact chat before Workspace or External review for her. Nested or shared workers may leave Workspace targeted at the project lead, and External review remains gated by the exact original workspace creator.",
+  "caption": "Overview opens this shared Project menu. It shows the project Rename command, the lead-targeted Workspace command and other exact project actions.",
+  "note": "Rename is available only for an eligible owner-led project. Workspace from Overview reads the exact lead, not the highlighted worker. In this example, Mira is the eligible direct isolated creator; open her exact chat before Workspace or External review for her. Nested or shared workers may leave Workspace targeted at the project lead, and External review remains gated by the exact original workspace creator.",
   "actions": [
     [
       "l",
@@ -9,14 +9,9 @@
       "lightlead"
     ],
     [
-      "n",
-      "Discuss with Demi",
-      "newtopic"
-    ],
-    [
       "r",
-      "Rename selected writable discussion",
-      "renamediscussion"
+      "Rename an eligible owner-led project",
+      "renameproject"
     ],
     [
       "h",
@@ -53,13 +48,13 @@
     "54": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
-      "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -83,13 +78,13 @@
     "p": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
-      "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -125,13 +120,13 @@
     "k": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
-      "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -149,13 +144,13 @@
     "80": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
-      "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -175,13 +170,13 @@
     "120": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
-      "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",

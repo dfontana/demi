@@ -521,10 +521,7 @@ impl App {
 
     pub(super) fn project_direct_scope(&self) -> Option<DirectScope> {
         let lead = self.direct_project_target()?;
-        if self.has_addressed_chat()
-            && !self.has_explicit_project_scope()
-            && self.topic_id().is_none()
-        {
+        if self.has_addressed_chat() && !self.has_explicit_project_scope() {
             let scope = self.direct_scope_for(self.selected.as_ref()?)?;
             (scope.before.lead_id == lead).then_some(scope)
         } else {

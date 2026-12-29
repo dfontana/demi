@@ -105,7 +105,7 @@ fn review_is_discoverable_and_requires_a_new_enter_at_three_sizes() {
             "Fresh conversation",
             &format!("Start a fresh conversation with {NAME}?"),
             "Your director, projects and workers stay. Previous conversation history is archived.",
-            "Shared discussion context starts fresh too. Future deliveries can still arrive.",
+            "Future deliveries can still arrive.",
             "Enter start fresh · Esc cancel",
         ] {
             assert!(words.contains(text), "{text} {size:?}\n{modal}");

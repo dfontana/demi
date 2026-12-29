@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventK
 use demi_protocol::agent::{AgentRow, Lifecycle, Role};
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::InteractionRequest;
-use demi_protocol::topics::ObservedUpdate;
+use demi_protocol::project::ObservedUpdate;
 use demi_render::theme;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -39,7 +39,6 @@ mod project_start;
 mod project_tests;
 #[cfg(test)]
 mod tests;
-mod topics;
 mod updates;
 mod work_status;
 
@@ -47,9 +46,8 @@ mod work_status;
 use demi_protocol::authority::ProjectAuthority;
 use demi_protocol::authority::ProjectHandler;
 
+pub(super) use super::drafts::DraftScope;
 pub(super) use project_start::project_draft_slash;
-pub(super) use topics::DraftScope;
-use topics::TopicId;
 use work_status::{BranchWork, DeskWork, WorkSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +57,6 @@ enum Page {
     Updates,
     Report(AgentId, DeliveryId),
     ChooseCommand,
-    NewTopic(AgentId),
-    RenameTopic(TopicId, String),
     NewProject,
     RenameProject(AgentId, u64),
 }
@@ -78,7 +74,6 @@ enum RowId {
     Chat(AgentId),
     FirstPrompt(AgentId),
     HeldRecovery(demi_protocol::project::ProjectRecoverHeldParams, bool),
-    Topic(TopicId),
     Decision(RequestId),
     Report(AgentId, DeliveryId),
 }
@@ -201,11 +196,10 @@ enum Action {
     RenameProject(AgentId, AgentId, u64),
 }
 
-// The revision/title here is the same fence used by the existing rename form.
+// The revision here is the same fence used by the existing rename form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OverviewRename {
     Project(AgentId, u64),
-    Discussion(TopicId, String),
 }
 
 #[derive(Default)]
@@ -221,7 +215,6 @@ pub(super) struct Desk {
     press: Option<Hit>,
     pane: Rect,
     update: updates::Updates,
-    topics: topics::Topics,
     lightweight: project_start::Projects,
     recovery_reader: Option<demi_protocol::project::ProjectRecoverHeldParams>,
 }
@@ -259,7 +252,7 @@ impl Desk {
 
 impl App {
     pub(super) fn desk_work(&mut self) -> Option<Work> {
-        self.desk_topic_work().or_else(|| self.desk_update_work())
+        self.desk_update_work()
     }
 
     pub(super) fn desk_write_done(
@@ -279,26 +272,6 @@ impl App {
                 }),
             ),
             DeskWrite::RenameProject(params) => self.project_rename_done(params, result),
-            DeskWrite::Create(params) => self.desk_topic_created(
-                params,
-                result.and_then(|result| match result {
-                    DeskWriteResult::Created(topic) => Ok(topic),
-                    _ => Err(OperationError::Unconfirmed(
-                        "Wrong discussion creation receipt".into(),
-                    )),
-                }),
-            ),
-            DeskWrite::RenameTopic(params) => {
-                self.complete_topic_edit(
-                    topics::TopicEdit(params),
-                    result.and_then(|result| match result {
-                        DeskWriteResult::DirectorTopic(topic) => Ok(topic),
-                        _ => Err(OperationError::Unconfirmed(
-                            "Wrong topic change receipt".into(),
-                        )),
-                    }),
-                );
-            }
         }
     }
 
@@ -330,9 +303,6 @@ impl App {
             // A real selection change wins over the previous suspended pane.
             self.desk.return_focus = None;
             self.close_desk();
-        }
-        if self.active_topic().is_none() {
-            self.clear_active_topic();
         }
         self.leave_project_command_target();
     }
@@ -381,18 +351,13 @@ impl App {
         if !self.project_overview() {
             return None;
         }
-        if let Some((id, title)) = self.selected_topic_rename_target() {
-            return Some(OverviewRename::Discussion(id, title));
-        }
         self.project_rename_target()
             .map(|(lead, revision)| OverviewRename::Project(lead, revision))
     }
 
     pub(super) fn open_overview_rename(&mut self) {
-        match self.overview_rename_target() {
-            Some(OverviewRename::Project(..)) => self.open_project_rename(),
-            Some(OverviewRename::Discussion(..)) => self.open_topic_rename(),
-            None => {}
+        if self.overview_rename_target().is_some() {
+            self.open_project_rename();
         }
     }
 
@@ -406,23 +371,12 @@ impl App {
             && !matches!(self.focus, Focus::Inbox | Focus::Board | Focus::Artifacts)
     }
 
-    pub(super) fn desk_topic_entry_active(&self) -> bool {
-        self.desk_is_open()
-            && matches!(
-                self.desk.page(),
-                Some(Page::NewTopic(_) | Page::RenameTopic(_, _))
-            )
-    }
-
     fn desk_context_target(&self) -> Option<AgentId> {
         let root = self.desk_root()?;
         let lead = if self.desk_is_open() {
             match self.desk.page()? {
-                Page::Overview(lead) | Page::NewTopic(lead) | Page::Report(lead, _) => lead.clone(),
-                Page::ChooseCommand
-                | Page::RenameTopic(_, _)
-                | Page::NewProject
-                | Page::RenameProject(..) => return None,
+                Page::Overview(lead) | Page::Report(lead, _) => lead.clone(),
+                Page::ChooseCommand | Page::NewProject | Page::RenameProject(..) => return None,
                 _ => match self.desk.selected()? {
                     RowId::Lead(lead) | RowId::Report(lead, _) => lead.clone(),
                     RowId::Chat(agent) => self.project_lead_for(&root, agent)?,
@@ -442,8 +396,6 @@ impl App {
                 } if chosen_root == &root => lead.clone(),
                 CommandTarget::Project { .. } => return None,
             }
-        } else if let Some(topic) = self.active_topic() {
-            topic.lead.clone()?
         } else {
             self.project_lead_for(&root, self.selected.as_ref()?)?
         };
@@ -493,21 +445,12 @@ impl App {
     }
 
     pub(super) fn desk_location_label(&self) -> Option<String> {
-        if !self.desk_is_open()
-            && let Some(topic) = self.active_topic()
-        {
-            return Some(topic.lead.as_ref().map_or_else(
-                || topic.subject.clone(),
-                |lead| format!("{} / {}", self.agent_name(lead), topic.subject),
-            ));
-        }
         match self.desk.page().filter(|_| self.desk_is_open())? {
             Page::Projects => Some("Project desk".into()),
-            Page::Overview(lead) | Page::NewTopic(lead) => Some(self.agent_name(lead)),
+            Page::Overview(lead) => Some(self.agent_name(lead)),
             // Updates and its report page already have their own headings.
             Page::Updates | Page::Report(..) => None,
             Page::ChooseCommand => Some("Choose target".into()),
-            Page::RenameTopic(_, _) => Some("Rename topic".into()),
             Page::NewProject => Some("New project".into()),
             Page::RenameProject(..) => Some("Rename project".into()),
         }
@@ -523,14 +466,7 @@ impl App {
         let root = self.desk_root()?;
         let authority = self.desk_authority_token(&lead);
         let name = self.agent_name(&lead);
-        let token = format!(
-            "{}:{}:{}:{:?}:{:?}:{name:?}",
-            root,
-            lead,
-            authority,
-            self.desk.page(),
-            self.topic_id()
-        );
+        let token = format!("{root}:{lead}:{authority}:{:?}:{name:?}", self.desk.page());
         Some((token, name))
     }
 
@@ -567,7 +503,6 @@ impl App {
         let root = self.desk_root();
         if let Some(root) = &root {
             self.refresh_desk_updates(root);
-            self.load_director_topics(root);
         }
         let row = self
             .desk_context_target()
@@ -586,7 +521,6 @@ impl App {
     }
 
     fn open_project_overview(&mut self, lead: AgentId) {
-        self.load_desk_topics(&lead);
         self.desk_open(Page::Overview(lead), None, true);
     }
 
@@ -616,12 +550,6 @@ impl App {
     }
 
     pub(super) fn desk_back(&mut self) {
-        if matches!(
-            self.desk.page(),
-            Some(Page::NewTopic(_) | Page::RenameTopic(_, _))
-        ) {
-            self.clear_topic_subject();
-        }
         self.leave_project_prompt_page();
         self.desk.pages.pop();
         self.desk.reset_render();
@@ -642,7 +570,6 @@ impl App {
         self.acknowledge_project_open(&id);
         self.close_desk();
         self.leave_project_command_target();
-        self.clear_active_topic();
         self.selected = Some(id);
         self.focus = Focus::Transcript;
         self.project_layout_only();
@@ -835,14 +762,10 @@ impl App {
                 right.to_owned()
             };
             let lead_draft = self.desk_chat_draft_present(&lead);
-            let topic_draft = self.desk_topic_drafts_present(&lead);
             let handler = self.desk_handler_badge(&lead);
             let mut detail = self.desk_handler_detail(&lead, &handler);
             if lead_draft {
                 detail.push_str(" · Lead draft held");
-            }
-            if topic_draft {
-                detail.push_str(" · Topic draft held");
             }
             if row.held > 0 {
                 detail.push_str(&format!(" · {} held", row.held));
@@ -895,13 +818,9 @@ impl App {
                         CompactRow {
                             disclosure,
                             handler: Some(handler),
-                            draft: lead_draft || topic_draft,
+                            draft: lead_draft,
                             held: row.held > 0,
-                            extra_detail: lead_draft
-                                || topic_draft
-                                || row.held > 0
-                                || gap
-                                || stage.is_some(),
+                            extra_detail: lead_draft || row.held > 0 || gap || stage.is_some(),
                             state,
                             work_detail,
                             wrap_cue,
@@ -910,9 +829,6 @@ impl App {
                         detail,
                     ),
             );
-        }
-        if !choose && self.director_topics_available() {
-            rows.extend(self.director_topic_rows(None));
         }
         rows
     }
@@ -1045,7 +961,6 @@ impl App {
             }
             RowId::Lead(lead) => self.open_project_overview(lead),
             RowId::Report(lead, id) => self.desk_open_report(lead, id),
-            RowId::Topic(id) => self.desk_activate_topic(&id),
             RowId::Decision(id) => {
                 self.open_desk_decision(&id);
             }
@@ -1193,10 +1108,6 @@ impl App {
         if self.project_prompt_key(key) {
             return true;
         }
-        if self.desk_topic_entry_active() {
-            self.desk_subject_key(key);
-            return true;
-        }
         if !key.modifiers.is_empty() {
             return true;
         }
@@ -1255,12 +1166,11 @@ impl App {
                         self.review_suffix_down = Some(key.code);
                     }
                 }
-                KeyCode::Char('r') if self.desk.page() == Some(&Page::Projects) => {
-                    if self.can_rename_selected_topic() {
-                        self.open_topic_rename();
-                    } else if self.project_rename_target().is_some() {
-                        self.open_project_rename();
-                    }
+                KeyCode::Char('r')
+                    if self.desk.page() == Some(&Page::Projects)
+                        && self.project_rename_target().is_some() =>
+                {
+                    self.open_project_rename();
                 }
                 KeyCode::Char('a' | 'l') => self.handle_desk_report_key(key.code, Instant::now()),
                 KeyCode::Char('s')
@@ -1368,8 +1278,6 @@ impl App {
             Page::Updates => "Updates".to_owned(),
             Page::Report(lead, _) => format!("Updates / {}", self.desk_agent_label(lead, 24)),
             Page::ChooseCommand => "Choose target for commands".to_owned(),
-            Page::NewTopic(lead) => format!("{} / New discussion", self.agent_name(lead)),
-            Page::RenameTopic(_, _) => "Rename discussion".into(),
             Page::NewProject => "New project".into(),
             Page::RenameProject(..) => "Rename project".into(),
         };
@@ -1424,9 +1332,6 @@ impl App {
                 Page::Overview(lead) => ("Project", Some(self.desk_handler(lead))),
                 Page::Updates | Page::Report(..) => unreachable!(),
                 Page::ChooseCommand => ("General or this director’s projects", None),
-                Page::NewTopic(..) | Page::RenameTopic(..) => {
-                    ("Discussion with the director", None)
-                }
                 Page::NewProject | Page::RenameProject(..) => ("Project details", None),
             };
             let mut spans = vec![Span::styled(label, theme::MUTED)];
@@ -1451,10 +1356,6 @@ impl App {
         let content_height = area.height - foot_height - rename_height;
         let content = take_rows(&mut area, content_height);
         let excerpt_painted = match &page {
-            Page::NewTopic(_) | Page::RenameTopic(_, _) => {
-                self.draw_desk_subject(frame, content, matches!(page, Page::RenameTopic(_, _)));
-                false
-            }
             Page::NewProject | Page::RenameProject(..) => {
                 self.draw_project_prompt(frame, content, &page);
                 false
@@ -1468,7 +1369,6 @@ impl App {
         if rename_height > 0 {
             let rename = take_rows(&mut area, 1);
             if let Some((lead, revision)) = self.project_rename_target()
-                && !self.can_rename_selected_topic()
                 && let Some(root) = self.desk.root.clone()
             {
                 self.desk_line(
@@ -1490,11 +1390,7 @@ impl App {
                 Page::ChooseCommand => {
                     self.desk_line(frame, area, "Enter actions", "", false, None)
                 }
-                Page::Overview(_)
-                | Page::NewTopic(_)
-                | Page::RenameTopic(_, _)
-                | Page::NewProject
-                | Page::RenameProject(..) => {}
+                Page::Overview(_) | Page::NewProject | Page::RenameProject(..) => {}
             }
         }
     }
@@ -1982,11 +1878,7 @@ impl App {
     }
 
     pub(super) fn desk_implementation_target(&self) -> Option<AgentId> {
-        if self.desk_is_open()
-            || self.active_topic().is_some()
-            || self.has_explicit_command_target()
-            || !self.has_addressed_chat()
-        {
+        if self.desk_is_open() || self.has_explicit_command_target() || !self.has_addressed_chat() {
             return None;
         }
         let selected = self.selected.as_ref()?;

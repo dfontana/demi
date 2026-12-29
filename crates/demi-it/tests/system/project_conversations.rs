@@ -8,12 +8,11 @@ use crate::{common, pty};
 use common::{BIN, Client, PiGate, WAIT, World, ensure_director, pi_text_exchange, wait};
 use pty::{ESC, TuiPty};
 
-mod director_topics;
 mod handoffs;
+mod historical_topics;
 mod lightweight;
 mod overview;
 mod steered_reports;
-mod topic_origins;
 
 const LEAD: &str = "Atlas";
 const OTHER: &str = "Beacon";

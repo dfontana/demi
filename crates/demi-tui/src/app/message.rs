@@ -63,7 +63,6 @@ impl Severity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RecoveryOrigin {
     Send(AgentId),
-    TopicSend(AgentId, String), // director and exact operation
     ProjectCreate(AgentId, String),
     HeldRecovery(AgentId, String),
     Answer(AgentId, RequestId),
@@ -80,7 +79,6 @@ impl RecoveryOrigin {
         let target = |id| safe_inline(&app.agent_name(id));
         let action = match self {
             Self::Send(id) => format!("send to {}", target(id)),
-            Self::TopicSend(id, _) => format!("discussion send to {}", target(id)),
             Self::ProjectCreate(id, _) => format!("project start under {}", target(id)),
             Self::HeldRecovery(id, _) => format!("held recovery for {}", target(id)),
             Self::Answer(id, _) => format!("answer {}’s request", target(id)),
@@ -132,9 +130,6 @@ impl Recovery {
                 "Choose Check held recovery in the exact lead’s Overview."
             }
             RecoveryOrigin::Send(_) => "Inspect the transcript and queue before sending again.",
-            RecoveryOrigin::TopicSend(..) => {
-                "Check the exact topic’s history. Demi does not retry it."
-            }
             RecoveryOrigin::Answer(..) => {
                 "Check the original request in Inbox before answering again."
             }
@@ -472,22 +467,6 @@ impl App {
         self.message.issues.retain(|issue| {
             !matches!(&issue.origin, RecoveryOrigin::HeldRecovery(target, batch) if target == lead && batch == token)
         });
-        self.dirty = true;
-    }
-
-    pub(super) fn resolve_topic_send_issue(&mut self, director: &AgentId, operation: &str) {
-        let resolved = |issue: &Recovery| matches!(&issue.origin, RecoveryOrigin::TopicSend(target, op) if target == director && op == operation);
-        self.message.issues.retain(|issue| !resolved(issue));
-        // Dismissal is not resolution, but an exact journal receipt is.
-        // Undo must not resurrect a Check whose outcome is now known.
-        if let Some(Reader {
-            view: ReaderView::Issues(view),
-            ..
-        }) = &mut self.message.overlay
-            && view.undo.as_deref().is_some_and(resolved)
-        {
-            view.undo = None;
-        }
         self.dirty = true;
     }
 

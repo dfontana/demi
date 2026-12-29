@@ -1,17 +1,12 @@
 {
   "title": "Project",
-  "caption": "This Project menu is in an owner-led lead chat. Project discussion and handler commands remain available without a workspace. The lead has no managed workspace, so External review is unavailable; Workspace reads the exact lead cwd.",
+  "caption": "This Project menu is in an owner-led lead chat. Handler commands remain available without a workspace. The lead has no managed workspace, so External review is unavailable; Workspace reads the exact lead cwd.",
   "note": "The Project menu targets the exact lead, not a highlighted child. A clean handler toggle acts immediately; Take over with an actual open request shows a separate review. Workspace details may say No managed workspace and show the lead directory. External review needs an eligible original lead with its own managed workspace; compare the exact worker chat for Mira’s isolated workspace.",
   "actions": [
     [
       "l",
       "Look at this exact lead",
       "lightlead"
-    ],
-    [
-      "n",
-      "Discuss with Demi",
-      "newtopic"
     ],
     [
       "h",
@@ -48,12 +43,12 @@
     "54": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -78,12 +73,12 @@
     "p": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -120,12 +115,12 @@
     "k": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -144,12 +139,12 @@
     "80": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",
@@ -170,12 +165,12 @@
     "120": [
       "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
       "{pine-bold:lightlead}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{pine-bold:leadworkspace}w{} Workspace",
+      "",
       "",
       "",
       "",

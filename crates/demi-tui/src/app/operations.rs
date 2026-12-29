@@ -167,7 +167,6 @@ pub(super) struct ExitPlan {
     drafts: Vec<(AgentId, String)>,
     stashes: Vec<(AgentId, String)>,
     scoped_drafts: Vec<(String, String)>,
-    topic_checks: Vec<String>,
     answer_checks: Vec<RequestId>,
     catalogue_checks: Vec<(AgentId, u64)>,
     attachment_checks: Vec<(AgentId, u64)>,
@@ -184,7 +183,6 @@ impl ExitPlan {
         !self.drafts.is_empty()
             || !self.stashes.is_empty()
             || !self.scoped_drafts.is_empty()
-            || !self.topic_checks.is_empty()
             || !self.answer_checks.is_empty()
             || !self.catalogue_checks.is_empty()
             || !self.attachment_checks.is_empty()
@@ -238,13 +236,6 @@ impl ExitPlan {
                 ),
                 width,
             ));
-        }
-        if !self.topic_checks.is_empty() {
-            lines.push(warning(format!(
-                "Unconfirmed topic sends: {}.",
-                self.topic_checks.len()
-            )));
-            lines.push("Local checks lost; verify before retry.".into());
         }
         if !self.answer_checks.is_empty() {
             lines.push(warning(format!(
@@ -566,7 +557,6 @@ impl App {
                 check
                     && match origin {
                         RecoveryOrigin::Mutation(_, id)
-                        | RecoveryOrigin::TopicSend(id, _)
                         | RecoveryOrigin::Attach(id)
                         | RecoveryOrigin::Send(id) => id == &row.id,
                         _ => false,
@@ -615,20 +605,17 @@ impl App {
     }
 
     fn exit_plan(&self) -> ExitPlan {
-        let topic_bound = self.bound_topic().is_some();
-        let mut scoped_drafts = self.exit_topic_drafts();
-        scoped_drafts.extend(self.exit_request_drafts());
+        let mut scoped_drafts = self.exit_request_drafts();
         scoped_drafts.extend(self.exit_project_prompt_drafts());
         let mut drafts: Vec<_> = self
             .drafts
             .iter()
             .filter(|(id, draft)| {
-                (topic_bound || Some(*id) != self.editor_agent.as_ref())
-                    && !draft.editor.text().is_empty()
+                Some(*id) != self.editor_agent.as_ref() && !draft.editor.text().is_empty()
             })
             .map(|(id, _)| (id.clone(), self.agent_name(id)))
             .collect();
-        if !topic_bound && !self.editor.text().is_empty() {
+        if !self.editor.text().is_empty() {
             if let Some(id) = &self.editor_agent {
                 drafts.push((id.clone(), self.agent_name(id)));
             } else {
@@ -653,7 +640,6 @@ impl App {
             drafts,
             stashes,
             scoped_drafts,
-            topic_checks: self.exit_unconfirmed_topic_operations(),
             answer_checks: self.exit_answer_checks(),
             catalogue_checks: self.exit_catalogued_send_checks(),
             attachment_checks: self.attachment_exit_checks(),
@@ -1047,8 +1033,7 @@ mod tests {
         let plan = ExitPlan {
             drafts: vec![(lead.clone(), long.clone())],
             stashes: vec![(lead.clone(), long.clone())],
-            scoped_drafts: vec![("topic".into(), long.clone())],
-            topic_checks: vec!["topic-op".into()],
+            scoped_drafts: vec![("request draft".into(), long.clone())],
             answer_checks: vec!["request".into()],
             catalogue_checks: vec![(lead.clone(), 2)],
             attachment_checks: vec![],
@@ -1079,12 +1064,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line == "Unconfirmed topic sends: 1.")
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "Local checks lost; verify before retry.")
+                .any(|l| l.starts_with("Unsaved local work (1):"))
         );
         assert!(lines.iter().any(|l| l.starts_with("Unsaved stashes (1):")));
         assert!(

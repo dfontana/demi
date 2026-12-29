@@ -1,6 +1,6 @@
 //! Bind one terminal transaction to one deliberate gesture. A terminal write
 //! isn't a receipt. A paste notification isn't permission to read again.
-use super::desk::DraftScope;
+use super::drafts::DraftScope;
 use super::imports::ImportTarget;
 use super::message::Severity;
 use super::{App, COPY_TOAST_DURATION, clipboard_unavailable};

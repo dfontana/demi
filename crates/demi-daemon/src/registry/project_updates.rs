@@ -7,14 +7,16 @@ use demi_protocol::attach::LeaseState;
 use demi_protocol::authority::ProjectAuthority;
 use demi_protocol::delivery::{AgentResult, RESULT_TEXT_CAP, TurnStatus};
 use demi_protocol::ids::{AgentId, DeliveryId, Timestamp};
-use demi_protocol::project::{LeadReply, LeadReplyHistoryItem, LeadReplyHistoryPage};
-use demi_protocol::topics::*;
+use demi_protocol::project::{
+    AckUpdatesParams, LeadReply, LeadReplyHistoryItem, LeadReplyHistoryPage, ObservedUpdate,
+    ProjectScope, ProjectUpdate, ProjectUpdatesParams,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::authority::BRANCH;
 use super::{
     DeliveryState, Registry, RequestState, Result, TxError, from_json, result_sources::live_root,
-    to_json, topics::require_lane,
+    to_json,
 };
 
 pub(super) const DDL: &str = "
@@ -27,6 +29,13 @@ CREATE TABLE IF NOT EXISTS project_blocked_handoffs(
   result_id TEXT NOT NULL UNIQUE REFERENCES project_report_receipts(result_id) ON DELETE CASCADE,
   visible INTEGER NOT NULL DEFAULT 0 CHECK(visible IN (0,1)));
 ";
+
+fn require_lane(c: &Connection, scope: &ProjectScope) -> std::result::Result<(), TxError> {
+    if live_root(c, &scope.lead_id)?.as_ref() != Some(&scope.director_id) {
+        return Err("project lead lane is unavailable".into());
+    }
+    Ok(())
+}
 
 fn branch_clear(c: &Connection, lead: &AgentId) -> rusqlite::Result<bool> {
     // After live handback a late child result can remain pending for the
@@ -180,7 +189,7 @@ impl Registry {
             )?;
             Ok(q.query_map(params![p.director_id.0, to_json(&Role::Worker), to_json(&ReportOutcome::Complete)], |r| {
                 Ok(ProjectUpdate {
-                    scope: TopicScope { director_id: p.director_id.clone(), lead_id: AgentId(r.get(0)?) },
+                    scope: ProjectScope { director_id: p.director_id.clone(), lead_id: AgentId(r.get(0)?) },
                     latest: DeliveryId(r.get(1)?), turn: r.get(2)?, settled_at: Timestamp(r.get::<_, i64>(3)? as u64),
                     checkpoint: r.get::<_, Option<String>>(4)?.map(DeliveryId),
                 })
@@ -195,7 +204,7 @@ impl Registry {
             return Err("supply exactly one observed report".into());
         };
         self.with_tx(|tx| {
-            let scope = TopicScope {
+            let scope = ProjectScope {
                 director_id: p.director_id.clone(),
                 lead_id: observed.lead_id.clone(),
             };
@@ -247,7 +256,7 @@ impl Registry {
             return Err("supply exactly one observed report".into());
         };
         self.transaction(|tx| {
-            let scope = TopicScope {
+            let scope = ProjectScope {
                 director_id: p.director_id.clone(),
                 lead_id: row.lead_id.clone(),
             };

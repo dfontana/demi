@@ -173,11 +173,11 @@ Keep screen-specific feedback scoped to that screen.
 > in the `Space g` chooser. Esc leaves the current view alone.
 >
 > **Why** Choosing a director should be a reliable way back to General, not
-> a shortcut to whichever project, worker, or topic was open last.
+> a shortcut to whichever project or worker was open last.
 >
-> **How to check it** Reselect the director from a descendant chat, topic,
-> or Desk. General opens with its existing transcript and draft; returning
-> to the previous chat or topic restores its own draft.
+> **How to check it** Reselect the director from a descendant chat or
+> Desk. General opens with its existing transcript and draft; returning
+> to the previous chat restores its own draft.
 
 > **Prefer** starting General afresh without losing the director or feeding
 > it a summary. Make prior sessions discoverable on demand; don't add a
@@ -191,8 +191,8 @@ Keep screen-specific feedback scoped to that screen.
 > hint adds noise while composing ordinary messages. Offer it in slash
 > completion instead of the empty General footer.
 >
-> **How to check it** Confirm the named director, the shared discussion
-> effect and future deliveries are legible before Enter. Cancel without a
+> **How to check it** Confirm the named director and future deliveries
+> are legible before Enter. Cancel without a
 > change. On acceptance verify no unprompted turn, old chat, summary or
 > automatic file list; explicit discovery should return only that director's
 > existing prior session paths.

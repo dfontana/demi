@@ -8,7 +8,7 @@ use crate::selection::{CopyRow, Row, selected_text_from};
 use crate::theme;
 use crate::wrap::{truncate, wrap_rows, wrap_rows_indent};
 use demi_protocol::agent::ReportOutcome;
-use demi_protocol::chat::{ChatBlockKey, ChatTopicLinkV2};
+use demi_protocol::chat::{ChatBlockKey, HistoricalTopicBlock};
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::AgentId;
 use ratatui::style::Style;
@@ -153,7 +153,7 @@ pub struct TranscriptView {
     project_sources: SourceIndex,
     // Unlike positional item IDs, sender colors survive reset_entries on a history prepend.
     sender_colors: SenderColors,
-    topic_links: HashMap<ChatBlockKey, ChatTopicLinkV2>,
+    historical_topic_blocks: HashMap<ChatBlockKey, HistoricalTopicBlock>,
     general: Option<Scope>,
     director_conversation: bool,
     coordination_labels: HashMap<AgentId, String>,
@@ -469,7 +469,8 @@ impl TranscriptView {
             }
         }
         if index_changed {
-            self.project_sources = SourceIndex::new(&self.project_activity, &self.topic_links);
+            self.project_sources =
+                SourceIndex::new(&self.project_activity, &self.historical_topic_blocks);
         }
     }
 
@@ -505,7 +506,7 @@ impl TranscriptView {
     }
 
     /// Workers keep their own chat presentation. Only the director's General
-    /// conversation substitutes compact links in Quiet.
+    /// conversation has the director-specific Quiet projection.
     pub fn set_director_conversation(&mut self, active: bool) {
         if self.director_conversation != active {
             self.director_conversation = active;
@@ -522,11 +523,15 @@ impl TranscriptView {
         }
     }
 
-    /// Install authoritative links from chat state readback, not raw prompt metadata.
-    pub fn set_topic_links(&mut self, links: &HashMap<ChatBlockKey, ChatTopicLinkV2>) {
-        if &self.topic_links != links {
-            self.topic_links.clone_from(links);
-            self.project_sources = SourceIndex::new(&self.project_activity, &self.topic_links);
+    /// Install frozen exact-key evidence from ChatState, not prompt annotations.
+    pub fn set_historical_topic_blocks(
+        &mut self,
+        blocks: &HashMap<ChatBlockKey, HistoricalTopicBlock>,
+    ) {
+        if &self.historical_topic_blocks != blocks {
+            self.historical_topic_blocks.clone_from(blocks);
+            self.project_sources =
+                SourceIndex::new(&self.project_activity, &self.historical_topic_blocks);
             self.stamp = None;
         }
     }
@@ -695,9 +700,9 @@ impl TranscriptView {
                 item.id,
                 activity,
                 self.director_conversation,
-                &self.topic_links,
+                &self.historical_topic_blocks,
             );
-            if projection == Projection::LinkedReply {
+            if projection == Projection::OmitHistoricalTopic {
                 continue;
             }
             let image_read = projection == Projection::Native

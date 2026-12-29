@@ -24,7 +24,7 @@ pub(super) enum LeaderMenu {
 pub(super) struct LeaderAnchor {
     focus: Focus,
     agent: Option<AgentId>,
-    writer_address: Option<super::desk::DraftScope>,
+    writer_address: Option<super::drafts::DraftScope>,
     row: Option<TargetRow>,
     request: Option<RequestId>,
     desk: Option<String>,
@@ -97,7 +97,6 @@ pub(super) enum LeaderAction {
     Notice,
     Latest,
     LookAtLead,
-    NewTopic,
     RenameOverview,
     StartProject,
     Repository,
@@ -204,7 +203,6 @@ impl LeaderMenu {
         ];
         const PROJECT: &[LeaderBinding] = &[
             B::new('l', Action::LookAtLead, "Look at lead"),
-            B::new('n', Action::NewTopic, "New discussion"),
             B::new('r', Action::RenameOverview, "Rename"),
             B::new('h', Action::ToggleHandler, "Project handler"),
             B::new('c', Action::CheckHandler, "Handler status"),
@@ -403,21 +401,6 @@ impl App {
             if let Some(hint) = &leader.hint {
                 lines.push(Line::styled(hint.clone(), theme::ATTENTION));
             }
-            // A named recipient should get a full row when the command and
-            // name do not fit a narrow menu column.
-            let discussion_fits_column = bindings
-                .iter()
-                .find(|b| b.action == LeaderAction::NewTopic)
-                .is_none_or(|&b| self.leader_binding_line(b).width() <= width.div_ceil(2));
-            let narrow_columns = if matches!(
-                leader.anchor.overview_rename,
-                Some(OverviewRename::Discussion(..))
-            ) && menu == LeaderMenu::Project
-            {
-                2 * " r  Rename discussion".len()
-            } else {
-                40
-            };
             if menu == LeaderMenu::Root && width >= 36 {
                 let split = bindings.partition_point(|b| {
                     !matches!(b.action, LeaderAction::Open(_) | LeaderAction::Quit)
@@ -434,10 +417,7 @@ impl App {
                     width,
                     |b| self.leader_binding_line(b),
                 );
-            } else if discussion_fits_column
-                && ((width >= 64 && bindings.len() >= 5)
-                    || (width >= narrow_columns && bindings.len() >= 8))
-            {
+            } else if (width >= 64 && bindings.len() >= 5) || (width >= 40 && bindings.len() >= 8) {
                 let (left, right) = bindings.split_at(bindings.len().div_ceil(2));
                 extend_columns(&mut lines, left, right, width, |b| {
                     self.leader_binding_line(b)
@@ -480,15 +460,7 @@ impl App {
         use LeaderAction as A;
         let enabled = self.leader_action_available(binding.action);
         let label = match binding.action {
-            A::Latest if self.topic_id().is_some() => "Jump to latest in topic".into(),
             A::ToggleActivity if self.chat_all_activity() => "Show Quiet".into(),
-            A::NewTopic => self
-                .desk_project_target()
-                .and_then(|lead| self.director_root_for(&lead))
-                .map_or_else(
-                    || binding.label.to_owned(),
-                    |director| format!("Discuss with {}", self.key_agent_label(&director, 24)),
-                ),
             A::Artifacts if self.key_general_artifacts_target().is_some() => {
                 binding.label.to_owned()
             }
@@ -553,7 +525,6 @@ impl App {
                 .into(),
             A::RenameOverview => match self.overview_rename_target() {
                 Some(OverviewRename::Project(..)) => "Rename project".into(),
-                Some(OverviewRename::Discussion(..)) => "Rename discussion".into(),
                 None => binding.label.to_owned(),
             },
             A::Updates => match self.key_update_count() {
@@ -609,7 +580,7 @@ impl App {
                 ],
             );
         }
-        if self.key_desk_is_open() && self.director_topics_available() {
+        if self.key_desk_is_open() {
             return (
                 "Project Desk",
                 &[
@@ -621,35 +592,7 @@ impl App {
                 ],
             );
         }
-        if self.key_desk_is_open() {
-            return (
-                "Project Desk",
-                &[
-                    ("j k", "Select a row"),
-                    ("Enter", "Open selected row"),
-                    ("Esc", "Back"),
-                ],
-            );
-        }
         match self.focus {
-            Focus::Transcript if self.topic_read_only() => (
-                "Legacy discussion · read only",
-                &[
-                    ("j k", "Scroll"),
-                    ("p", "Load older exchanges"),
-                    ("r", "Refresh history"),
-                    ("Esc", "Back to Desk or Overview"),
-                ],
-            ),
-            Focus::Transcript if self.topic_id().is_some() => (
-                "Topic",
-                &[
-                    ("j k", "Scroll"),
-                    ("p", "Load older exchanges"),
-                    ("r", "Refresh history"),
-                    ("Esc", "Back to Desk or Overview"),
-                ],
-            ),
             Focus::Transcript => (
                 "Transcript",
                 &[
@@ -658,19 +601,6 @@ impl App {
                     ("Enter", "Collapse / expand"),
                     ("Drag", "Select and copy"),
                     ("Ctrl+c", "Interrupt this agent"),
-                ],
-            ),
-            Focus::Input if self.topic_id().is_some() => (
-                "Topic composer",
-                &[
-                    ("v", "Editor Select"),
-                    ("Ctrl+g", "Edit in $EDITOR"),
-                    ("Ctrl+j", "Newline"),
-                    ("Enter", "Send to this topic"),
-                    ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
-                    ("/ · @", "Director controls / paths"),
-                    ("Tab", "Complete / or @ when shown"),
-                    ("Esc", "Leave current layer"),
                 ],
             ),
             Focus::Input => (
@@ -756,10 +686,7 @@ impl App {
             return;
         }
         let mut entries = keys.to_vec();
-        if self.topic_id().is_none()
-            && !self.key_desk_is_open()
-            && !matches!(self.focus, Focus::Board | Focus::Artifacts)
-        {
+        if !self.key_desk_is_open() && !matches!(self.focus, Focus::Board | Focus::Artifacts) {
             entries.push(("Tab / Shift+Tab", "Next / previous focus"));
         }
         let block = help_frame().padding(Padding::horizontal(1));

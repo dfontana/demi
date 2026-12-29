@@ -424,7 +424,7 @@ impl Registry {
             let successor = to_json(new);
             if !upgraded {
                 tx.execute_batch(DDL)?;
-                topics::migrate_rotation_fence(tx)?;
+                retired_topics::migrate_rotation_fence(tx)?;
                 if tx.execute(
                     "UPDATE meta SET value=CASE value WHEN ?1 THEN ?2 ELSE ?3 END
                        WHERE key='schema_version' AND value NOT IN (?4,?5)",

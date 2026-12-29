@@ -1,7 +1,7 @@
 {
   "title": "Switch director",
-  "caption": "Space g switches to another real director session, not another topic in this one. Each root retains independent work, scope and usage.",
-  "note": "This existing control remains separate from project topics. A peer director does not inherit access to this plan.",
+  "caption": "Space g switches to another real director session. Each root retains independent work, scope and usage.",
+  "note": "A peer director does not inherit access to this plan.",
   "pair": "",
   "actions": [
     [

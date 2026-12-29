@@ -31,11 +31,6 @@ pub enum HarnessCommand {
         text: String,
         notice: CoordinationNotice,
     },
-    /// Owner topic prompt in the current director session (not a new context).
-    SendTopic {
-        text: String,
-        link: demi_protocol::topics::TopicLinkV2,
-    },
     /// Cancel open dialogs, clear queued messages and abort the turn;
     Interrupt,
     /// Clear queued messages without aborting the turn; their texts come

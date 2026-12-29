@@ -161,7 +161,7 @@
       "{muted} │                       {} {pine-bold}┃{} {pine-bold}j k{}              Scroll                                          {pine-bold}┃{} {muted}                         {}",
       "{muted} │ Atlas is checking comp{} {pine-bold}┃{} {pine-bold}, .{}              Step through blocks                             {pine-bold}┃{} {muted}                         {}",
       "{muted}                         {} {pine-bold}┃{} {pine-bold}Enter{}            Collapse / expand                               {pine-bold}┃{} {muted}                         {}",
-      "{muted}   ╰─ Atlas / CSV headers{} {pine-bold}┃{} {pine-bold}Drag{}             Select and copy                                 {pine-bold}┃{} {muted}                         {}",
+      "",
       "{muted}                         {} {pine-bold}┃{} {pine-bold}Ctrl+c{}           Interrupt this agent                            {pine-bold}┃{} {muted}                         {}",
       "{muted}                         {} {pine-bold}┃{} {pine-bold}Tab / Shift+Tab{}  Next / previous focus                           {pine-bold}┃{} {muted}                         {}",
       "{muted}                         {} {pine-bold}┃{}                                                                  {pine-bold}┃{} {muted}                         {}",

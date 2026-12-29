@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent};
 
 use demi_protocol::ids::{AgentId, DeliveryId, Timestamp};
-use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage};
-use demi_protocol::topics::{
-    AckUpdatesParams, ObservedUpdate, ProjectUpdate, ProjectUpdatesParams,
+use demi_protocol::project::{
+    AckUpdatesParams, LeadRepliesParams, LeadReplyHistoryPage, ObservedUpdate, ProjectUpdate,
+    ProjectUpdatesParams,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -98,12 +98,7 @@ impl App {
     pub(in crate::app) fn refresh_visible_desk_updates(&mut self) {
         if let Some(root) = self.desk_root() {
             self.refresh_desk_updates(&root);
-            self.load_director_topics(&root);
         }
-        if let Some(lead) = self.active_topic().and_then(|topic| topic.lead.clone()) {
-            self.load_desk_topics(&lead);
-        }
-        self.refresh_active_topic(false);
     }
 
     fn project_updates<'a>(
@@ -264,7 +259,19 @@ impl App {
         let changed = self.desk.update.cached.get(&root) != Some(&result);
         self.desk.update.cached.insert(root, result);
         if changed {
+            // Another client can advance a prior checkpoint between mouse down
+            // and up without covering the displayed report. Invalidate the
+            // hits, but let the next paint confirm the exact same control.
+            let press = self.desk.press.take().filter(|hit| match &hit.action {
+                Action::Acknowledge(report)
+                | Action::ReportLead {
+                    report,
+                    acknowledge: true,
+                } => self.ackable_desk_excerpt(report).is_some(),
+                _ => false,
+            });
             self.invalidate_desk_paint();
+            self.desk.press = press;
         }
     }
 
@@ -561,7 +568,6 @@ impl App {
             && self.selected.as_ref() == Some(&report.lead_id)
             && self.desk.page().is_none()
             && self.focus == Focus::Transcript
-            && self.topic_id().is_none()
         {
             self.queue(Work::DeskWrite(DeskWrite::Acknowledge(AckUpdatesParams {
                 director_id,
@@ -845,34 +851,6 @@ impl App {
                 result.and_then(|r| match r {
                     R::Excerpt(page) => Ok(page),
                     _ => Err("Wrong report excerpt response".into()),
-                }),
-            ),
-            Q::Topics(scope) => self.desk_topics_loaded(
-                scope,
-                result.and_then(|r| match r {
-                    R::Topics(rows) => Ok(rows),
-                    _ => Err("Wrong topics response".into()),
-                }),
-            ),
-            Q::History(params) => self.desk_topic_history_loaded(
-                params,
-                result.and_then(|r| match r {
-                    R::History(page) => Ok(page),
-                    _ => Err("Wrong topic history response".into()),
-                }),
-            ),
-            Q::DirectorTopics(params) => self.director_topics_loaded(
-                params,
-                result.and_then(|r| match r {
-                    R::DirectorTopics(page) => Ok(page),
-                    _ => Err("Wrong director topics response".into()),
-                }),
-            ),
-            Q::DirectorHistory(params) => self.director_topic_history_loaded(
-                params,
-                result.and_then(|r| match r {
-                    R::History(page) => Ok(page),
-                    _ => Err("Wrong director topic history response".into()),
                 }),
             ),
         }

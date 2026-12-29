@@ -25,10 +25,6 @@ impl App {
         self.desk_is_open()
     }
 
-    pub(super) fn key_desk_topic_entry_active(&self) -> bool {
-        self.desk_topic_entry_active()
-    }
-
     pub(super) fn key_leave_project_command_target(&mut self) {
         self.leave_project_command_target();
     }
@@ -103,7 +99,6 @@ impl App {
         match action {
             A::Desk => self.has_projects_control(),
             A::Updates => self.desk_root().is_some(),
-            A::NewTopic => self.link.connected && self.desk_project_target().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::LookAtLead => self.desk_project_target().is_some(),
             A::Identity => self.chat_detail_available(),
@@ -156,7 +151,7 @@ impl App {
                 .desk_general_command_target()
                 .or_else(|| self.desk_project_target());
         }
-        if self.desk_is_open() || self.topic_id().is_some() {
+        if self.desk_is_open() {
             return self.desk_project_target();
         }
         // From a chat, the artifact subtree begins at the exact addressed
@@ -270,7 +265,6 @@ impl App {
             A::Desk => self.open_project_desk(),
             A::Updates => self.open_project_updates(),
             A::LookAtLead => self.look_at_project_lead(),
-            A::NewTopic => self.new_project_topic(),
             A::CheckHandler => self.open_direct_details(),
             A::Identity => self.open_identity_usage(),
             A::Workspace => {

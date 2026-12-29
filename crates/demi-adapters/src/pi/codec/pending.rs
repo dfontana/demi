@@ -9,6 +9,7 @@ use demi_protocol::{
 };
 use serde_json::Value;
 
+use super::project_result::has_legacy_topic;
 use super::review::{self, Disposition, UserPrompt};
 use super::{Decoded, PiCodec, wire};
 
@@ -48,7 +49,7 @@ struct Prompt {
     text: Option<String>,
     origin: Option<Origin>,
     attachment_prompt_excerpt: Option<String>,
-    topic: bool,
+    legacy_topic: bool,
     follow_up: Option<bool>,
     receipt: Receipt,
     location: Location,
@@ -128,6 +129,7 @@ impl PendingPrompts {
 
     pub(super) fn input(&mut self, r: &Value, id: &str) {
         let meta = &r["_meta"]["demi"];
+        let legacy_topic = has_legacy_topic(meta);
         let origin = serde_json::from_value(meta["origin"].clone()).ok();
         // This annotation comes from the input journal, not a Pi event. If
         // its value is malformed, never quote the projected body instead.
@@ -147,10 +149,7 @@ impl PendingPrompts {
                 text: r["message"].as_str().map(str::to_owned),
                 origin,
                 attachment_prompt_excerpt,
-                // Even an untrusted topic annotation must not restore the
-                // addressed prompt into General. Witnessing checks its type.
-                topic: !r["_meta"]["demi"]["topicOrigin"].is_null()
-                    || !r["_meta"]["demi"]["topicOriginV2"].is_null(),
+                legacy_topic,
                 follow_up: match r["streamingBehavior"].as_str() {
                     Some("followUp") => Some(true),
                     // The older recorded RPC also uses `now` for steer.
@@ -159,16 +158,13 @@ impl PendingPrompts {
                 },
                 receipt: Receipt::Pending,
                 location: Location::Unseen,
-                review: (review::plain_prompt(r) && !self.fenced && !self.prompts.contains_key(id))
-                    .then_some(ReviewScope::CurrentRun),
+                review: (!legacy_topic
+                    && review::plain_prompt(r)
+                    && !self.fenced
+                    && !self.prompts.contains_key(id))
+                .then_some(ReviewScope::CurrentRun),
             },
         );
-    }
-
-    pub(super) fn is_pending_topic(&self, id: &str) -> bool {
-        self.prompts
-            .get(id)
-            .is_some_and(|p| p.topic && p.receipt == Receipt::Pending)
     }
 
     pub(super) fn clear_input(&mut self, id: &str) {
@@ -427,7 +423,7 @@ impl PendingPrompts {
         // A custom harness that reports a queue append for an idle-only
         // prompt cannot prove that the row is ordinary, restorable input.
         let unexpected_scoped = self.prompts.values().any(|p| {
-            (p.topic || p.attachment_prompt_excerpt.is_some())
+            (p.legacy_topic || p.attachment_prompt_excerpt.is_some())
                 && p.follow_up.is_none()
                 && matches!(p.receipt, Receipt::Pending | Receipt::Queued)
         });
@@ -750,9 +746,9 @@ impl PendingPrompts {
                                 && p.receipt == Receipt::Queued
                         }) =>
                     {
-                        // The topic ledger owns this text and recipient. Never
-                        // restore a scoped prompt into General's draft/queue.
-                        if self.prompts.get(id).is_some_and(|p| p.topic) {
+                        // Never restore historical scoped text into an
+                        // ordinary draft or another recipient's queue.
+                        if self.prompts.get(id).is_some_and(|p| p.legacy_topic) {
                             scoped += 1;
                         } else {
                             cleared.push(self.normalized(&row, follow_up));

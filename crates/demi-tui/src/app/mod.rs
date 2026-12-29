@@ -9,6 +9,7 @@ mod copy;
 mod dashboard_status;
 mod desk;
 mod direct;
+mod drafts;
 mod feedback_layout;
 mod fresh;
 mod general;
@@ -542,33 +543,12 @@ pub(crate) struct Submission {
     pub(crate) revision: u64,
     pub(crate) authority: Option<demi_protocol::authority::AuthorityFence>,
     authority_checked: bool,
-    // Keep the command's original pane while the catalog is loading; a
-    // topic is not the director's General draft even at the same revision.
-    command_scope: Option<desk::DraftScope>,
+    // Keep the command's original address while the catalog is loading.
+    command_scope: Option<drafts::DraftScope>,
     command_send_block: Option<&'static str>,
     held_review: Option<outbox::HeldWitness>,
-    topic: Option<(TopicSendRoute, demi_protocol::topics::TopicId, String)>,
     catalogued_prompt: bool,
     attachments: Option<Box<attachments::AttachmentSubmission>>,
-}
-
-#[derive(Clone)]
-enum TopicSendRoute {
-    Legacy(demi_protocol::topics::TopicScope),
-    Director {
-        // The wire uses director + topic ID; retain the immutable project
-        // origin locally for receipt checks if the history API changes.
-        scope: demi_protocol::topics::TopicScope,
-        create: Option<demi_protocol::topics::DirectorTopicStart>,
-    },
-}
-
-impl TopicSendRoute {
-    fn scope(&self) -> &demi_protocol::topics::TopicScope {
-        match self {
-            Self::Legacy(scope) | Self::Director { scope, .. } => scope,
-        }
-    }
 }
 
 impl Submission {
@@ -585,7 +565,6 @@ impl Submission {
             held_review: None,
             catalogued_prompt: false,
             attachments: None,
-            topic: None,
         }
     }
 }
@@ -997,9 +976,9 @@ struct PopupState {
     launch_dir: Option<PathBuf>,
     listings: HashMap<Source, Listing>,
     at_ranked: Option<(Query, Vec<Entry>)>,
-    at_dismissed: Option<(Option<desk::DraftScope>, u64)>,
+    at_dismissed: Option<(Option<drafts::DraftScope>, u64)>,
     /// A completion key was pressed before its path listing had a match.
-    path_tab_wait: Option<(desk::DraftScope, u64)>,
+    path_tab_wait: Option<(drafts::DraftScope, u64)>,
 }
 
 #[derive(Default)]
@@ -1512,7 +1491,6 @@ impl App {
         match self.run_external_editor(&original) {
             Ok(text) => {
                 if matches!(target, ExternalEditorTarget::Input)
-                    && self.bound_topic().is_none()
                     && text == original
                     && self.current_draft_send_pending()
                 {
@@ -1616,7 +1594,6 @@ impl App {
         self.chat_header.clear_buttons();
         self.chat_header.clear_picker_hits();
         self.invalidate_desk_paint();
-        self.invalidate_topic_paint();
         self.invalidate_direct_paint();
         self.clear_handoff_paint();
         if let Some(leader) = &mut self.leader {
@@ -2297,11 +2274,6 @@ impl App {
         if !header.is_empty() {
             self.draw_agent_header(frame, header, &agent);
         }
-        if self.topic_read_only() {
-            let notice = feedback.draw_strip(frame, &mut area, 3);
-            self.draw_topic_transcript(frame, area);
-            return notice;
-        }
         let protected_transcript = if self.panels.active() || area.height >= 8 {
             viewport_min
         } else {
@@ -2325,9 +2297,7 @@ impl App {
         let transcript = take_rows(&mut area, transcript_height);
         let above_area = take_rows(&mut area, above_height);
         let input = take_rows(&mut area, editor_height);
-        if !self.draw_topic_transcript(frame, transcript) {
-            self.draw_transcript(frame, transcript);
-        }
+        self.draw_transcript(frame, transcript);
         if above_height > 0 && self.show_recover_held_hint(&agent.id) {
             let hint = Line::styled(
                 if above_area.width >= 44 {
@@ -2365,7 +2335,7 @@ impl App {
             return;
         }
         self.hit_rects.input_rect = area;
-        if self.topic_id().is_none() && !self.direct.live_supported {
+        if !self.direct.live_supported {
             self.direct_paint_composer(&agent.id);
         }
         let border = self.paint_composer_editor(frame, area, false);
@@ -2559,21 +2529,6 @@ impl App {
                 None => return None,
             };
             (title, rows, fallback)
-        };
-        let named_title;
-        let title = if matches!(
-            self.live_composer_address(),
-            Some(desk::DraftScope::Topic(..))
-        ) {
-            let topic = self.active_topic().expect("topic address");
-            named_title = format!(
-                " {} · {}",
-                self.agent_label(&topic.director, usize::from(input.width / 3)),
-                title.trim_start()
-            );
-            named_title.as_str()
-        } else {
-            title
         };
         let painted = if height > 0 {
             draw_popup(frame, input, top, title, rows)
@@ -2806,18 +2761,6 @@ impl App {
             PickerKind::Thinking if project => " Choose launch thinking · request ".into(),
             PickerKind::Model => " Choose model ".into(),
             PickerKind::Thinking => " Choose thinking level ".into(),
-        };
-        let title = if let (Some(topic), PickerTarget::Chat { agent, .. }) =
-            (self.active_topic(), &picker.target)
-            && &topic.director == agent
-        {
-            format!(
-                " {} · {}",
-                self.agent_label(agent, width / 3),
-                title.trim_start()
-            )
-        } else {
-            title
         };
         let block = Block::default()
             .title(Line::styled(title, theme::ACCENT))

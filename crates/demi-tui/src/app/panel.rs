@@ -84,7 +84,7 @@ struct Shown {
 }
 struct Sheet {
     id: AgentId,
-    address: super::desk::DraftScope,
+    address: super::drafts::DraftScope,
     project: Option<project::ProjectSheet>,
     invocation: String,
     /// A slash-opened panel belongs to that draft; the menu opens the
@@ -456,7 +456,7 @@ impl App {
     fn mount_native_sheet(
         &mut self,
         id: AgentId,
-        address: super::desk::DraftScope,
+        address: super::drafts::DraftScope,
         invocation: &str,
         menu_open: bool,
     ) {
@@ -919,11 +919,7 @@ impl App {
             .panels
             .sheet
             .as_ref()
-            .filter(|s| {
-                s.menu_open
-                    || s.invocation == "mcp"
-                    || matches!(s.address, super::desk::DraftScope::Topic(..))
-            })
+            .filter(|s| s.menu_open || s.invocation == "mcp")
             .map(|s| {
                 // Reserve title cells for list controls even with long names.
                 if s.project.is_some() {

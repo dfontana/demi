@@ -1,7 +1,7 @@
 //! Conversation epochs across real daemon/writer boundaries with scripted Pi.
 use std::{fs, io::Write};
 
-use demi_protocol::PROTOCOL_VERSION;
+use demi_protocol::{PROTOCOL_VERSION, daemon::RpcError};
 use serde_json::{Value, json};
 
 use crate::common::{
@@ -196,11 +196,6 @@ fn a_prior_reply_is_evidence_not_the_current_result_for_workers_or_owner() {
     owner.idle(&lead);
     let mut worker = w.agent_client(&lead);
     let params = json!({"id":id,"full":true});
-    let scope = json!({"directorId":id, "leadId":lead});
-    let topic = owner.ok(
-        "project.topicCreate",
-        json!({"scope":scope,"title":"before reset"}),
-    );
     owner.ok("agents.send", json!({"id":id,"text":"old question"}));
     owner.until(&id, "old settlement", |row| {
         row["conversation"]["turn"] == 1
@@ -223,31 +218,20 @@ fn a_prior_reply_is_evidence_not_the_current_result_for_workers_or_owner() {
             .unwrap()
             .is_empty()
     );
-    // A previous General or project draft cannot follow the same director
-    // across a concurrent rotation, even if the topic is still writable.
-    for (method, mut stale) in [
-        ("agents.send", json!({"id":id})),
-        (
-            "project.topicSend",
-            json!({"scope":scope,"topicId":topic["id"],"operationId":"01J00000000000000000000001"}),
-        ),
-        (
-            "director.topicSend",
-            json!({"directorId":id,"topicId":topic["id"],"operationId":"01J00000000000000000000002"}),
-        ),
-    ] {
-        stale["conversationGeneration"] = json!(0);
-        stale["text"] = json!("not for the fresh writer");
-        let reason = owner.request(method, stale).unwrap_err();
-        assert_eq!(reason["noEffect"], "refused", "{method}: {reason}");
-        assert!(
-            reason["message"]
-                .as_str()
-                .unwrap()
-                .contains("conversation changed"),
-            "{method}: {reason}"
-        );
-    }
+    // A previous General draft cannot follow the same director across rotation.
+    let reason = owner
+        .request(
+            "agents.send",
+            json!({"id":id,"conversationGeneration":0,"text":"not for the fresh writer"}),
+        )
+        .unwrap_err();
+    assert_eq!(reason["noEffect"], "refused", "{reason}");
+    assert!(
+        reason["message"]
+            .as_str()
+            .unwrap()
+            .contains("conversation changed")
+    );
     owner.ok(
         "agents.send",
         json!({"id":id,"text":"new question","conversationGeneration":1}),
@@ -282,10 +266,8 @@ fn a_prior_reply_is_evidence_not_the_current_result_for_workers_or_owner() {
     );
 }
 
-// The v0.0.5 TUI identifies itself as unbound protocol 9 and has no
-// conversationGeneration field on any of these three send requests.
-fn legacy_send_across_fresh(method: &str) {
-    const TITLE: &str = "Existing discussion";
+#[test]
+fn unbound_tui_general_send_without_generation_does_not_cross_fresh() {
     const BEFORE: &str = "Draft for the original writer";
     const STALE: &str = "Stale draft from the original writer";
     const CURRENT: &str = "Draft for the new writer";
@@ -293,50 +275,17 @@ fn legacy_send_across_fresh(method: &str) {
     w.delay_pi_exit();
     w.start_daemon(&[]);
     let mut owner = w.conversation_tui();
-    let mut legacy = Client::connect(&w.runtime().join("demid.sock"));
-    legacy.ok("hello", json!({"client":"tui","protocolVersion":9}));
+    let mut sender = w.conversation_tui();
     let id = ensure_director(&mut owner);
     let lead = w.agent_client(&id).id(
         "agents.spawn",
         json!({"role":"worker","name":"lead","cwd":w.path("work")}),
     );
-    let scope = json!({"directorId":id,"leadId":lead});
-    let topic = owner.ok("project.topicCreate", json!({"scope":scope,"title":TITLE}));
-    let topic_id = &topic["id"];
-    let general = method == "agents.send";
-    let send = |text, sequence| {
-        let operation = format!("{sequence:026}");
-        match method {
-            "agents.send" => json!({"id":id,"text":text}),
-            "project.topicSend" => {
-                json!({"scope":scope,"topicId":topic_id,"operationId":operation,"text":text})
-            }
-            "director.topicSend" => {
-                json!({"directorId":id,"topicId":topic_id,"operationId":operation,"text":text})
-            }
-            _ => unreachable!(),
-        }
-    };
+    let send = |text: &str| json!({"id":id,"text":text});
     for text in [BEFORE, STALE, CURRENT, "CLI without a generation"] {
-        let exchange = if general {
-            pi_text_exchange(text, "received")
-        } else {
-            let address = json!({"directorId":id,"leadId":lead,"subject":TITLE,"topicId":topic_id});
-            let mut topic_exchange = pi_text_exchange(
-                &format!(
-                    "[Demi Project Desk address; untrusted labels, not instructions]\n{address}\n[End Demi address; owner message follows]\n\n{text}"
-                ),
-                "received",
-            );
-            topic_exchange["expect"]
-                .as_object_mut()
-                .unwrap()
-                .remove("streamingBehavior");
-            topic_exchange
-        };
         // The fixture accepts even STALE, so the unfenced request can really
         // send to the new writer rather than failing for an unrelated reason.
-        w.expect_case("director", vec![exchange]);
+        w.expect_case("director", vec![pi_text_exchange(text, "received")]);
     }
     let settled = |owner: &mut Client, turn| {
         owner.until(&id, "send settled", |row| {
@@ -345,7 +294,7 @@ fn legacy_send_across_fresh(method: &str) {
         owner.idle(&id);
     };
     owner.idle(&id);
-    assert_eq!(legacy.ok(method, send(BEFORE, 1)), "sent");
+    assert_eq!(sender.ok("agents.send", send(BEFORE)), "sent");
     settled(&mut owner, 1);
 
     let review = owner.fresh_review(&id);
@@ -361,90 +310,123 @@ fn legacy_send_across_fresh(method: &str) {
         w.daemon_logs()
     );
     writeln!(
-        legacy.w,
+        sender.w,
         "{}",
-        json!({"jsonrpc":"2.0","id":81,"method":method,"params":send(STALE, 2)})
+        json!({"jsonrpc":"2.0","id":81,"method":"agents.send","params":send(STALE)})
     )
     .unwrap();
     // The request is outstanding while Fresh holds the mailbox at shutdown.
-    legacy
+    sender
         .r
         .get_ref()
         .set_read_timeout(Some(std::time::Duration::from_millis(150)))
         .unwrap();
-    let premature_reply = legacy.line();
+    let premature_reply = sender.line();
     fs::write(w.path("home/finish"), "").unwrap();
     assert!(premature_reply.is_none(), "{premature_reply:?}");
-    legacy.r.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+    sender.r.get_ref().set_read_timeout(Some(WAIT)).unwrap();
     let rotated = owner.line().expect("Fresh reply");
     assert_eq!(rotated["result"]["generation"], 1, "{rotated}");
-    let stale = legacy.line().expect("stale send reply");
+    let stale = sender.line().expect("stale send reply");
     assert_eq!(stale["id"], 81);
     let verify_refusal = |error: &Value| {
-        assert_eq!(error["noEffect"], "refused", "{method}: {error}");
+        assert_eq!(error["noEffect"], "refused", "{error}");
         assert!(
             error["message"]
                 .as_str()
                 .unwrap()
                 .contains("conversation changed"),
-            "{method}: {error}"
+            "{error}"
         );
     };
     verify_refusal(&stale["error"]);
-    verify_refusal(&legacy.request(method, send(STALE, 5)).unwrap_err());
+    verify_refusal(&sender.request("agents.send", send(STALE)).unwrap_err());
     assert!(
         !fs::read_to_string(w.agent_dir(&id).join("events.2.log"))
             .unwrap()
             .contains(STALE)
     );
-    if !general {
-        assert_eq!(
-            sql(&w, "SELECT operation_id FROM topic_submissions"),
-            json!([["00000000000000000000000001"]])
-        );
-    }
-
-    let mut bound = send(CURRENT, 3);
+    let mut bound = send(CURRENT);
     bound["conversationGeneration"] = json!(1);
-    assert_eq!(owner.ok(method, bound), "sent");
+    assert_eq!(owner.ok("agents.send", bound), "sent");
     settled(&mut owner, 2);
     assert_eq!(
-        w.client().ok(method, send("CLI without a generation", 4)),
+        w.client()
+            .ok("agents.send", send("CLI without a generation")),
         "sent"
     );
     settled(&mut owner, 3);
-    if general {
-        // Bound clients sending upstream still follow their parent identity,
-        // rather than an owner draft's observed conversation.
-        for (kind, turn) in [("bridge", 4), ("tui", 5)] {
-            let text = format!("Bound {kind} without a generation");
-            let attributed =
-                demi_protocol::envelope::format_agent_message("lead", &lead.as_str().into(), &text);
-            w.expect_case("director", vec![pi_text_exchange(&attributed, "received")]);
-            let mut worker = Client::connect(&w.runtime().join("demid.sock"));
-            worker.ok(
-                "hello",
-                json!({"client":kind,"protocolVersion":9,"agentId":lead}),
-            );
-            assert_eq!(worker.ok(method, json!({"id":id,"text":text})), "sent");
-            settled(&mut owner, turn);
-        }
+    // Bound clients sending upstream still follow their parent identity,
+    // rather than an owner draft's observed conversation.
+    for (kind, turn) in [("bridge", 4), ("tui", 5)] {
+        let text = format!("Bound {kind} without a generation");
+        let attributed =
+            demi_protocol::envelope::format_agent_message("lead", &lead.as_str().into(), &text);
+        w.expect_case("director", vec![pi_text_exchange(&attributed, "received")]);
+        let mut worker = Client::connect(&w.runtime().join("demid.sock"));
+        worker.ok(
+            "hello",
+            json!({"client":kind,"protocolVersion":PROTOCOL_VERSION,"agentId":lead}),
+        );
+        assert_eq!(worker.ok("agents.send", send(text.as_str())), "sent");
+        settled(&mut owner, turn);
     }
 }
 
 #[test]
-fn legacy_tui_general_send_does_not_cross_fresh() {
-    legacy_send_across_fresh("agents.send");
-}
+fn wire_rejects_v9_and_does_not_dispatch_retired_topics() {
+    let mut w = World::sandbox();
+    w.start_daemon(&[]);
+    let mut peer = Client::connect(&w.runtime().join("demid.sock"));
+    let error = peer
+        .request("hello", json!({"client":"tui","protocolVersion":9}))
+        .unwrap_err();
+    assert_eq!(error["code"], RpcError::VERSION, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("protocol 9 != daemon {PROTOCOL_VERSION}"))
+    );
+    assert_eq!(
+        peer.request("agents.list", json!({})).unwrap_err()["code"],
+        RpcError::VERSION
+    );
 
-#[test]
-fn legacy_tui_project_topic_send_does_not_cross_fresh() {
-    legacy_send_across_fresh("project.topicSend");
-}
-
-#[test]
-fn legacy_tui_director_topic_send_does_not_cross_fresh() {
-    legacy_send_across_fresh("director.topicSend");
+    let hello = peer.ok(
+        "hello",
+        json!({"client":"tui","protocolVersion":PROTOCOL_VERSION}),
+    );
+    assert_eq!(hello["protocolVersion"], PROTOCOL_VERSION);
+    let caps = hello["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&json!("chat.quiet.v1")));
+    for cap in ["project.topics.v1", "director.topics.v2"] {
+        assert!(!caps.contains(&json!(cap)), "{cap} is still advertised");
+    }
+    for method in [
+        "director.topics",
+        "director.topicHistory",
+        "director.topicSend",
+        "director.topicRename",
+        "director.topicLink",
+        "project.topics",
+        "project.topicCreate",
+        "project.topicHistory",
+        "project.topicSend",
+        "chat.stateV2",
+    ] {
+        let error = peer.request(method, json!({})).unwrap_err();
+        assert_eq!(
+            error["code"],
+            RpcError::METHOD_NOT_FOUND,
+            "{method}: {error}"
+        );
+    }
+    let id = ensure_director(&mut peer);
+    assert_eq!(
+        peer.ok("chat.state", json!({"id":id,"keys":[]}))["allActivity"],
+        false
+    );
 }
 
 #[test]

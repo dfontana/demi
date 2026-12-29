@@ -35,14 +35,13 @@ pub mod panel;
 pub mod project;
 #[cfg(feature = "codegen")]
 pub mod schema;
-pub mod topics;
 pub mod transcript;
 #[cfg(feature = "codegen")]
 pub mod ts;
 pub mod workspace;
 
 /// Bumped on any incompatible change to the daemon API or these types.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// For `skip_serializing_if` on scalar fields whose default is omitted.
 pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {

@@ -1,7 +1,7 @@
 {
   "title": "Handler changed",
   "caption": "A project toggle from another client or a removed worker must not retarget this draft to the current director.",
-  "note": "Preserve the old recipient ID, text and topic. Disable Send until the destination and a valid route are explicitly chosen again.",
+  "note": "Preserve the old recipient ID and text. Disable Send until the destination and a valid route are explicitly chosen again.",
   "pair": "",
   "actions": [
     [

@@ -256,7 +256,6 @@ impl App {
         self.input_owner() == InputOwner::Pane
             && matches!(self.focus, Focus::Input | Focus::Transcript)
             && self.selected.as_ref() == Some(id)
-            && self.topic_id().is_none()
     }
 
     fn recover_held_evidence(&self, id: &AgentId) -> Option<ProjectRecoverHeldParams> {

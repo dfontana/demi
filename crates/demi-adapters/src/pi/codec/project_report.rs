@@ -1,5 +1,5 @@
 //! Additional proof for a direct lead's report, independent of normal
-//! settlement and project/topic reply attribution. Pi 1.10 can append one
+//! settlement and project reply attribution. Pi 1.10 can append one
 //! bridge-authored boundary reminder and start a context-only continuation
 //! inside the same outer run. The continuation's manifest does not repeat the
 //! opening, the first reply, or the reminder.
@@ -262,9 +262,9 @@ impl TerminalReply {
 
 impl ProjectReport {
     pub(super) fn from_opening(opening: &ProjectOpening, message: &Value) -> Option<Self> {
-        // Director-facing topic and control notices aren't lead work. A
+        // Legacy topic openings and control notices aren't lead work. A
         // witnessed child result can start an eligible integration run.
-        if opening.topic.is_some() || opening.notice.is_some() {
+        if opening.legacy_topic.is_some() || opening.notice.is_some() {
             return None;
         }
         Some(Self {

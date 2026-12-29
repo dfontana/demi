@@ -49,14 +49,12 @@ impl App {
                 self.panel_paste(text);
             }
             InputOwner::Desk => {
-                if !self.project_prompt_paste(text) {
-                    self.desk_subject_paste(text);
-                }
+                self.project_prompt_paste(text);
             }
             InputOwner::Pane => {
                 self.sync_editor_agent();
                 match self.focus {
-                    Focus::Input if !self.topic_read_only() => {
+                    Focus::Input => {
                         if self.popup.pending_picker.is_some() && self.paste_picker_query(text) {
                             return;
                         }
@@ -253,11 +251,6 @@ impl App {
         if self.message_mouse(kind, at, now) || self.chat_header_mouse(kind, at) {
             return;
         }
-        if matches!(self.focus, Focus::Input | Focus::Transcript)
-            && self.active_topic_mouse(kind, at)
-        {
-            return;
-        }
         if self.focus == Focus::Board {
             if let Some(delta) = wheel.filter(|_| self.hit_rects.board_content.contains(at)) {
                 let height = self.hit_rects.board_content.height as isize;
@@ -321,7 +314,7 @@ impl App {
                         focus_on_click,
                         indicator,
                     });
-                } else if self.hit_rects.input_rect.contains(at) && !self.topic_read_only() {
+                } else if self.hit_rects.input_rect.contains(at) {
                     self.cancel_chat_intent();
                     self.focus = Focus::Input;
                 }

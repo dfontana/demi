@@ -105,7 +105,7 @@ impl App {
         }
         self.mount_native_sheet(
             params.director_id.clone(),
-            super::super::desk::DraftScope::NewProject(params.director_id.clone()),
+            super::super::drafts::DraftScope::NewProject(params.director_id.clone()),
             "mcp",
             true,
         );

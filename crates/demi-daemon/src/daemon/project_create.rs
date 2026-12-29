@@ -378,7 +378,7 @@ impl Daemon {
         }
         let trimmed = text.trim();
         if (trimmed.is_empty() && !has_files)
-            || text.len() > demi_protocol::topics::MAX_TOPIC_TEXT_BYTES
+            || text.len() > demi_protocol::project::MAX_PROJECT_TEXT_BYTES
         {
             return Err("start a project with a nonblank prompt of at most 64 KiB".into());
         }

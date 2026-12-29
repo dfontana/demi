@@ -14,7 +14,7 @@ mod opening;
 mod project_mcp;
 mod project_updates;
 mod result_sources;
-mod topics;
+mod retired_topics;
 mod turn_results;
 pub(crate) use boards::BoardError;
 pub(crate) use handoffs::PendingHandoff;
@@ -632,7 +632,7 @@ impl Registry {
             .map_err(ctx("lead reply schema"))?;
         tx.execute_batch(project_updates::DDL)
             .map_err(ctx("project report schema"))?;
-        topics::migrate(&tx, rotation_schema).map_err(ctx("topic schema"))?;
+        retired_topics::migrate(&tx, rotation_schema).map_err(ctx("retired topic schema"))?;
         tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
         tx.execute_batch(authority::DDL)
             .map_err(ctx("project authority schema"))?;

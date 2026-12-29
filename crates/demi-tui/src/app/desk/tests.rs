@@ -2,14 +2,10 @@ use super::*;
 use crate::app::host::{DeskRead, DeskReadResult};
 use crate::app::test_support::row;
 use crate::app::{Link, Snapshot, sync::CommandLane};
-use crate::worker::{Completion, Receipt};
+use crate::worker::Completion;
 use crossterm::event::KeyModifiers;
-use demi_protocol::daemon::Disposition;
 use demi_protocol::ids::Timestamp;
-use demi_protocol::topics::{
-    AckUpdatesParams, ProjectTopic, ProjectUpdate, ProjectUpdatesParams, TopicExchange,
-    TopicHistoryPage, TopicHistoryParams, TopicScope, TopicSendState,
-};
+use demi_protocol::project::{AckUpdatesParams, ProjectScope, ProjectUpdate, ProjectUpdatesParams};
 use ratatui::{Terminal, backend::TestBackend};
 
 pub(super) fn populated() -> App {
@@ -71,22 +67,6 @@ fn paint_excerpt(app: &mut App, lead: &str, id: &str, width: u16, height: u16) -
         .collect::<Vec<_>>()
         .join("\n");
     (text, painted)
-}
-
-fn topic(id: &str) -> ProjectTopic {
-    ProjectTopic {
-        id: id.into(),
-        scope: TopicScope {
-            director_id: "director".into(),
-            lead_id: "lead-a".into(),
-        },
-        title: "Same title".into(),
-    }
-}
-
-fn select_topic(app: &mut App, item: ProjectTopic) {
-    app.desk_topics_loaded(item.scope.clone(), Ok(vec![item.clone()]));
-    assert!(app.open_topic_link(&item.scope, &item.id));
 }
 
 #[test]
@@ -177,76 +157,6 @@ fn desk_branch_arrows_accept_repeat_without_a_prior_press() {
 }
 
 #[test]
-fn topic_never_offers_or_changes_the_directors_chat_presentation() {
-    for focus in [Focus::Transcript, Focus::Input] {
-        let mut app = populated();
-        let item = topic("one");
-        select_topic(&mut app, item.clone());
-        // The underlying director chat is hydrated, but its transcript is hidden.
-        app.transcript.agent = app.selected.clone();
-        app.transcript.hydration = crate::app::Hydration::Ready(None);
-        if focus == Focus::Input {
-            app.key(key(KeyCode::Char('i')));
-            app.paste("Topic draft");
-            app.key(key(KeyCode::Esc));
-        }
-        assert_eq!(app.focus, focus);
-        let caret = app.editor.cursor_offset();
-        app.key(key(KeyCode::Char(' ')));
-        let commands = paint(&mut app, 110, 28);
-        assert!(commands.contains("Space · Leader"), "{commands}");
-        assert!(!commands.contains("Show All") && !commands.contains("Show Quiet"));
-        app.key(key(KeyCode::Char('v')));
-        assert!(paint(&mut app, 110, 28).contains("No command for Space v"));
-        assert!(!matches!(
-            app.chat_work(),
-            Some(Work::SetChatPresentation(_))
-        ));
-        assert_eq!(app.focus, focus);
-        assert_eq!(app.topic_id(), Some(&item.id));
-        if focus == Focus::Input {
-            assert_eq!(app.editor.text(), "Topic draft");
-            assert_eq!(app.editor.cursor_offset(), caret);
-            assert!(app.editor.accepts_global_shortcuts());
-        }
-    }
-}
-
-pub(super) fn attach_in_general(
-    app: &mut App,
-) -> (
-    std::sync::mpsc::Sender<crate::worker::Feed>,
-    crate::app::attachments::AttachmentTarget,
-) {
-    let (feed, rx) = std::sync::mpsc::channel();
-    app.link.feed = Some(rx);
-    app.apply_attachment_generation(Some("cache-1".into()));
-    let director = app
-        .agents
-        .iter_mut()
-        .find(|row| row.id.0 == "director")
-        .unwrap();
-    director.attachment_writer = Some(1);
-    director.conversation = Some(demi_protocol::conversation::Conversation {
-        generation: 0,
-        first_launch: 1,
-        launch: 1,
-        turn: 0,
-    });
-    app.focus = Focus::Input;
-    let target = app.attachment_import_target().unwrap();
-    assert!(app.append_attachment_refs(
-        &target,
-        vec![demi_protocol::attachment::AttachmentRef {
-            id: "file-id".into(),
-            name: "general-only.png".into(),
-            bytes: 42,
-        }]
-    ));
-    (feed, target)
-}
-
-#[test]
 fn desk_and_overview_count_file_only_drafts_for_the_exact_chat() {
     let mut app = populated();
     authority(&mut app, ProjectHandler::Owner, 1);
@@ -289,36 +199,14 @@ fn desk_and_overview_count_file_only_drafts_for_the_exact_chat() {
 }
 
 #[test]
-fn project_topic_never_displays_or_submits_the_directors_general_files() {
-    let mut app = populated();
-    let (_feed, general) = attach_in_general(&mut app);
-    select_topic(&mut app, topic("independent"));
-    app.key(key(KeyCode::Char('i')));
-    assert!(app.current_attachment_refs().is_empty());
-    assert!(app.attachment_import_target().is_none());
-    assert!(!paint(&mut app, 54, 28).contains("general-only.png"));
-    app.paste("For the topic only");
-    app.key(key(KeyCode::Enter));
-    let Some(Work::Send(send)) = app.pending.take() else {
-        panic!("topic send blocked by unrelated General files")
-    };
-    assert!(send.topic.is_some() && send.attachments.is_none());
-    app.desk_open_chat("director".into());
-    app.key(key(KeyCode::Char('i')));
-    assert_eq!(app.current_attachment_refs().len(), 1);
-    assert!(!app.attachment_target_is_current(&general));
-    assert_eq!(app.attachment_import_target().unwrap().draft, general.draft);
-}
-
-#[test]
-fn choosing_the_current_director_opens_general_from_a_topic_or_its_desk() {
+fn choosing_the_current_director_opens_general_from_a_worker_chat_or_desk() {
     for from_desk in [false, true] {
         let mut app = populated();
         app.paste("General draft");
-        let item = topic("one");
-        select_topic(&mut app, item.clone());
+        let worker = AgentId::from("worker");
+        app.desk_open_chat(worker.clone());
         app.key(key(KeyCode::Char('i')));
-        app.paste("Topic draft");
+        app.paste("Worker draft");
         app.key(key(KeyCode::Esc));
         if from_desk {
             app.open_project_desk();
@@ -340,320 +228,21 @@ fn choosing_the_current_director_opens_general_from_a_topic_or_its_desk() {
             app.key(key(KeyCode::Enter));
         }
         assert!(!app.desk_is_open());
-        assert!(app.topic_id().is_none());
+        assert_eq!(app.selected, Some("director".into()));
         assert_eq!(app.focus, Focus::Transcript);
         assert_eq!(app.editor_agent, Some("director".into()));
         assert_eq!(app.editor.text(), "General draft");
         assert!(app.pending.is_none());
 
-        select_topic(&mut app, item.clone());
-        assert_eq!(app.topic_id(), Some(&item.id));
-        assert_eq!(app.editor.text(), "Topic draft");
-    }
-}
-
-#[test]
-fn topic_drafts_stashes_and_receipts_keep_exact_identity() {
-    let mut app = populated();
-    let toggle = |app: &mut App| {
-        for ch in [' ', 'c', 's'] {
-            assert!(app.key(key(KeyCode::Char(ch))).is_none());
-        }
-    };
-    app.paste("General draft");
-    select_topic(&mut app, topic("one"));
-    assert_eq!(app.selected, Some("director".into()));
-    app.key(key(KeyCode::Char('i')));
-    app.paste("Topic one draft");
-    app.key(key(KeyCode::Esc));
-    app.editor.handle_key(key(KeyCode::Left));
-    let first_caret = app.editor.cursor_offset();
-    toggle(&mut app);
-    assert_eq!(app.editor.text(), "");
-    assert!(app.has_current_stash());
-    select_topic(&mut app, topic("two"));
-    assert!(!app.has_current_stash());
-    app.key(key(KeyCode::Char('i')));
-    app.paste("Topic two draft");
-    app.key(key(KeyCode::Enter));
-    let Some(Work::Send(submission)) = app.pending.take() else {
-        panic!("expected explicit Topic Send");
-    };
-    assert_eq!(submission.id, "director".into());
-    assert_eq!(submission.topic.as_ref().unwrap().1, "two".into());
-    let send = app.register_send(&submission);
-    assert!(app.current_draft_send_pending());
-    app.key(key(KeyCode::Esc));
-    toggle(&mut app);
-    assert!(!app.has_current_stash());
-    assert_eq!(app.editor.text(), "Topic two draft");
-    select_topic(&mut app, topic("one"));
-    assert!(!app.current_draft_send_pending());
-    toggle(&mut app);
-    assert_eq!(app.editor.text(), "Topic one draft");
-    assert_eq!(app.editor.cursor_offset(), first_caret);
-    app.complete_receipt(Receipt::Sent {
-        key: send,
-        id: "director".into(),
-        result: Ok(Disposition::Sent),
-    });
-    assert_eq!(app.editor.text(), "Topic one draft");
-    select_topic(&mut app, topic("two"));
-    assert_eq!(app.editor.text(), "");
-    app.desk_open_chat("director".into());
-    assert_eq!(app.editor.text(), "General draft");
-}
-
-#[test]
-fn topic_runs_controls_on_its_named_director_and_never_spends_a_general_draft() {
-    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource};
-    use demi_protocol::panel::{PanelCall, PanelOp};
-
-    let mut app = populated();
-    app.editor.set_text("General draft, same revision");
-    let item = topic("native-topic-controls");
-    select_topic(&mut app, item.clone());
-    app.focus_input();
-    let director = item.scope.director_id.clone();
-    app.complete(Completion::Commands {
-        id: director.clone(),
-        result: Ok(vec![AgentCommand {
-            name: "compact".into(),
-            description: None,
-            source: CommandSource::Builtin,
-            action: CommandAction::Compact,
-        }]),
-    });
-    app.editor.set_text("/comp");
-    let view = paint(&mut app, 54, 28);
-    assert!(
-        view.contains("director · Commands") && view.contains("/compact"),
-        "{view}"
-    );
-    app.key(key(KeyCode::Enter));
-    assert!(matches!(app.pending.take(), Some(Work::Compact { id, .. }) if id == director));
-    assert!(app.editor.text().is_empty());
-    assert_eq!(app.topic_id(), Some(&item.id));
-
-    app.editor.set_text("/mcp");
-    app.key(key(KeyCode::Enter));
-    let view = paint(&mut app, 54, 28);
-    assert!(view.contains("/mcp · director"), "{view}");
-    assert!(matches!(
-        app.panel_work(),
-        Some(Work::Panel { call: PanelCall { agent_id, op: PanelOp::Catalog }, .. })
-            if agent_id == director
-    ));
-    assert!(app.pending.is_none());
-    assert_eq!(app.topic_id(), Some(&item.id));
-    assert_eq!(app.editor.text(), "/mcp");
-    app.dismiss_panel();
-    app.desk_open_chat(director);
-    assert_eq!(app.editor.text(), "General draft, same revision");
-}
-
-#[test]
-fn topic_thinking_picker_filters_for_its_director_without_touching_general() {
-    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource, ModelsResult};
-
-    let mut app = populated();
-    app.editor.set_text("Unrelated General draft");
-    let item = topic("thinking");
-    let director = item.scope.director_id.clone();
-    select_topic(&mut app, item.clone());
-    app.focus_input();
-    app.complete(Completion::Commands {
-        id: director.clone(),
-        result: Ok(vec![AgentCommand {
-            name: "thinking".into(),
-            description: None,
-            source: CommandSource::Builtin,
-            action: CommandAction::Thinking,
-        }]),
-    });
-    app.paste("/thinking");
-    app.key(key(KeyCode::Enter));
-    let Some(Work::Models {
-        id,
-        kind,
-        revision,
-        cycle,
-    }) = app.pending.take()
-    else {
-        panic!("expected topic picker");
-    };
-    app.complete(Completion::Models {
-        id,
-        kind,
-        revision,
-        cycle,
-        result: Ok(ModelsResult {
-            thinking_levels: vec!["minimal".into(), "high".into()],
-            ..Default::default()
-        }),
-    });
-    app.key(key(KeyCode::Char('h')));
-    let view = paint(&mut app, 54, 28);
-    assert!(
-        view.contains("director · Choose thinking") && view.contains("› high"),
-        "{view}"
-    );
-    app.key(key(KeyCode::Enter));
-    assert!(matches!(app.pending.take(), Some(Work::Configure {
-        id, model: None, thinking: Some(level), ..
-    }) if id == director && level == "high"));
-    assert_eq!(app.topic_id(), Some(&item.id));
-    assert!(app.editor.text().is_empty());
-    app.desk_open_chat(director);
-    assert_eq!(app.editor.text(), "Unrelated General draft");
-}
-
-#[test]
-fn topic_refuses_prompt_commands_and_general_rotation_without_any_send() {
-    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource};
-
-    for use_v2 in [false, true] {
-        let mut app = populated();
-        if use_v2 {
-            app.set_director_topics_available(true);
-            app.open_project_desk();
-            app.open_project_overview("lead-a".into());
-            app.new_project_topic();
-        } else {
-            select_topic(&mut app, topic("prompt-like-command"));
-        }
-        app.focus_input();
-        let topic_id = app.topic_id().cloned().unwrap();
-        app.fresh.available = true;
-        app.complete(Completion::Commands {
-            id: "director".into(),
-            result: Ok(vec![AgentCommand {
-                name: "fixture-prompt".into(),
-                description: None,
-                source: CommandSource::Extension,
-                action: CommandAction::Prompt,
-            }]),
-        });
-        for (text, expected) in [
-            (
-                "/fixture-prompt arguments",
-                "cannot be attributed to this topic on director",
-            ),
-            ("/new", "only available in owner General"),
-            ("/fixture/reference.txt", "use @path"),
-        ] {
-            app.editor.set_text(text);
-            app.key(key(KeyCode::Enter));
-            assert!(
-                app.notice_text().contains(expected),
-                "{}",
-                app.notice_text()
-            );
-            assert!(app.pending.is_none() && !app.panels.active());
-            assert_eq!(app.topic_id(), Some(&topic_id));
-            assert_eq!(app.editor.text(), text);
-        }
-    }
-}
-
-#[test]
-fn an_absolute_at_reference_is_topic_text_not_a_slash_command() {
-    let mut app = populated();
-    let item = topic("reference-topic");
-    select_topic(&mut app, item.clone());
-    app.focus_input();
-    app.editor.set_text("@/fixture/reference.txt ");
-    app.key(key(KeyCode::Enter));
-    let Some(Work::Send(send)) = app.pending.take() else {
-        panic!("expected a topic send, not a control");
-    };
-    assert_eq!(send.id, item.scope.director_id);
-    assert_eq!(send.topic.unwrap().1, item.id);
-    assert_eq!(send.text, "@/fixture/reference.txt ");
-}
-
-#[test]
-fn a_deferred_topic_command_cannot_run_from_another_topic_or_general() {
-    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource};
-
-    let mut app = populated();
-    app.editor.set_text("/compact");
-    select_topic(&mut app, topic("previous"));
-    app.focus_input();
-    app.editor.set_text("/compact");
-    app.key(key(KeyCode::Enter));
-    assert!(app.popup.deferred_slash.is_some());
-    select_topic(&mut app, topic("next"));
-    app.desk_open_chat("director".into());
-    app.complete(Completion::Commands {
-        id: "director".into(),
-        result: Ok(vec![AgentCommand {
-            name: "compact".into(),
-            description: None,
-            source: CommandSource::Builtin,
-            action: CommandAction::Compact,
-        }]),
-    });
-    assert!(app.pending.is_none());
-    assert_eq!(app.editor.text(), "/compact");
-}
-
-#[test]
-fn loss_of_topic_lead_disarms_same_director_fallback_and_keeps_both_drafts() {
-    use demi_protocol::daemon::{IdParams, Notification};
-
-    for lost_in_snapshot in [false, true] {
-        let mut app = populated();
-        app.paste("General draft must not send");
-        let item = topic("topic-being-edited");
-        select_topic(&mut app, item.clone());
-        app.key(key(KeyCode::Char('i')));
-        app.paste("Draft belonging to removed topic");
-        assert_eq!(app.focus, Focus::Input);
-        paint(&mut app, 40, 22);
-
-        let lead = app
-            .agents
-            .iter()
-            .find(|row| row.id == item.scope.lead_id)
-            .unwrap()
-            .clone();
-        if lost_in_snapshot {
-            let agents = app
-                .agents
-                .iter()
-                .filter(|row| row.id != lead.id)
-                .cloned()
-                .collect();
-            app.apply_snapshot(Ok(Snapshot {
-                agents,
-                primary_director_id: Some("director".into()),
-                ..Snapshot::default()
-            }));
-        } else {
-            app.notify(Notification::RowRemoved(IdParams {
-                id: lead.id.clone(),
-            }));
-        }
-
-        assert_eq!(app.focus, Focus::Transcript);
-        assert!(app.bound_topic().is_none());
-        assert_eq!(app.selected, Some("director".into()));
-        assert_eq!(app.editor.text(), "General draft must not send");
-        app.key(key(KeyCode::Enter));
-        assert!(app.pending.is_none(), "Enter must not send General");
-        // Recovery of the exact lead makes the original topic address valid
-        // again. Reopen it explicitly to recover the independent draft.
-        app.agents.push(lead);
-        select_topic(&mut app, item);
-        assert_eq!(app.editor.text(), "Draft belonging to removed topic");
-        assert!(app.pending.is_none());
+        app.desk_open_chat(worker.clone());
+        assert_eq!(app.editor_agent, Some(worker));
+        assert_eq!(app.editor.text(), "Worker draft");
     }
 }
 
 fn report(lead: &str, id: &str, turn: u32) -> ProjectUpdate {
     ProjectUpdate {
-        scope: TopicScope {
+        scope: ProjectScope {
             director_id: "director".into(),
             lead_id: lead.into(),
         },
@@ -1240,6 +829,37 @@ fn updates_reopening_failed_excerpt_retries_only_its_exact_report() {
 }
 
 #[test]
+fn updates_press_survives_only_a_repaint_of_the_same_uncovered_report() {
+    for covered in [false, true] {
+        let mut app = populated();
+        app.open_project_updates();
+        load_updates(&mut app, vec![report("lead-a", "second", 2)]);
+        load_excerpt(&mut app, "lead-a", "second");
+        paint(&mut app, 54, 28);
+        app.key(key(KeyCode::Enter));
+        paint(&mut app, 54, 28);
+        let button = report_button(&app, true);
+        app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+
+        let mut current = if covered {
+            report("lead-a", "third", 3)
+        } else {
+            report("lead-a", "second", 2)
+        };
+        current.checkpoint = Some(if covered { "second" } else { "first" }.into());
+        load_updates(&mut app, vec![current]);
+        paint(&mut app, 54, 28);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
+        if covered {
+            assert!(app.pending.is_none() && app.desk_is_open());
+        } else {
+            assert_eq!(app.selected, Some("lead-a".into()));
+            assert_eq!(take_ack(&mut app).observed[0].delivery_id, "second".into());
+        }
+    }
+}
+
+#[test]
 fn updates_report_controls_require_fresh_paint_and_exact_navigation() {
     let mut app = populated();
     app.open_project_updates();
@@ -1443,507 +1063,6 @@ fn director_invalidation_refreshes_another_clients_open_updates() {
         matches!(client_b.desk_update_work(), Some(Work::DeskRead(DeskRead::Updates(params))) if params.director_id == "director".into())
     );
     assert!(client_a.desk_update_work().is_none());
-}
-
-#[test]
-fn only_exact_history_receipt_recovers_uncertain_topic_draft_without_consuming_edits() {
-    let mut app = populated();
-    let discussion = topic("one");
-    select_topic(&mut app, discussion.clone());
-    app.key(key(KeyCode::Char('i')));
-    app.paste("Possibly sent");
-    app.key(key(KeyCode::Enter));
-    let Some(Work::Send(submission)) = app.pending.take() else {
-        panic!("topic send absent");
-    };
-    let op = submission.topic.as_ref().unwrap().2.clone();
-    let receipt = app.register_send(&submission);
-    app.complete_receipt(Receipt::Sent {
-        key: receipt,
-        id: "director".into(),
-        result: Err(OperationError::Unconfirmed("link lost".into())),
-    });
-    app.key(key(KeyCode::Enter));
-    assert!(app.pending.is_none());
-    let result = |app: &mut App, operation_id| {
-        app.desk_topic_history_loaded(
-            TopicHistoryParams {
-                scope: discussion.scope.clone(),
-                topic_id: discussion.id.clone(),
-                before: None,
-            },
-            Ok(TopicHistoryPage {
-                exchanges: vec![TopicExchange {
-                    operation_id,
-                    submitted_at: Timestamp(1),
-                    text: "Possibly sent".into(),
-                    state: TopicSendState::Accepted {
-                        disposition: Disposition::Sent,
-                    },
-                    opening: None,
-                    reply: None,
-                }],
-                older_before: None,
-            }),
-        )
-    };
-    // Same text with a different operation is not evidence.
-    result(&mut app, "other operation".into());
-    app.key(key(KeyCode::Enter));
-    assert!(app.pending.is_none());
-    app.paste("; newly edited");
-    result(&mut app, op);
-    assert!(!app.editor.text().is_empty());
-    let edited = app.editor.text();
-    app.key(key(KeyCode::Enter));
-    let Some(Work::Send(next)) = app.pending.take() else {
-        panic!("newer draft was blocked");
-    };
-    assert_eq!(next.text, edited);
-}
-
-fn rotate_topic_director(app: &mut App) {
-    let mut row = app
-        .agents
-        .iter()
-        .find(|row| row.id.0 == "director")
-        .unwrap()
-        .clone();
-    row.conversation = Some(demi_protocol::conversation::Conversation {
-        generation: 1,
-        first_launch: 2,
-        launch: 2,
-        turn: 0,
-    });
-    app.notify(demi_protocol::daemon::Notification::Row(row));
-}
-
-#[test]
-fn reset_uncertain_topic_retains_exact_operation_until_accepted_or_refused() {
-    for (late, settled) in [
-        (
-            false,
-            TopicSendState::Accepted {
-                disposition: Disposition::Sent,
-            },
-        ),
-        (true, TopicSendState::Refused),
-    ] {
-        let mut app = populated();
-        let discussion = topic("one");
-        select_topic(&mut app, discussion.clone());
-        app.key(key(KeyCode::Char('i')));
-        app.paste("Possibly posted before reset");
-        app.key(key(KeyCode::Enter));
-        let Some(Work::Send(send)) = app.pending.take() else {
-            panic!("missing discussion send")
-        };
-        let op = send.topic.as_ref().unwrap().2.clone();
-        let key_id = app.register_send(&send);
-        let receipt = Receipt::Sent {
-            key: key_id,
-            id: send.id,
-            result: Err(OperationError::Unconfirmed("old reply lost".into())),
-        };
-        let director = discussion.scope.director_id.clone();
-        // Leave the discussion so a current-view refresh cannot masquerade as
-        // a read triggered by the retired receipt.
-        app.clear_active_topic();
-        app.sync_editor_agent();
-        if late {
-            rotate_topic_director(&mut app);
-            while app.desk_topic_work().is_some() {}
-            app.complete_receipt(receipt);
-            assert!(
-                app.desk_topic_work().is_none(),
-                "retired receipt scheduled a read"
-            );
-        } else {
-            app.complete_receipt(receipt);
-            rotate_topic_director(&mut app);
-            assert!(
-                app.desk_topic_work().is_none(),
-                "queued old read survived reset"
-            );
-        }
-        assert_eq!(
-            app.exit_unconfirmed_topic_operations(),
-            std::slice::from_ref(&op)
-        );
-        assert!(app.recovery_reminders().any(|(origin, text)| {
-            *origin == crate::app::message::RecoveryOrigin::TopicSend(director.clone(), op.clone())
-                && text.starts_with("Check:")
-        }));
-        select_topic(&mut app, discussion.clone());
-        app.key(key(KeyCode::Char('i')));
-        assert_eq!(app.editor.text(), "Possibly posted before reset");
-        app.key(key(KeyCode::Enter));
-        assert!(app.pending.is_none());
-
-        let show = |app: &mut App, scope, operation_id, state| {
-            app.desk_topic_history_loaded(
-                TopicHistoryParams {
-                    scope,
-                    topic_id: discussion.id.clone(),
-                    before: None,
-                },
-                Ok(TopicHistoryPage {
-                    exchanges: vec![TopicExchange {
-                        operation_id,
-                        submitted_at: Timestamp(1),
-                        text: "Possibly posted before reset".into(),
-                        state,
-                        opening: None,
-                        reply: None,
-                    }],
-                    older_before: None,
-                }),
-            );
-        };
-        show(
-            &mut app,
-            TopicScope {
-                lead_id: "lead-b".into(),
-                ..discussion.scope.clone()
-            },
-            op.clone(),
-            settled.clone(),
-        );
-        show(
-            &mut app,
-            discussion.scope.clone(),
-            "other operation".into(),
-            settled.clone(),
-        );
-        show(
-            &mut app,
-            discussion.scope.clone(),
-            op.clone(),
-            TopicSendState::Unconfirmed,
-        );
-        assert_eq!(
-            app.exit_unconfirmed_topic_operations(),
-            std::slice::from_ref(&op)
-        );
-        assert_eq!(app.editor.text(), "Possibly posted before reset");
-        let accepted = matches!(settled, TopicSendState::Accepted { .. });
-        show(&mut app, discussion.scope.clone(), op, settled);
-        assert!(app.exit_unconfirmed_topic_operations().is_empty());
-        assert_eq!(app.recovery_reminders().count(), 0);
-        assert_eq!(app.editor.text().is_empty(), accepted);
-        assert!(
-            app.pending.is_none(),
-            "history never reissues the operation"
-        );
-    }
-}
-
-fn settled_topic_history_survives_route_change(from_v2: bool, state: TopicSendState) {
-    use demi_protocol::topics::{
-        DirectorTopic, DirectorTopicHistoryParams, DirectorTopicsPage, DirectorTopicsParams,
-        TopicOrigin,
-    };
-
-    let mut app = populated();
-    let discussion = topic("same-project-discussion");
-    let select = |app: &mut App, v2| {
-        app.set_director_topics_available(v2);
-        if v2 {
-            app.open_project_desk();
-            app.open_project_overview(discussion.scope.lead_id.clone());
-            app.director_topics_loaded(
-                DirectorTopicsParams {
-                    director_id: discussion.scope.director_id.clone(),
-                },
-                Ok(DirectorTopicsPage {
-                    topics: vec![DirectorTopic {
-                        id: discussion.id.clone(),
-                        director_id: discussion.scope.director_id.clone(),
-                        title: discussion.title.clone(),
-                        origin: TopicOrigin::Project {
-                            lead_id: discussion.scope.lead_id.clone(),
-                        },
-                        linked_lead_id: None,
-                    }],
-                    session_guard: "fixture session guard".into(),
-                }),
-            );
-            app.desk.select(Some(RowId::Topic(discussion.id.clone())));
-            paint(app, 54, 28);
-            app.key(key(KeyCode::Enter));
-        } else {
-            select_topic(app, discussion.clone());
-        }
-        assert_eq!(app.topic_id(), Some(&discussion.id));
-        app.key(key(KeyCode::Char('i')));
-    };
-    select(&mut app, from_v2);
-    app.paste("This is the same saved discussion");
-    app.key(key(KeyCode::Enter));
-    let Some(Work::Send(send)) = app.pending.take() else {
-        panic!("missing discussion send")
-    };
-    let (route, _, op) = send.topic.as_ref().unwrap();
-    assert_eq!(
-        matches!(route, crate::app::TopicSendRoute::Director { .. }),
-        from_v2
-    );
-    let receipt = app.register_send(&send);
-    app.complete_receipt(Receipt::Sent {
-        key: receipt,
-        id: send.id.clone(),
-        result: Err(OperationError::Unconfirmed(
-            "reply lost before reconnect".into(),
-        )),
-    });
-    app.clear_active_topic();
-    app.sync_editor_agent();
-    select(&mut app, !from_v2);
-    app.key(key(KeyCode::Enter));
-    assert!(
-        app.pending.is_none(),
-        "switching history routes did not settle the send"
-    );
-
-    let show = |app: &mut App, operation_id| {
-        let page = Ok(TopicHistoryPage {
-            exchanges: vec![TopicExchange {
-                operation_id,
-                submitted_at: Timestamp(1),
-                text: send.text.clone(),
-                state: state.clone(),
-                opening: None,
-                reply: None,
-            }],
-            older_before: None,
-        });
-        if from_v2 {
-            app.desk_topic_history_loaded(
-                TopicHistoryParams {
-                    scope: discussion.scope.clone(),
-                    topic_id: discussion.id.clone(),
-                    before: None,
-                },
-                page,
-            );
-        } else {
-            app.director_topic_history_loaded(
-                DirectorTopicHistoryParams {
-                    director_id: discussion.scope.director_id.clone(),
-                    topic_id: discussion.id.clone(),
-                    before: None,
-                },
-                page,
-            );
-        }
-    };
-    show(&mut app, "another operation".into());
-    assert_eq!(
-        app.exit_unconfirmed_topic_operations(),
-        std::slice::from_ref(op)
-    );
-    assert_eq!(app.editor.text(), send.text);
-    show(&mut app, op.clone());
-    assert!(
-        app.exit_unconfirmed_topic_operations().is_empty(),
-        "exact operation still locked after route change"
-    );
-    assert_eq!(app.issue_origins().count(), 0);
-    assert_eq!(
-        app.editor.text().is_empty(),
-        matches!(state, TopicSendState::Accepted { .. })
-    );
-    assert!(app.pending.is_none(), "history does not send");
-}
-
-#[test]
-fn topic_receipt_crosses_legacy_send_to_v2_history() {
-    settled_topic_history_survives_route_change(
-        false,
-        TopicSendState::Accepted {
-            disposition: Disposition::Sent,
-        },
-    );
-}
-
-#[test]
-fn topic_receipt_crosses_v2_send_to_legacy_history() {
-    settled_topic_history_survives_route_change(true, TopicSendState::Refused);
-}
-
-#[test]
-fn reset_uncertain_topic_first_send_does_not_retry_and_keeps_exact_undo() {
-    use crate::app::TopicSendRoute;
-    use demi_protocol::topics::{
-        DirectorTopicHistoryParams, DirectorTopicsPage, DirectorTopicsParams, TopicOrigin,
-    };
-
-    let mut app = populated();
-    app.set_director_topics_available(true);
-    app.open_project_desk();
-    app.open_project_overview("lead-a".into());
-    app.new_project_topic();
-    app.paste("Keep this draft");
-    let id = app.topic_id().unwrap().clone();
-    app.key(key(KeyCode::Enter));
-    assert!(app.pending.is_none()); // no session proof, no send
-    app.director_topics_loaded(
-        DirectorTopicsParams {
-            director_id: "director".into(),
-        },
-        Ok(DirectorTopicsPage {
-            topics: vec![],
-            session_guard: "exact session guard".into(),
-        }),
-    );
-    app.key(key(KeyCode::Enter));
-    let Some(Work::Send(first)) = app.pending.take() else {
-        panic!("missing first send")
-    };
-    let Some((
-        TopicSendRoute::Director {
-            scope,
-            create: Some(start),
-        },
-        topic,
-        op,
-    )) = first.topic.as_ref()
-    else {
-        panic!("missing exact create route")
-    };
-    assert_eq!(
-        scope,
-        &TopicScope {
-            director_id: "director".into(),
-            lead_id: "lead-a".into()
-        }
-    );
-    assert_eq!(
-        start.origin,
-        TopicOrigin::Project {
-            lead_id: "lead-a".into()
-        }
-    );
-    assert_eq!(start.session_guard, "exact session guard");
-    assert_eq!(topic, &id);
-    let receipt = app.register_send(&first);
-    app.complete_receipt(Receipt::Sent {
-        key: receipt,
-        id: "director".into(),
-        result: Err(OperationError::Unconfirmed("connection lost".into())),
-    });
-    app.key(key(KeyCode::Enter));
-    assert!(app.pending.is_none());
-    assert_eq!(app.editor.text(), "Keep this draft");
-
-    // No visible reservation is not grounds for replay. A new start slot
-    // opens only on explicit n; the original remains a separate review row.
-    app.new_project_topic();
-    assert_ne!(app.topic_id(), Some(&id));
-    assert!(app.editor.text().is_empty());
-    app.key(key(KeyCode::Esc));
-    app.key(key(KeyCode::Esc));
-    app.key(key(KeyCode::Esc));
-    assert_eq!(app.desk.page(), Some(&Page::Overview("lead-a".into())));
-    assert!(paint(&mut app, 54, 28).contains("Unconfirmed discussion"));
-    app.desk.select(Some(RowId::Topic(id.clone())));
-    paint(&mut app, 54, 28);
-    app.key(key(KeyCode::Enter));
-    assert_eq!(app.topic_id(), Some(&id));
-    app.key(key(KeyCode::Char('i')));
-    assert_eq!(app.editor.text(), "Keep this draft");
-    assert!(
-        app.exit_topic_drafts()
-            .iter()
-            .any(|(_, label)| label.contains("Unconfirmed"))
-    );
-
-    use crate::app::message::{RecoveryOrigin, Severity};
-    let unrelated = RecoveryOrigin::Send("director".into());
-    app.recovery(
-        unrelated.clone(),
-        Severity::Error,
-        "Separate uncertainty",
-        "Unrelated send",
-    );
-    let params = DirectorTopicHistoryParams {
-        director_id: "director".into(),
-        topic_id: id,
-        before: None,
-    };
-    let page = |operation_id| TopicHistoryPage {
-        exchanges: vec![TopicExchange {
-            operation_id,
-            submitted_at: Timestamp(1),
-            text: "Keep this draft".into(),
-            state: TopicSendState::Accepted {
-                disposition: Disposition::Sent,
-            },
-            opening: None,
-            reply: None,
-        }],
-        older_before: None,
-    };
-    app.open_issues();
-    paint(&mut app, 54, 28);
-    app.key(key(KeyCode::Char('d')));
-    assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
-    rotate_topic_director(&mut app);
-    assert_eq!(
-        app.exit_unconfirmed_topic_operations(),
-        std::slice::from_ref(op)
-    );
-    assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
-    app.key(key(KeyCode::Char('u')));
-    assert!(app.recovery_reminders().any(|(origin, text)| {
-        *origin == RecoveryOrigin::TopicSend("director".into(), op.clone())
-            && text.starts_with("Check:")
-    }));
-    app.director_topic_history_loaded(params.clone(), Ok(page("different operation".into())));
-    assert_eq!(app.editor.text(), "Keep this draft");
-    assert_eq!(app.issue_origins().count(), 2);
-    paint(&mut app, 54, 28);
-    release_ack(&mut app, KeyCode::Char('d'));
-    app.key(key(KeyCode::Char('d')));
-    assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
-    app.director_topic_history_loaded(params, Ok(page(op.clone())));
-    assert!(app.editor.text().is_empty());
-    app.key(key(KeyCode::Char('u')));
-    assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
-    app.key(key(KeyCode::Esc));
-    assert!(app.pending.is_none()); // read-side reconciliation never resends
-    app.paste("New deliberate message");
-    app.key(key(KeyCode::Enter));
-    assert!(
-        matches!(app.pending.take(), Some(Work::Send(next)) if matches!(next.topic, Some((TopicSendRoute::Director { create: None, .. }, _, _))))
-    );
-}
-
-#[test]
-fn late_topic_creation_does_not_open_over_a_revisited_subject_form() {
-    let mut app = populated();
-    app.open_project_desk();
-    app.open_project_overview("lead-a".into());
-    app.new_project_topic();
-    app.paste("First subject");
-    app.key(key(KeyCode::Enter));
-    let Some(Work::DeskWrite(DeskWrite::Create(params))) = app.pending.take() else {
-        panic!("missing create");
-    };
-    app.key(key(KeyCode::Esc));
-    app.new_project_topic();
-    app.paste("Different subject");
-    app.complete(Completion::DeskWrite(
-        DeskWrite::Create(params.clone()),
-        Ok(DeskWriteResult::Created(ProjectTopic {
-            id: "original".into(),
-            title: params.title,
-            scope: params.scope,
-        })),
-    ));
-    assert!(app.desk_topic_entry_active());
-    assert!(app.topic_id().is_none());
-    assert!(paint(&mut app, 40, 22).contains("Different subject"));
 }
 
 #[test]
@@ -2203,8 +1322,6 @@ fn wheel_steps_short_overview_and_chooser_without_opening() {
         let mut app = populated();
         app.paste("Keep this draft");
         app.desk_open(page.clone(), None, false);
-        let first = topic("first");
-        app.desk_topics_loaded(first.scope.clone(), Ok(vec![first, topic("second")]));
         paint(&mut app, 54, 28);
         let hit = app
             .desk
@@ -2226,7 +1343,6 @@ fn wheel_steps_short_overview_and_chooser_without_opening() {
         assert_eq!(app.desk.scroll, 0, "all rows fit");
         assert!(app.desk.selection_visible);
         assert!(!app.has_explicit_project_scope());
-        assert!(app.topic_id().is_none());
         assert_eq!(app.selected, Some("director".into()));
         assert_eq!(app.editor.text(), "Keep this draft");
         assert!(app.pending.is_none());
@@ -2242,7 +1358,7 @@ fn wheel_steps_updates_but_only_pans_an_open_excerpt() {
     app.paste("Keep this draft");
     app.open_project_updates();
     let update = |lead: &str, id, turn| ProjectUpdate {
-        scope: TopicScope {
+        scope: ProjectScope {
             director_id: "director".into(),
             lead_id: lead.into(),
         },
@@ -2357,33 +1473,60 @@ fn regular_project_overview_help_leaves_handler_commands_in_space() {
             view.contains("Space p · Project") && view.contains(&format!("h  {label}")),
             "{view}"
         );
-        assert!(view.contains("n  Discuss with director"), "{view}");
         assert!(app.pending.is_none());
     }
 }
 
 #[test]
-fn discussion_command_names_the_actual_director_at_phone_width() {
-    let mut app = populated();
-    app.agents
-        .iter_mut()
-        .find(|row| row.id == "director".into())
-        .unwrap()
-        .name = "Workshop 西".into();
-    app.open_project_desk();
-    app.open_project_overview("lead-a".into());
-    app.key(key(KeyCode::Char(' ')));
-    app.key(key(KeyCode::Char('p')));
+fn project_n_is_unbound_without_reusing_the_desks_new_project_key() {
+    assert!(
+        crate::app::help::LeaderMenu::Project
+            .bindings()
+            .iter()
+            .all(|binding| binding.key != 'n'),
+    );
     for (width, height) in [(40, 22), (54, 28), (120, 24)] {
-        let view = paint(&mut app, width, height);
-        assert!(
-            view.contains("n  Discuss with Workshop 西"),
-            "{width}x{height}: {view}"
-        );
-        assert!(!view.contains("n  New discussion"), "{view}");
+        let mut app = populated();
+        app.set_lightweight_projects_available(true);
+        app.paste("Keep this General draft");
+        app.open_project_desk();
+        let lead = AgentId::from("lead-a");
+        app.desk.select(Some(RowId::Lead(lead.clone())));
+        for page in [Page::Projects, Page::Overview(lead.clone())] {
+            if matches!(page, Page::Overview(_)) {
+                app.open_project_overview(lead.clone());
+            }
+            paint(&mut app, width, height);
+            let pages = app.desk.pages.clone();
+            for ch in [' ', 'p'] {
+                app.key(key(KeyCode::Char(ch)));
+            }
+            let menu = paint(&mut app, width, height);
+            assert!(
+                menu.contains("Space p · Project") && menu.contains("Look at lead"),
+                "{menu}"
+            );
+            assert!(
+                !menu.contains("Discuss with") && !menu.contains("New discussion"),
+                "{menu}"
+            );
+
+            app.key(key(KeyCode::Char('n')));
+            let hint = paint(&mut app, width, height);
+            assert!(hint.contains("No command for p n"), "{hint}");
+            assert_eq!(app.desk.pages, pages);
+            assert_eq!(app.selected, Some("director".into()));
+            assert_eq!(app.editor.text(), "Keep this General draft");
+            assert!(app.pending.is_none());
+            app.key(key(KeyCode::Esc));
+            assert!(app.leader.is_none());
+            assert_eq!(app.desk.page(), Some(&page));
+        }
+        app.key(key(KeyCode::Esc));
+        app.key(key(KeyCode::Char('n')));
+        assert_eq!(app.desk.page(), Some(&Page::NewProject));
+        assert!(app.pending.is_none());
     }
-    assert_eq!(app.selected, Some("director".into()));
-    assert!(app.pending.is_none());
 }
 
 #[test]
@@ -2445,111 +1588,5 @@ fn raw_project_suffix_cannot_reverse_a_completed_overview_toggle() {
         app.pending.as_ref(),
         Some(Work::ProjectTransfer { command: TransferCommand::HandbackQuiet(p), .. })
             if p.lead_id == lead && p.expected_revision == 1
-    ));
-}
-
-#[test]
-fn overview_discussion_rename_fences_painted_id_and_title() {
-    use demi_protocol::topics::{
-        DirectorTopic, DirectorTopicsPage, DirectorTopicsParams, TopicOrigin,
-    };
-
-    let mut app = populated();
-    app.set_director_topics_available(true);
-    let root = AgentId::from("director");
-    let lead = AgentId::from("lead-a");
-    let id = TopicId::from("topic-one");
-    let load = |app: &mut App, title: &str| {
-        app.director_topics_loaded(
-            DirectorTopicsParams {
-                director_id: root.clone(),
-            },
-            Ok(DirectorTopicsPage {
-                topics: vec![
-                    DirectorTopic {
-                        id: id.clone(),
-                        director_id: root.clone(),
-                        title: title.into(),
-                        origin: TopicOrigin::Project {
-                            lead_id: lead.clone(),
-                        },
-                        linked_lead_id: None,
-                    },
-                    DirectorTopic {
-                        id: "legacy".into(),
-                        director_id: root.clone(),
-                        title: "Legacy".into(),
-                        origin: TopicOrigin::Director,
-                        linked_lead_id: Some(lead.clone()),
-                    },
-                ],
-                session_guard: "exact session guard".into(),
-            }),
-        );
-    };
-    let keys = |app: &mut App, text: &str| {
-        for ch in text.chars() {
-            app.key(key(KeyCode::Char(ch)));
-        }
-    };
-    app.open_project_desk();
-    app.open_project_overview(lead.clone());
-    load(&mut app, "Original title");
-    for row in [RowId::Topic("legacy".into()), RowId::Chat(lead.clone())] {
-        app.desk.select(Some(row));
-        paint(&mut app, 40, 22);
-        keys(&mut app, " p");
-        let menu = paint(&mut app, 40, 22);
-        assert!(!menu.contains("Rename"), "{menu}");
-        app.key(key(KeyCode::Esc));
-    }
-
-    app.desk.select(Some(RowId::Topic(id.clone())));
-    paint(&mut app, 40, 22);
-    keys(&mut app, "r");
-    assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
-    keys(&mut app, " p");
-    let menu = paint(&mut app, 40, 22);
-    assert!(menu.contains("r  Rename discussion"), "{menu}");
-
-    load(&mut app, "Changed elsewhere");
-    paint(&mut app, 40, 22);
-    keys(&mut app, "r");
-    assert!(app.leader.is_none());
-    assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
-    assert!(app.pending.is_none());
-
-    keys(&mut app, " pr");
-    assert_eq!(
-        app.desk.page(),
-        Some(&Page::RenameTopic(id.clone(), "Changed elsewhere".into()))
-    );
-    load(&mut app, "Changed again");
-    app.key(key(KeyCode::Enter));
-    assert!(app.pending.is_none());
-
-    // The project-origin topic keeps its actual rename route even when its
-    // lead also has a creation receipt and a separate project name fence.
-    app.key(key(KeyCode::Esc));
-    app.agents
-        .iter_mut()
-        .find(|row| row.id == lead)
-        .unwrap()
-        .lightweight_name_revision = Some(2);
-    app.desk.select(Some(RowId::Topic(id.clone())));
-    paint(&mut app, 54, 28);
-    keys(&mut app, " pr");
-    assert_eq!(
-        app.desk.page(),
-        Some(&Page::RenameTopic(id.clone(), "Changed again".into()))
-    );
-    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-    app.paste("Renamed discussion");
-    app.key(key(KeyCode::Enter));
-    assert!(matches!(
-        app.pending.as_ref(),
-        Some(Work::DeskWrite(DeskWrite::RenameTopic(params)))
-            if params.director_id == root && params.topic_id == id
-                && params.expected_title == "Changed again" && params.title == "Renamed discussion"
     ));
 }

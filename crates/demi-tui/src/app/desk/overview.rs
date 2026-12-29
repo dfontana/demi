@@ -54,7 +54,6 @@ impl App {
                 "Read only · this TUI",
             ));
         }
-        rows.extend(self.desk_topic_rows(lead));
         rows
     }
 
@@ -189,9 +188,6 @@ impl App {
                     surface::literal(&path, theme::OWNER),
                 ]),
             );
-        }
-        if let Some(status) = self.overview_discussion_status(lead) {
-            self.desk_line(frame, take_rows(area, 1), status, "", false, None);
         }
     }
 }

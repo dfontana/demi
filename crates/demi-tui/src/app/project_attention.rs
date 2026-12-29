@@ -27,7 +27,6 @@ impl App {
             && !self.terminal_blurred
             && self.link.state == Link::Up
             && self.chat_transcript_selected()
-            && self.topic_id().is_none()
             && matches!(self.transcript.hydration, Hydration::Ready(_))
             && self.input_owner() == InputOwner::Pane
             && self.popup.pending_picker.is_none()

@@ -1,17 +1,12 @@
 {
   "title": "General · empty message",
   "caption": "Enter on an empty or whitespace-only chat composer reports Message is empty; no prompt is sent.",
-  "note": "Different composers own their keys. An empty New project prompt does nothing; a writable discussion refuses an empty or oversized message and keeps its draft. Enter on a selected Overview row opens that row, not a composer submission. Separately, empty assistant Markdown has no heading, spacer, fold/copy target or selectable item in Quiet or All. A streaming reply appears once it has renderable content.",
+  "note": "Different composers own their keys. An empty New project prompt does nothing; an empty or oversized chat message is refused and keeps its draft. Enter on a selected Overview row opens that row, not a composer submission. Separately, empty assistant Markdown has no heading, spacer, fold/copy target or selectable item in Quiet or All. A streaming reply appears once it has renderable content.",
   "actions": [
     [
       "Example",
       "Blank New project draft",
       "blankproject"
-    ],
-    [
-      "Example",
-      "Writable project discussion",
-      "newtopic"
     ],
     [
       "Esc",
