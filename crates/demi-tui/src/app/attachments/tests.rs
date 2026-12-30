@@ -199,6 +199,45 @@ fn project_setup(handler: ProjectHandler) -> (App, mpsc::Sender<Feed>) {
 }
 
 #[test]
+fn only_confirmed_attachment_send_catches_up_the_exact_project() {
+    for disposition in [
+        Disposition::Sent,
+        Disposition::Queued,
+        Disposition::Relaunched,
+    ] {
+        let (mut app, _feed) = project_setup(ProjectHandler::Owner);
+        app.agents[0].last_settled_turn = Some(demi_protocol::agent::SettledTurnSummary {
+            turn: 2,
+            status: demi_protocol::delivery::TurnStatus::Done,
+            report_outcome: Some(demi_protocol::agent::ReportOutcome::Complete),
+        });
+        attach(&mut app);
+        press(&mut app, KeyCode::Enter);
+        let send = take_send(&mut app);
+        let key = app.register_send(&send);
+        receipt(&mut app, &send, key, Ok(disposition));
+        let confirmed = disposition == Disposition::Sent;
+        app.desk_read_done(
+            crate::app::DeskRead::Updates(demi_protocol::project::ProjectUpdatesParams {
+                director_id: "director".into(),
+            }),
+            Ok(crate::app::DeskReadResult::Updates(vec![
+                serde_json::from_value(json!({
+                    "scope": {"directorId":"director","leadId":send.id},
+                    "turn":2, "latest":"files", "settledAt":1
+                }))
+                .unwrap(),
+            ])),
+        );
+        assert_eq!(
+            matches!(app.take_send_catch_up(), Some(Work::CatchUp(_))),
+            confirmed
+        );
+        assert_eq!(app.current_attachment_refs().is_empty(), confirmed);
+    }
+}
+
+#[test]
 fn authority_drift_invalidates_import_and_send_even_after_repaint() {
     let (mut app, _feed) = project_setup(ProjectHandler::Owner);
     let original = attach(&mut app);

@@ -1,6 +1,10 @@
 //! The daemon indexes finished reports after each project's checkpoint.
-//! Only a painted exact excerpt arms an acknowledgment.
-use std::collections::{BTreeSet, HashMap};
+//! Only a painted exact excerpt arms a manual acknowledgment. Ordinary chat
+//! Send carries its own pre-send cutoff (see `catch_up`).
+mod catch_up;
+
+pub(in crate::app) use catch_up::SendCatchUp;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -27,6 +31,8 @@ type ExcerptKey = (AgentId, AgentId, DeliveryId);
 pub(super) struct Updates {
     cached: HashMap<AgentId, Result<Vec<ProjectUpdate>, String>>,
     due: BTreeSet<AgentId>,
+    checking: Vec<SendCatchUp>,
+    ready: VecDeque<SendCatchUp>,
     excerpt_due: BTreeSet<ExcerptKey>,
     excerpts: HashMap<ExcerptKey, Result<ExcerptContent, String>>,
     rendered_excerpt: Option<ExcerptLayout>,
@@ -208,6 +214,9 @@ impl App {
         root: AgentId,
         result: Result<Vec<ProjectUpdate>, String>,
     ) {
+        self.desk
+            .update
+            .resolve_catch_ups(&root, result.as_deref().ok());
         if self.link.state != Link::Up {
             return;
         }

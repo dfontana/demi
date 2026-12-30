@@ -42,7 +42,7 @@ pub(super) struct DirectWork {
     pub(super) live_supported: bool,
     last_painted_width: u16,
     sequence: u64,
-    epoch: u64,
+    pub(super) epoch: u64,
     due: Option<ReadAuthority>,
     answer_baseline: Option<AnswerBaseline>,
     send_baseline: Option<(AgentId, ProjectAuthority, u64, bool)>,

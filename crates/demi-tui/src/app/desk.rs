@@ -48,6 +48,7 @@ use demi_protocol::authority::ProjectHandler;
 
 pub(super) use super::drafts::DraftScope;
 pub(super) use project_start::project_draft_slash;
+pub(super) use updates::SendCatchUp;
 use work_status::{BranchWork, DeskWork, WorkSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

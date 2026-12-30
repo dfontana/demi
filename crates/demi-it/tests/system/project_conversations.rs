@@ -8,6 +8,7 @@ use crate::{common, pty};
 use common::{BIN, Client, PiGate, WAIT, World, ensure_director, pi_text_exchange, wait};
 use pty::{ESC, TuiPty};
 
+mod catch_up;
 mod handoffs;
 mod historical_topics;
 mod lightweight;

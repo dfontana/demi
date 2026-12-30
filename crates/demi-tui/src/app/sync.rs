@@ -1383,6 +1383,8 @@ impl App {
             Some(Work::Action(action))
         } else if !self.command_worker_open() {
             None
+        } else if let Some(work) = self.take_send_catch_up() {
+            Some(work)
         } else if let Some(dialog) = self.director_create.as_mut()
             && std::mem::take(&mut dialog.repo_due)
             && let Some(generation) = dialog.repo_request
@@ -1608,6 +1610,10 @@ impl App {
                         Work::Remove { id, choice } => self.removed(
                             &id,
                             choice,
+                            Err(OperationError::NotAttempted(reason.into())),
+                        ),
+                        Work::CatchUp(params) => self.catch_up_done(
+                            params,
                             Err(OperationError::NotAttempted(reason.into())),
                         ),
                         Work::DeskRead(request) => self.desk_read_done(request, Err(reason.into())),
@@ -2234,6 +2240,7 @@ impl App {
                 self.board.complete(generation, request, result);
                 self.dirty = true;
             }
+            Completion::CaughtUp(params, result) => self.catch_up_done(params, result),
             Completion::DeskRead(request, result) => self.desk_read_done(request, result),
             Completion::DeskWrite(request, result) => self.desk_write_done(request, result),
             Completion::ChatState { request, result } => self.chat_state_loaded(request, result),
@@ -2511,8 +2518,15 @@ impl App {
                         } else {
                             self.clear_sent_draft(&id, wait.submission.revision);
                         }
-                        if disposition == Disposition::Queued {
-                            self.notice(Severity::Info, format!("Message queued for {name}"));
+                        match disposition {
+                            // Capacity/compaction storage alone is not a prompt
+                            // receipt. An accepted busy steer returns Sent.
+                            Disposition::Queued => {
+                                self.notice(Severity::Info, format!("Message queued for {name}"))
+                            }
+                            Disposition::Sent | Disposition::Relaunched => {
+                                self.confirm_send_catch_up(wait.submission)
+                            }
                         }
                     }
                     Err(OperationError::NotAttempted(error)) => {

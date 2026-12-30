@@ -1560,6 +1560,7 @@ impl App {
         };
         let mut submission = Submission::new(id, self.editor.text(), mode, self.editor_revision);
         submission.command_scope = Some(scope);
+        submission.catch_up = self.send_catch_up(&submission.id);
         if submission.text.trim().is_empty() && self.current_attachment_refs().is_empty() {
             self.notice(Severity::Warning, "Message is empty");
         } else if self.mutation_pending()

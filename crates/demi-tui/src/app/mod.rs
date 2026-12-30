@@ -43,6 +43,7 @@ mod text;
 mod tree;
 mod tree_ops;
 
+use desk::SendCatchUp;
 pub(crate) use direct::{ReadAuthority, TransferCommand};
 pub use host::{
     ActionJob, ActionOutput, AlertFeed, BoardRead, BoardReadResult, DeskRead, DeskReadResult,
@@ -553,6 +554,7 @@ pub(crate) struct Submission {
     command_scope: Option<drafts::DraftScope>,
     command_send_block: Option<&'static str>,
     held_review: Option<outbox::HeldWitness>,
+    catch_up: Option<Box<SendCatchUp>>,
     catalogued_prompt: bool,
     attachments: Option<Box<attachments::AttachmentSubmission>>,
 }
@@ -569,6 +571,7 @@ impl Submission {
             command_scope: None,
             command_send_block: None,
             held_review: None,
+            catch_up: None,
             catalogued_prompt: false,
             attachments: None,
         }

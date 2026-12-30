@@ -25,8 +25,8 @@ use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::project::{
-    HandoffReplyParams, HandoffTarget, ProjectCreateParams, ProjectCreateStatusParams,
-    ProjectCreated, ProjectRecoverHeldParams,
+    AckUpdatesParams, HandoffReplyParams, HandoffTarget, ProjectCreateParams,
+    ProjectCreateStatusParams, ProjectCreated, ProjectRecoverHeldParams,
 };
 
 use crate::app::UnpublishPlan;
@@ -76,6 +76,7 @@ pub(crate) enum Work {
     },
     DeskRead(DeskRead),
     DeskWrite(DeskWrite),
+    CatchUp(AckUpdatesParams),
     ChatState(ChatStateRequest),
     SetChatBlockSeen(SetChatBlockSeenParams),
     SetChatPresentation(SetChatPresentationParams),
@@ -179,6 +180,7 @@ pub(crate) enum Completion {
     },
     DeskRead(DeskRead, Result<DeskReadResult, String>),
     DeskWrite(DeskWrite, OperationResult<DeskWriteResult>),
+    CaughtUp(AckUpdatesParams, OperationResult<DeskWriteResult>),
     ChatState {
         request: ChatStateRequest,
         result: Result<ChatState, String>,
@@ -394,6 +396,12 @@ impl Worker {
                     Work::DeskRead(request) => {
                         let result = host.desk_read(request.clone());
                         Completion::DeskRead(request, result)
+                    }
+                    Work::CatchUp(params) => {
+                        let result = run_operation(&mut failed, || {
+                            host.desk_write(DeskWrite::Acknowledge(params.clone()))
+                        });
+                        Completion::CaughtUp(params, result)
                     }
                     Work::DeskWrite(request) => {
                         let result =

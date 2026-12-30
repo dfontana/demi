@@ -14,7 +14,7 @@ not personal preferences inferred from the code.
 | Question | What to look for | Why it matters |
 | --- | --- | --- |
 | Who will receive my input? | Check the recipient and handler before typing, after navigating, and on return. A draft belongs to its conversation. | Reading a different project must not redirect a message. |
-| What needs my attention? | Keep progress in Updates, decisions in Inbox, and local diagnostics in Issues. Opening an excerpt leaves progress pending until acknowledgment. | The owner can inspect a situation without changing it. |
+| What needs my attention? | Keep progress in Updates, decisions in Inbox, and local diagnostics in Issues. Opening an excerpt alone leaves progress pending. | The owner can inspect a situation without changing it. |
 | What will this key do? | Match the visible hint to the working key. Routine navigation should be immediate. For a consequential action, show the target, effect and way back before commitment. | A fast keyboard path should still make its consequences clear. |
 | What survives a narrow screen? | Keep the target, current state and next action legible. Let the owner reach long details without losing context. | A clipped name or hidden action can change which project the owner believes they are controlling. |
 | Is there a reply to read or open? | In Quiet and All, show an assistant heading only with a visible body or an intentional fold. Keep actionable links separate. | A blank streaming chunk should not move the transcript or create a keyboard or mouse target. |
@@ -262,6 +262,20 @@ Keep screen-specific feedback scoped to that screen.
 > **How to check it** In a workspace-free chat, finish `@~/code/repo/` with
 > Enter, then try Tab and type a nested filename. Check the exact reference
 > and caret, including a path with spaces. Neither completion sends.
+
+> **Prefer** treating a confirmed message or steer to a project lead as
+> catching up on that project’s earlier reports.
+>
+> **Where this applies** The lead’s chat, not General, worker chats or Inbox.
+> Browsing or drafting alone should leave Updates untouched.
+>
+> **Why** Updates help the owner catch up. Once they’re steering that project,
+> manually clearing old reports is extra work. General has many threads;
+> sending there says nothing about which projects the owner has read.
+>
+> **How to check it** With two reports pending, steer one lead. Check that
+> the other project and any report arriving during the send remain in Updates,
+> and the owner stays in the chat they chose.
 
 ### For agents maintaining this guide
 
