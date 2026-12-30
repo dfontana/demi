@@ -240,8 +240,8 @@ impl App {
             InputOwner::Remove => {
                 self.route_remove_dialog(key);
             }
-            InputOwner::ChatPicker => {
-                self.route_chat_picker_key(key);
+            InputOwner::ChatDetail => {
+                self.route_chat_detail_key(key);
             }
             InputOwner::Picker => self.picker_key(key),
             InputOwner::Help => self.help_key(key),
@@ -901,11 +901,12 @@ impl App {
 
     pub(super) fn open_director_create(&mut self) {
         if self.mutation_pending() {
-            self.notice(
-                Severity::Warning,
-                "Another action is in progress; try again",
-            );
+            self.director_refusal("Another action is in progress; try again");
             return;
+        }
+        if self.directors_open() {
+            // Cancel in the form returns to the view that launched Directors.
+            self.desk_back();
         }
         self.director_create = Some(DirectorCreateDialog::default());
         self.dismiss_pickers();
@@ -1133,7 +1134,7 @@ impl App {
     fn leader_action(&mut self, action: LeaderAction) -> Option<HostAction> {
         use LeaderAction as A;
         match action {
-            A::Directors => self.open_director_picker(),
+            A::Directors => self.open_directors(),
             A::Inbox => {
                 if self.focus != Focus::Inbox {
                     self.open_inbox();

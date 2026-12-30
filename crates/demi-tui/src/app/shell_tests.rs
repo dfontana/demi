@@ -682,9 +682,9 @@ fn responsive_shell_snapshot() {
     snapshot("director working", &mut app, 54, 28);
     assert_eq!(app.hit_rects.transcript_inner.height, 21);
     app.open_identity_usage();
-    assert!(app.input_owner() == InputOwner::ChatPicker);
+    assert!(app.input_owner() == InputOwner::ChatDetail);
     snapshot("usage details", &mut app, 54, 28);
-    app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.route_chat_detail_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.selected = Some("west".into());
     app.sync_editor_agent();
     app.transcript.agent = app.selected.clone();
@@ -742,7 +742,7 @@ fn details_are_view_only_pinned_to_recipient_and_resize_invalidates_clicks() {
     app.selected = Some("west".into());
     let changed = screen(&mut app, 40, 22);
     assert!(changed.contains("Recipient changed") && !changed.contains("$3.4217"));
-    app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.route_chat_detail_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Transcript);
     assert_eq!(app.editor.text(), draft);
 }
@@ -768,7 +768,7 @@ fn exact_project_workspace_is_not_a_recipient_change() {
         "director cost only appears in chrome"
     );
     assert_eq!(app.selected, Some("root".into()));
-    app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.route_chat_detail_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Input);
     assert_eq!(app.editor.text(), draft);
 }

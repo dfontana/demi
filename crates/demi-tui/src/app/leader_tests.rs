@@ -69,7 +69,7 @@ fn first_director_can_be_created_from_an_empty_switcher() {
     let mut app = App::default();
     type_keys(&mut app, " g");
     assert!(
-        app.chat_header.is_open(),
+        app.directors_open(),
         "Space g is available before any chat exists"
     );
     type_keys(&mut app, "n");

@@ -1,7 +1,7 @@
 //! The header navigates real agent chats. It never creates a lane or changes
 //! the recipient independently of the existing selected-agent state.
 
-use super::{App, Focus, board::safe_inline, centered_rect, mouse::wheel_delta, scroll_into_view};
+use super::{App, Focus, board::safe_inline};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
 use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus};
 use demi_protocol::ids::AgentId;
@@ -9,7 +9,6 @@ use demi_render::{theme, wrap};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
 use std::path::{Component, Path};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -192,53 +191,11 @@ pub(super) struct ChatHeader {
     workspace: Rect,
     painted_recipient: Option<AgentId>,
     painted_root: Option<AgentId>,
-    picker: Option<Picker>,
     pub(super) tags: AgentTags,
     pub(super) detail: Option<ChatDetail>,
 }
 
-struct Picker {
-    origin: Option<AgentId>,
-    // Snapshot by ID so arrivals cannot move the choice under the cursor.
-    entries: Vec<AgentId>,
-    index: usize,
-    scroll: usize,
-    area: Rect,
-    rows: Rect,
-}
-
-impl Picker {
-    // Like slash completion, each wheel report moves one choice, even when
-    // the list fits. Pan by the same step when there is more content to show.
-    fn wheel_step(&mut self, delta: isize) {
-        if self.rows.is_empty() {
-            return;
-        }
-        let step = delta.signum();
-        let previous = self.index;
-        self.step(step);
-        if self.index != previous {
-            let max_scroll = self
-                .entries
-                .len()
-                .saturating_sub(usize::from(self.rows.height));
-            self.scroll = self.scroll.saturating_add_signed(step).min(max_scroll);
-        }
-    }
-
-    fn step(&mut self, offset: isize) {
-        self.index = self
-            .index
-            .saturating_add_signed(offset)
-            .min(self.entries.len().saturating_sub(1));
-    }
-}
-
 impl ChatHeader {
-    pub(super) fn is_open(&self) -> bool {
-        self.picker.is_some() || self.detail.is_some()
-    }
-
     pub(super) fn height(&self) -> Option<u16> {
         self.layout.map(|area| area.height)
     }
@@ -265,14 +222,8 @@ impl ChatHeader {
             && !self.badges[Badge::Handler as usize].is_empty()
     }
 
-    pub(super) fn clear_picker_hits(&mut self) {
-        if let Some(detail) = &mut self.detail {
-            detail.clear_hits();
-        }
-        if let Some(picker) = &mut self.picker {
-            picker.area = Rect::default();
-            picker.rows = Rect::default();
-        }
+    pub(super) fn directors_hit(&self, at: Position) -> bool {
+        self.buttons[Control::Root.index()].contains(at)
     }
 }
 
@@ -314,12 +265,12 @@ impl App {
     }
 
     pub(super) fn chat_header_key(&mut self, key: KeyEvent) {
-        if !key.modifiers.is_empty() {
+        if !key.modifiers.is_empty() || key.kind != crossterm::event::KeyEventKind::Press {
             return;
         }
         match key.code {
             KeyCode::Enter => match self.focus {
-                Focus::Directors => self.open_director_picker(),
+                Focus::Directors => self.open_directors(),
                 Focus::Projects => self.open_project_desk(),
                 _ => {}
             },
@@ -329,134 +280,7 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn open_director_picker(&mut self) {
-        if self.panels.active()
-            || self.leader.is_some()
-            || self.popup.pending_picker.is_some()
-            || self.popup.deferred_slash.is_some()
-        {
-            return;
-        }
-        let root = self.chat_root();
-        let entries: Vec<_> = self
-            .director_roots()
-            .into_iter()
-            .map(|row| row.id.clone())
-            .collect();
-        let index = entries
-            .iter()
-            .position(|id| Some(id) == root.as_ref())
-            .unwrap_or(0);
-        self.transcript_drag = None;
-        self.chat_header.picker = Some(Picker {
-            origin: self.selected.clone(),
-            entries,
-            index,
-            scroll: 0,
-            area: Rect::default(),
-            rows: Rect::default(),
-        });
-        self.dirty = true;
-    }
-
-    fn picker_agent(&self, id: &AgentId) -> Option<&AgentRow> {
-        self.agents
-            .iter()
-            .find(|row| &row.id == id)
-            .filter(|_| self.director_root_for(id).as_ref() == Some(id))
-    }
-
-    fn leave_chat_picker(&mut self, picker: &Picker) {
-        // A push could have removed or replaced the old recipient while the
-        // picker owned the keys. Don't drop straight into a different draft.
-        if self.focus == Focus::Input && self.selected != picker.origin {
-            self.focus = Focus::Transcript;
-        }
-        self.dirty = true;
-    }
-
-    pub(super) fn cancel_chat_picker(&mut self) {
-        if let Some(picker) = self.chat_header.picker.take() {
-            self.leave_chat_picker(&picker);
-        }
-    }
-
-    fn choose_chat(&mut self) {
-        let Some(picker) = self.chat_header.picker.take() else {
-            return;
-        };
-        let Some(id) = picker.entries.get(picker.index) else {
-            return;
-        };
-        if self.picker_agent(id).is_none() {
-            self.leave_chat_picker(&picker);
-            self.notice(
-                super::message::Severity::Warning,
-                "Director is no longer available",
-            );
-        } else {
-            // Choosing a director opens General, even when the Desk is open
-            // over that same director's chat.
-            self.dismiss_project_desk();
-            self.selected = Some(id.clone());
-            self.focus = Focus::Transcript;
-            self.project_layout_only();
-            self.sync_editor_agent();
-        }
-        self.dirty = true;
-    }
-
-    pub(super) fn route_chat_picker_key(&mut self, key: KeyEvent) -> bool {
-        if self.route_chat_detail_key(key) {
-            return true;
-        }
-        let Some(picker) = &mut self.chat_header.picker else {
-            return false;
-        };
-        if key.modifiers.is_empty() {
-            match key.code {
-                KeyCode::Char('n') if key.kind == crossterm::event::KeyEventKind::Press => {
-                    self.cancel_chat_picker();
-                    self.open_director_create();
-                }
-                KeyCode::Esc => self.cancel_chat_picker(),
-                KeyCode::Up | KeyCode::Char('k') => picker.step(-1),
-                KeyCode::Down | KeyCode::Char('j') => picker.step(1),
-                KeyCode::Enter => self.choose_chat(),
-                _ => {}
-            }
-        }
-        self.dirty = true;
-        true
-    }
-
     pub(super) fn chat_header_mouse(&mut self, kind: MouseEventKind, at: Position) -> bool {
-        if self.chat_detail_mouse(kind, at) {
-            return true;
-        }
-        if let Some(picker) = &mut self.chat_header.picker {
-            match kind {
-                MouseEventKind::Down(MouseButton::Left) if picker.rows.contains(at) => {
-                    let index = picker.scroll + usize::from(at.y - picker.rows.y);
-                    if picker.entries.get(index).is_some() {
-                        picker.index = index;
-                        self.choose_chat();
-                    }
-                }
-                MouseEventKind::Down(MouseButton::Left)
-                    if !picker.area.is_empty() && !picker.area.contains(at) =>
-                {
-                    self.cancel_chat_picker();
-                }
-                _ => {
-                    if let Some(delta) = wheel_delta(kind).filter(|_| picker.area.contains(at)) {
-                        picker.wheel_step(delta);
-                        self.dirty = true;
-                    }
-                }
-            }
-            return true;
-        }
         if kind != MouseEventKind::Down(MouseButton::Left)
             || matches!(self.focus, Focus::Inbox | Focus::Board | Focus::Artifacts)
             || self.chat_header.painted_recipient != self.selected
@@ -483,8 +307,8 @@ impl App {
             }
         } else if self.chat_header.identity.contains(at) || self.chat_header.usage.contains(at) {
             self.open_identity_usage();
-        } else if self.chat_header.buttons[Control::Root.index()].contains(at) {
-            self.open_director_picker();
+        } else if self.chat_header.directors_hit(at) {
+            self.open_directors();
         } else if self.chat_header.buttons[Control::Project.index()].contains(at) {
             self.open_project_desk();
         } else {
@@ -664,10 +488,18 @@ impl App {
     ) {
         let gap = header_badge_gap(badge, &label);
         let len = label.width();
-        if let Some(badge) = badge {
-            self.chat_header.badges[badge as usize] =
-                Rect::new(start + (*x + gap) as u16, y, len as u16, 1);
-        }
+        let style = match badge {
+            // On Directors these counts describe the current context, not
+            // the highlighted root. They are not chat navigation buttons.
+            Some(Badge::Inbox) if self.directors_open() => theme::ATTENTION_BOLD,
+            Some(Badge::Updates) if self.directors_open() => theme::ACCENT.bold(),
+            Some(badge) => {
+                self.chat_header.badges[badge as usize] =
+                    Rect::new(start + (*x + gap) as u16, y, len as u16, 1);
+                style
+            }
+            None => style,
+        };
         spans.extend([Span::raw(" ".repeat(gap)), Span::styled(label, style)]);
         *x += len + gap;
     }
@@ -860,84 +692,5 @@ impl App {
             self.append_header_badge(&mut pills, area.x, area.y, &mut x, badge);
         }
         (wrap::truncate(Line::from(pills), width), overflow)
-    }
-
-    pub(super) fn draw_chat_picker(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let Some(picker) = &mut self.chat_header.picker else {
-            return;
-        };
-        let area = if area.width < 92 || area.height < 6 {
-            area
-        } else {
-            centered_rect(88, 80, area)
-        };
-        let block = Block::bordered().border_style(theme::ACCENT);
-        let inner = block.inner(area);
-        picker.area = area;
-        picker.rows = inner;
-        let height = usize::from(inner.height);
-        picker.scroll = picker
-            .scroll
-            .min(picker.entries.len().saturating_sub(height));
-        if height > 0 {
-            scroll_into_view(&mut picker.scroll, picker.index, height);
-        }
-        let picker = self.chat_header.picker.as_ref().expect("picker open");
-        let mut lines: Vec<_> = picker
-            .entries
-            .iter()
-            .enumerate()
-            .skip(picker.scroll)
-            .take(height)
-            .map(|(index, id)| {
-                let selected = index == picker.index;
-                let marker = if selected { "› " } else { "  " };
-                let selection_style = if selected {
-                    theme::SELECTED
-                } else {
-                    Style::default()
-                };
-                let line = if let Some(agent) = self.picker_agent(id) {
-                    let live = matches!(agent.lifecycle, Lifecycle::Running | Lifecycle::Starting);
-                    let status = if live {
-                        super::tree::status_label(agent).to_owned()
-                    } else {
-                        safe_inline(&super::tree::lifecycle_name(&agent.lifecycle))
-                    };
-                    let questions = self
-                        .inbox
-                        .requests
-                        .iter()
-                        .filter(|r| &r.agent_id == id)
-                        .count();
-                    let badge = if questions > 0 {
-                        format!(" ?{questions}")
-                    } else {
-                        String::new()
-                    };
-                    let room =
-                        usize::from(inner.width).saturating_sub(marker.width() + badge.width());
-                    let display_name = safe_inline(&agent.name);
-                    let status = if status.width() + 3 + display_name.width().min(16) <= room {
-                        format!(" · {status}")
-                    } else {
-                        String::new()
-                    };
-                    let name = self.agent_label(id, room.saturating_sub(status.width()));
-                    Line::styled(format!("{marker}{name}{status}{badge}"), selection_style)
-                } else {
-                    Line::styled(format!("{marker}Unavailable"), selection_style)
-                };
-                wrap::truncate(line, usize::from(inner.width))
-            })
-            .collect();
-        if lines.is_empty() {
-            lines.push(Line::styled("No directors yet · n new", theme::MUTED));
-        }
-        frame.render_widget(Clear, area);
-        frame.render_widget(
-            Paragraph::new(lines).block(block.title(" Directors · n new · Esc back ")),
-            area,
-        );
     }
 }

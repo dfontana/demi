@@ -2593,7 +2593,7 @@ fn compact_help_scrolls_with_terminal_wheel_and_returns_to_the_draft() {
 }
 
 #[test]
-fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
+fn compact_directors_page_and_desk_wheel_keep_the_chat_until_explicit_selection() {
     let (world, peer, mut terminal) = adversarial_world("mobile-wheel", 15, 36);
     terminal.key(b"idraft-under-chooser\x1b[27u");
     wait_shown(&mut terminal, "draft-under-chooser");
@@ -2608,28 +2608,31 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
 
     let wheel = |code, y| format!("\x1b[<{code};10;{y}M");
     terminal.send(b" g");
-    wait_shown(&mut terminal, "Directors · n new");
-    let rows = terminal.screen_rows();
-    let title_y = rows
-        .iter()
-        .position(|line| line.contains("Directors · n new"))
-        .unwrap();
-    let first = &rows[title_y + 1];
-    assert!(first.contains("› w1 "), "{}", terminal.screen());
-    // A wheel over the chat header belongs to neither chooser nor Desk.
-    terminal.key(wheel(65, 1).as_bytes());
-    assert_eq!(&terminal.screen_rows()[title_y + 1], first);
-    terminal.send(wheel(65, title_y + 2).as_bytes());
-    terminal.wait_for("one director step and matching viewport pan", WAIT, |t| {
-        t.screen_rows()[title_y + 1].contains("› zroot-00 ") && addressed(t, "w1")
+    terminal.wait_for("compact Directors page opens", WAIT, |t| {
+        directors_page_visible(t) && desk_selected(t, "w1")
     });
-    terminal.send(wheel(64, title_y + 2).as_bytes());
-    terminal.wait_for("previous director highlighted at the top", WAIT, |t| {
-        &t.screen_rows()[title_y + 1] == first && addressed(t, "w1")
+    let rows = terminal.screen_rows();
+    let first = rows
+        .iter()
+        .position(|row| row.starts_with("› w1 "))
+        .unwrap();
+    terminal.key(wheel(65, 1).as_bytes());
+    assert_eq!(
+        terminal.screen_rows()[first],
+        rows[first],
+        "header wheel is inert"
+    );
+    terminal.send(wheel(65, first + 1).as_bytes());
+    terminal.wait_for("one step pans the overflowing list", WAIT, |t| {
+        t.screen_rows()[first].starts_with("› zroot-00 ")
+    });
+    terminal.send(wheel(64, first + 1).as_bytes());
+    terminal.wait_for("reverse wheel restores the first director", WAIT, |t| {
+        t.screen_rows()[first] == rows[first]
     });
     terminal.send(pty::ESC);
     terminal.wait_for("Esc keeps original director draft", WAIT, |t| {
-        !t.shown("Directors · n new") && addressed(t, "w1") && t.shown("draft-under-chooser")
+        !directors_page_visible(t) && addressed(t, "w1") && t.shown("draft-under-chooser")
     });
 
     terminal.send(b" w");
@@ -3844,11 +3847,19 @@ fn take_project_from_chat(world: &World, tui: &mut TuiPty, lead: &str) {
     assert_eq!(state["authority"]["handler"], "owner");
 }
 
+fn directors_page_visible(tui: &TuiPty) -> bool {
+    tui.shown("n New director") && !tui.screen_rows().iter().any(|row| row.starts_with("To "))
+}
+
 fn pick_director(tui: &mut TuiPty, step: &[u8], name: &str) {
     tui.key(b" g");
-    wait_shown(tui, "Directors · n new");
-    tui.key(step);
-    wait_shown(tui, &format!("› {name}"));
+    tui.wait_for("Directors page opens", WAIT, directors_page_visible);
+    if !step.is_empty() {
+        tui.key(step);
+    }
+    tui.wait_for(&format!("{name} selected on Directors page"), WAIT, |t| {
+        directors_page_visible(t) && desk_selected(t, name)
+    });
     tui.key(b"\r");
 }
 
@@ -4079,11 +4090,25 @@ fn tui_director_chooser_opens_existing_general_and_keeps_descendant_drafts() {
         WAIT,
         descendant_restored,
     );
-    tui.key(b" g");
-    wait_shown(&mut tui, "› director ·");
+    // Tap the named director control in the descendant's header.
+    let before = tui.output().len();
+    assert!(tui.screen_rows()[0].starts_with(" director ▾"));
+    tui.send(b"\x1b[<0;2;1M\x1b[<0;2;1m");
+    tui.wait_for(
+        "Directors page preserves the current root selection",
+        WAIT,
+        |t| {
+            directors_page_visible(t)
+                && desk_selected(t, "director")
+                && !t.shown("Descendant draft")
+        },
+    );
+    assert_eq!(count_bytes(&tui.output()[before..], b"\x1b[=15u"), 1);
+    tui.key(b"\x1b[110;1:2u\x1b[13;1:2u");
+    assert!(directors_page_visible(&tui) && !tui.shown("Create peer director"));
     tui.key(pty::ESC);
     tui.wait_for("cancel keeps the descendant chat", WAIT, |t| {
-        !t.shown("Directors · n new") && descendant_restored(t)
+        !directors_page_visible(t) && descendant_restored(t)
     });
     let general_restored = |t: &TuiPty| {
         chat_addressed_to(t, "director")
@@ -4102,13 +4127,18 @@ fn tui_director_chooser_opens_existing_general_and_keeps_descendant_drafts() {
     tui.wait_for("reopen the lead and its draft", WAIT, descendant_restored);
 
     tui.key(b" g");
-    wait_shown(&mut tui, "Directors · n new");
-    tui.send(b"nz-Peer\t");
+    tui.wait_for(
+        "Directors page opens for new director",
+        WAIT,
+        directors_page_visible,
+    );
+    tui.key(b"n");
+    tui.wait_for("New director opens the existing name form", WAIT, |t| {
+        t.shown("Create peer director") && t.shown("Name:")
+    });
+    tui.send(b"z-Peer\t");
     tui.wait_for("optional workspace picker opens", WAIT, |t| {
-        t.shown("Create peer director")
-            && t.shown("Repository associations: none")
-            && t.shown("[ ]")
-            && t.shown("/RailRepo")
+        t.shown("Repository associations: none") && t.shown("[ ]") && t.shown("/RailRepo")
     });
     tui.send(b" ");
     wait_shown(&mut tui, "1 selected");
@@ -4149,19 +4179,54 @@ fn tui_director_chooser_opens_existing_general_and_keeps_descendant_drafts() {
     tui.key(b" w");
     wait_shown(&mut tui, "Project desk");
     tui.key(b" g");
-    wait_shown(&mut tui, "Directors · n new");
-    let rows = tui.screen_rows();
-    let (y, x) = rows
-        .iter()
-        .enumerate()
-        .find_map(|(y, line)| {
-            let at = line.find("  director · ")?;
-            Some((y + 1, line[..at + 2].width() + 1))
-        })
-        .expect("painted row for the primary director");
-    tui.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
     tui.wait_for(
-        "clicking the director in the picker opens General",
+        "Directors page opens from Desk",
+        WAIT,
+        directors_page_visible,
+    );
+    tui.key(b"k");
+    for (rows, cols) in [(22, 40), (28, 54), (24, 120)] {
+        tui.resize(rows, cols);
+        tui.wait_for("highlight and footer follow a live resize", WAIT, |t| {
+            let grid = t.screen_rows();
+            let footer = &grid[usize::from(rows - 2)];
+            grid[0].starts_with(" z-Peer ▾   Directors ▾")
+                && desk_selected(t, "director")
+                && footer.starts_with("n New director  Enter open")
+                && footer.ends_with(if cols < 48 { "Esc" } else { "Esc back" })
+        });
+    }
+    tui.key(pty::ESC);
+    tui.wait_for("back to the same Desk", WAIT, |t| {
+        t.shown("Project desk") && desk_selected(t, "General")
+    });
+    tui.key(b" g");
+    tui.wait_for("reopening highlights the current director", WAIT, |t| {
+        directors_page_visible(t) && desk_selected(t, "z-Peer")
+    });
+    let new_y = tui
+        .screen_rows()
+        .iter()
+        .position(|line| line.starts_with("n New director"))
+        .unwrap()
+        + 1;
+    tui.send(format!("\x1b[<0;4;{new_y}M\x1b[<0;4;{new_y}m").as_bytes());
+    wait_shown(&mut tui, "Create peer director");
+    tui.key(pty::ESC);
+    tui.wait_for("cancel New returns to the originating Desk", WAIT, |t| {
+        t.shown("Project desk") && !t.shown("Create peer director") && desk_selected(t, "General")
+    });
+    tui.key(b" g");
+    tui.wait_for("Directors after cancel", WAIT, directors_page_visible);
+    let y = tui
+        .screen_rows()
+        .iter()
+        .position(|line| line.starts_with("  director "))
+        .unwrap()
+        + 1;
+    tui.send(format!("\x1b[<0;3;{y}M\x1b[<0;3;{y}m").as_bytes());
+    tui.wait_for(
+        "one complete row click opens the director's General",
         WAIT,
         general_restored,
     );
@@ -5874,7 +5939,7 @@ fn tui_launches_named_peer_switches_transcripts_and_preserves_primary_without_pa
     terminal.wait_for("peer prompt and reply", WAIT, |t| t.shown("peer reply"));
     world.idle("Peer");
 
-    // The Directors chooser switches real roots without a tree or rail.
+    // The Directors page switches real roots without a tree or rail.
     terminal.send(b"\x1b[27u\x1b[27u g");
     wait_shown(&mut terminal, "Directors");
     terminal.send(b"j\r");
@@ -6604,7 +6669,7 @@ fn tui_hydrates_another_chat_while_send_waits_for_pi() {
     // to the original chat rather than looking for General in its Projects.
     tui.send(b"\x1b[27u g");
     tui.wait_for("director choice", WAIT, |t| {
-        t.shown("Directors") && t.shown("director ·")
+        directors_page_visible(t) && desk_selected(t, "director")
     });
     tui.send(b"\r");
     tui.wait_for("original chat preserves the newer draft", WAIT, |t| {

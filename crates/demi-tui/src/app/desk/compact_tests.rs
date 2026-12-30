@@ -559,9 +559,9 @@ fn compact_desk_disclosure_tracks_scroll_and_ignores_stale_releases() {
     assert!(!app.desk.expanded.contains(&lead));
 
     app.desk_mouse(Down(left), at);
-    app.open_director_picker();
+    app.open_directors();
     paint(&mut app, 40, 16);
-    app.cancel_chat_picker();
+    app.desk_back();
     paint(&mut app, 40, 16);
     app.desk_mouse(Up(left), at);
     assert!(!app.desk.expanded.contains(&lead));

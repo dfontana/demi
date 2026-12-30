@@ -71,7 +71,7 @@ impl App {
             }
             InputOwner::Message
             | InputOwner::Remove
-            | InputOwner::ChatPicker
+            | InputOwner::ChatDetail
             | InputOwner::Help
             | InputOwner::Leader => {}
         }
@@ -125,8 +125,8 @@ impl App {
                 }
                 self.remove_dialog_swallows_pointer(matches!(kind, MouseEventKind::Down(Left)));
             }
-            InputOwner::ChatPicker => {
-                self.chat_header_mouse(kind, at);
+            InputOwner::ChatDetail => {
+                self.chat_detail_mouse(kind, at);
             }
             InputOwner::Picker => self.picker_mouse(kind, at, wheel),
             InputOwner::Help => {

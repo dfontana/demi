@@ -528,7 +528,6 @@ impl App {
         self.reset_popup_choice();
         self.help = false;
         self.clear_leader();
-        self.cancel_chat_picker();
         self.chat_header.detail = None;
         self.chat_header.clear_buttons();
         self.cancel_chat_intent();

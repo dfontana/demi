@@ -116,7 +116,7 @@ fn cancel_then_retry_file_only_drop_stays_with_one_draft_through_navigation_and_
             addressed(t, from) && !t.shown("Alt+d")
         });
         tui.key(b" g");
-        show(&mut tui, "Directors · n new");
+        show(&mut tui, "n New director");
         tui.key(&[key, b'\r']);
         tui.wait_for(to, WAIT, |t| addressed(t, to));
         new_project(&mut tui, to);

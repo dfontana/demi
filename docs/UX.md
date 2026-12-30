@@ -166,18 +166,22 @@ Keep screen-specific feedback scoped to that screen.
 > **How to check it** The default tap points to the exact review receipt URL.
 > No duplicate Open button. Don't assume the client dismisses the notice.
 
-> **Prefer** opening the selected director’s existing General chat, even
-> when that director is already selected.
+> **Prefer** a full-page Directors list in the same style as Project Desk,
+> with compact rows and a visible New director action. One tap or Enter
+> opens the selected director’s existing General chat, even for the
+> current director.
 >
-> **Where this applies** Clicking a director row or confirming it with Enter
-> in the `Space g` chooser. Esc leaves the current view alone.
+> **Where this applies** `Space g` and the director control in the header.
+> Esc goes back without switching chats, including from inside Desk.
 >
-> **Why** Choosing a director should be a reliable way back to General, not
-> a shortcut to whichever project or worker was open last.
+> **Why** Both lists support the same task of browsing before opening a
+> conversation. A separate modal makes that routine navigation inconsistent.
+> Choosing a director should reliably open General, not the last worker chat.
 >
-> **How to check it** Reselect the director from a descendant chat or
-> Desk. General opens with its existing transcript and draft; returning
-> to the previous chat restores its own draft.
+> **How to check it** From a descendant chat and from Desk, move the
+> highlight, back out, then reselect the current director. General opens
+> with its existing transcript and draft; returning to the previous chat
+> restores its own draft.
 
 > **Prefer** starting General afresh without losing the director or feeding
 > it a summary. Make prior sessions discoverable on demand; don't add a

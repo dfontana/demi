@@ -405,7 +405,7 @@ fn artifact_scope_follows_general_chooser_desk_overview_and_chat_routes() {
     assert!(!tui.shown(GENERAL_DRAFT));
 
     tui.send(b" g");
-    show(&mut tui, "Directors · n new");
+    show(&mut tui, "n New director");
     step_to(&mut tui, b"k", PEER);
     tui.send(b"\r");
     chat(&mut tui, PEER);
@@ -416,7 +416,7 @@ fn artifact_scope_follows_general_chooser_desk_overview_and_chat_routes() {
     tui.key(ESC);
     chat(&mut tui, PEER);
     tui.send(b" g");
-    show(&mut tui, "Directors · n new");
+    show(&mut tui, "n New director");
     step_to(&mut tui, b"j", PRIMARY);
     tui.send(b"\r");
     chat(&mut tui, PRIMARY);

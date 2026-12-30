@@ -596,7 +596,7 @@ enum InputOwner {
     Direct,
     DirectorCreate,
     Remove,
-    ChatPicker,
+    ChatDetail,
     Picker,
     Help,
     Leader,
@@ -1350,8 +1350,8 @@ impl App {
             .is_some_and(remove::RemoveDialog::is_visible)
         {
             InputOwner::Remove
-        } else if self.chat_header.is_open() {
-            InputOwner::ChatPicker
+        } else if self.chat_header.detail.is_some() {
+            InputOwner::ChatDetail
         } else if self.popup.picker.is_some() {
             InputOwner::Picker
         } else if self.help {
@@ -1593,7 +1593,9 @@ impl App {
         }
         self.transcript_drag = None;
         self.chat_header.clear_buttons();
-        self.chat_header.clear_picker_hits();
+        if let Some(detail) = &mut self.chat_header.detail {
+            detail.clear_hits();
+        }
         self.invalidate_desk_paint();
         self.invalidate_direct_paint();
         self.clear_handoff_paint();
@@ -1669,6 +1671,7 @@ impl App {
                 terminal.backend_mut(),
                 (self.message.issues_open() && owner == InputOwner::Message)
                     || self.desk_update_keys_active()
+                    || (owner == InputOwner::Desk && self.directors_open())
                     || owner == InputOwner::Leader
                     || self.review_letter(owner).is_some()
                     || self.review_suffix_down.is_some()
@@ -2030,7 +2033,6 @@ impl App {
                 body.height - below_header,
             )
         };
-        self.draw_chat_picker(frame, chooser);
         self.draw_chat_detail(frame, chooser);
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
@@ -2180,12 +2182,29 @@ impl App {
     }
 
     fn draw_agent(&mut self, frame: &mut ratatui::Frame<'_>, mut area: Rect) -> Rect {
-        let Some(mut agent) = self
+        let agent = self
             .selected
             .as_ref()
             .and_then(|id| self.agents.iter().find(|a| &a.id == id))
-            .cloned()
-        else {
+            .cloned();
+        if self.desk_is_open() {
+            let form = self.project_prompt_page();
+            let mut has_navigation = false;
+            if !form
+                && !area.is_empty()
+                && let Some(agent) = &agent
+            {
+                let nav = take_rows(&mut area, 1);
+                let line = self.desk_navigation_line(nav, agent);
+                frame.render_widget(Paragraph::new(line), nav);
+                has_navigation = true;
+            }
+            let feedback = PaneFeedback::collect(self, false, false);
+            let notice = feedback.draw_strip(frame, &mut area, if form { 5 } else { 3 });
+            self.draw_project_desk(frame, area, has_navigation);
+            return notice;
+        }
+        let Some(mut agent) = agent else {
             let block = Block::bordered()
                 .title(Line::styled(" Demi ", theme::ACCENT))
                 .border_style(theme::MUTED);
@@ -2214,23 +2233,6 @@ impl App {
             agent.queued.clear();
             agent.widgets.clear();
             agent.extension_status.clear();
-        }
-        if self.project_prompt_page() {
-            let feedback = PaneFeedback::collect(self, false, false);
-            let notice = feedback.draw_strip(frame, &mut area, 5);
-            self.draw_project_desk(frame, area, false);
-            return notice;
-        }
-        if self.desk_is_open() {
-            let nav = take_rows(&mut area, 1);
-            if !nav.is_empty() {
-                let line = self.desk_navigation_line(nav, &agent);
-                frame.render_widget(Paragraph::new(line), nav);
-            }
-            let feedback = PaneFeedback::collect(self, false, false);
-            let notice = feedback.draw_strip(frame, &mut area, 3);
-            self.draw_project_desk(frame, area, !nav.is_empty());
-            return notice;
         }
         self.configure_chat(&agent, usize::from(area.width.saturating_sub(2)));
         self.editor

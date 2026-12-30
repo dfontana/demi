@@ -368,7 +368,7 @@ fn narrow_worker_transcript_selection_keeps_insert_through_outside_release() {
         terminal.screen()
     );
 
-    // Cross the painted Directors navigation control without opening its chooser.
+    // Cross the painted Directors navigation control without opening its page.
     let (nav_row, nav_line) = terminal
         .screen_rows()
         .into_iter()
@@ -387,7 +387,7 @@ fn narrow_worker_transcript_selection_keeps_insert_through_outside_release() {
             t.output().len() > before_nav_drag
                 && addressed_to(t, WORKER)
                 && !t.shown("Project desk")
-                && !t.shown("Directors ·")
+                && !t.shown("n New director")
                 && insert_cursor_at(t, OWNER_DRAFT, DRAFT_CARET_PREFIX.len())
                 && t.selected_text(row, &line, "Worker transcript: ")
         },

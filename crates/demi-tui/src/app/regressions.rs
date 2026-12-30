@@ -4121,14 +4121,14 @@ fn director_chooser_wheel_moves_through_a_list_that_fits_and_only_confirms_on_en
     assert_eq!(screen(&mut app, 36, 15), after);
     assert_eq!(app.selected, Some("director".into()));
     assert_eq!(app.editor.text(), "keep this draft");
-    assert!(app.chat_header.is_open() && app.pending.is_none());
+    assert!(app.directors_open() && app.pending.is_none());
 
     app.mouse(MouseEventKind::ScrollUp, x, y);
     assert_eq!(screen(&mut app, 36, 15), before);
     app.mouse(MouseEventKind::ScrollDown, x, y);
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.selected, Some("peer-director".into()));
-    assert!(!app.chat_header.is_open() && app.pending.is_none());
+    assert!(!app.desk_is_open() && app.chat_header.detail.is_none() && app.pending.is_none());
 }
 
 #[test]
@@ -4341,7 +4341,7 @@ fn narrow_directors_header_pill_keeps_a_distinct_hit_target_and_stacked_address(
         .enumerate()
         .filter(|(_, ch)| *ch == '▾')
         .map(|(x, _)| x as u16);
-    for (x, title) in arrows.zip(["Directors", "Pro…esk"]) {
+    for (x, title) in arrows.zip(["Dir…ors", "Pro…esk"]) {
         app.mouse(
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
             x,
@@ -4450,7 +4450,7 @@ fn deferred_native_panel_submission_cannot_be_overlapped_by_the_projects_pill() 
 
     assert_eq!(app.focus, Focus::Projects);
     assert!(
-        !app.chat_header.is_open(),
+        !app.desk_is_open() && app.chat_header.detail.is_none(),
         "deferred command retains ownership"
     );
     assert_eq!(app.editor.text(), "/inventory");
@@ -6979,7 +6979,7 @@ fn full_message_wheel_owns_its_area_and_click_does_not_open_the_header() {
         1,
         0,
     );
-    assert!(app.message.is_open() && !app.chat_header.is_open());
+    assert!(app.message.is_open() && !app.desk_is_open() && app.chat_header.detail.is_none());
     app.key(code(CrosstermKeyCode::Up));
     assert!(screen(&mut app, 36, 15).contains("message line 02"));
     app.key(code(CrosstermKeyCode::Esc));
@@ -7059,7 +7059,7 @@ fn compact_picker_wheel_only_moves_the_highlight_inside_the_modal() {
         1,
         0,
     );
-    assert!(!app.chat_header.is_open());
+    assert!(!app.desk_is_open() && app.chat_header.detail.is_none());
     assert!(app.popup.picker.is_some() && app.pending.is_none());
     app.key(code(CrosstermKeyCode::Esc));
     assert_eq!(app.editor.text(), "/model filter");
@@ -7162,11 +7162,11 @@ fn leader_chat_shortcuts_open_directors_or_desk_without_editing_or_sending() {
         Focus::Inbox,
     ] {
         app.focus = focus;
-        for (shortcut, title) in [('g', "Directors · n new"), ('w', "Project desk")] {
+        for (shortcut, title) in [('g', "Directors ▾"), ('w', "Project desk")] {
             app.key(key(' '));
             app.key(repeat(CrosstermKeyCode::Char(shortcut)));
             assert!(
-                !app.chat_header.is_open() && !app.desk_is_open(),
+                app.chat_header.detail.is_none() && !app.desk_is_open(),
                 "repeat must not open {title}"
             );
             assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
@@ -7174,8 +7174,8 @@ fn leader_chat_shortcuts_open_directors_or_desk_without_editing_or_sending() {
             assert!(app.leader.is_none());
             app.key(key(' '));
             app.key(key(shortcut));
-            assert_eq!(app.chat_header.is_open(), shortcut == 'g', "{focus:?}");
-            assert_eq!(app.desk_is_open(), shortcut == 'w', "{focus:?}");
+            assert!(app.desk_is_open(), "{focus:?}");
+            assert_eq!(app.directors_open(), shortcut == 'g', "{focus:?}");
             let text = screen(&mut app, 80, 24);
             assert!(text.contains(title), "{text}");
             app.key(key('q'));
@@ -7196,11 +7196,11 @@ fn normal_d_and_p_do_not_open_choosers_and_space_respects_editor_modes() {
     app.key(code(CrosstermKeyCode::Esc));
     app.editor.set_text("keep until deleted");
     app.key(key('p'));
-    assert!(!app.chat_header.is_open());
+    assert!(!app.desk_is_open() && app.chat_header.detail.is_none());
     assert_eq!(app.editor.text(), "keep until deleted");
     app.key(key('%'));
     app.key(key('d'));
-    assert!(!app.chat_header.is_open());
+    assert!(!app.desk_is_open() && app.chat_header.detail.is_none());
     assert_eq!(app.editor.text(), "");
 
     app.key(key('v'));
@@ -7211,7 +7211,10 @@ fn normal_d_and_p_do_not_open_choosers_and_space_respects_editor_modes() {
     );
     for sequence in [" g", " w"] {
         type_text(&mut app, sequence);
-        assert!(!app.chat_header.is_open(), "Select mode guards {sequence}");
+        assert!(
+            !app.desk_is_open() && app.chat_header.detail.is_none(),
+            "Select mode guards {sequence}"
+        );
         assert_eq!(app.editor.mode(), Mode::Select);
     }
     app.key(code(CrosstermKeyCode::Esc));
@@ -7223,7 +7226,10 @@ fn normal_d_and_p_do_not_open_choosers_and_space_respects_editor_modes() {
     app.key(code(CrosstermKeyCode::Esc));
     app.key(key('r'));
     app.key(key('d'));
-    assert!(!app.chat_header.is_open(), "replace takes its character");
+    assert!(
+        !app.desk_is_open() && app.chat_header.detail.is_none(),
+        "replace takes its character"
+    );
     assert_eq!(app.editor.text(), "dpqd");
     app.key(key('r'));
     app.key(key(' '));

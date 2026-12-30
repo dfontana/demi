@@ -224,6 +224,7 @@ fn choosing_the_current_director_opens_general_from_a_worker_chat_or_desk() {
         if from_desk {
             let x = line[..line.find("director").unwrap()].width();
             app.mouse(MouseEventKind::Down(MouseButton::Left), x as u16, y as u16);
+            app.mouse(MouseEventKind::Up(MouseButton::Left), x as u16, y as u16);
         } else {
             app.key(key(KeyCode::Enter));
         }
@@ -238,6 +239,257 @@ fn choosing_the_current_director_opens_general_from_a_worker_chat_or_desk() {
         assert_eq!(app.editor_agent, Some(worker));
         assert_eq!(app.editor.text(), "Worker draft");
     }
+}
+
+#[test]
+fn directors_share_the_desk_surface_and_return_to_the_exact_branch() {
+    let mut app = populated();
+    app.paste("Unsent General text");
+    authority(&mut app, ProjectHandler::Owner, 1);
+    decision(&mut app);
+    app.inbox.requests[0].agent_id = "director".into();
+    load_updates(&mut app, vec![report("lead-a", "latest", 3)]);
+    app.open_project_desk();
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Right));
+    app.key(key(KeyCode::Down));
+    for (w, h) in [(40, 22), (54, 28), (120, 24)] {
+        let desk = paint(&mut app, w, h);
+        let x = desk.lines().next().unwrap().find('▾').unwrap() as u16;
+        app.mouse(MouseEventKind::Down(MouseButton::Left), x, 0);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), x, 0);
+        let view = paint(&mut app, w, h);
+        assert!(
+            view.lines().next().unwrap().contains("Directors ▾"),
+            "{view}"
+        );
+        assert!(
+            view.lines().nth(1).unwrap().starts_with("› director ✎"),
+            "{view}"
+        );
+        assert!(
+            view.contains("n New director  Enter open") && view.contains("Esc"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("Unsent General text")
+                && !view.contains("worker")
+                && !view.contains('┌'),
+            "{view}"
+        );
+        assert!(
+            view.lines().nth(1).unwrap().ends_with("idle · Inbox 1"),
+            "{view}"
+        );
+        assert_eq!(app.desk_update_count(), Some(1));
+        app.key(key(KeyCode::Char('?')));
+        let help = paint(&mut app, w, h);
+        assert!(
+            help.contains("? · Directors")
+                && help.contains("Open General")
+                && help.contains("Space commands"),
+            "{help}"
+        );
+        app.key(key(KeyCode::Esc));
+        assert_eq!(paint(&mut app, w, h), view);
+        let back = app
+            .desk
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Back)
+            .unwrap()
+            .area;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.mouse(kind, back.right() - 1, back.y);
+        }
+        assert_eq!(paint(&mut app, w, h), desk);
+        assert_eq!(app.desk.selected(), Some(&RowId::Chat("worker".into())));
+        assert_eq!(app.editor.text(), "Unsent General text");
+        assert_eq!(app.desk_handler(&"lead-a".into()), "You handling");
+    }
+    app.open_inbox();
+    app.open_directors();
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.focus, Focus::Inbox);
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.desk.selected(), Some(&RowId::Chat("worker".into())));
+}
+
+#[test]
+fn directors_keep_exact_ids_through_collisions_reorder_scroll_and_resize() {
+    let mut app = populated();
+    for i in 0..35 {
+        let mut peer = row(&format!("peer-{i}"));
+        peer.role = Role::Director;
+        if i >= 33 {
+            peer.name = "team-with-a-long-and-identical-name".into();
+        }
+        app.agents.push(peer);
+    }
+    app.desk_open_chat("peer-34".into());
+    app.open_directors();
+    let current = app.selected.clone().unwrap();
+    for (w, h) in [(40, 22), (54, 28), (120, 24)] {
+        app.terminal_resized();
+        let view = paint(&mut app, w, h);
+        let tag = app.chat_header.tags.get(&current).unwrap();
+        let other = app.chat_header.tags.get(&"peer-33".into()).unwrap();
+        assert!(view.lines().next().unwrap().contains(tag), "{view}");
+        assert!(
+            view.lines()
+                .any(|line| line.starts_with('›') && line.contains(tag)),
+            "{view}"
+        );
+        assert!(
+            view.lines()
+                .any(|line| line.starts_with("  ") && line.contains(other)),
+            "{view}"
+        );
+        assert!(app.desk.scroll > 0);
+    }
+    app.key(key(KeyCode::Char('k')));
+    let Some(RowId::Director(choice)) = app.desk.selected().cloned() else {
+        panic!()
+    };
+    assert_eq!(choice, "peer-33".into());
+    app.agents.reverse();
+    app.agents.iter_mut().find(|r| r.id == choice).unwrap().name = "Aardvark".into();
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("› Aardvark"), "{view}");
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.selected, Some(choice.clone()));
+    app.open_directors();
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.lines().nth(1).unwrap().starts_with("› Aardvark"),
+        "{view}"
+    );
+    assert_eq!(app.desk.scroll, 0);
+    app.key(key(KeyCode::Down));
+    let Some(RowId::Director(vanished)) = app.desk.selected().cloned() else {
+        panic!()
+    };
+    app.agents.retain(|agent| agent.id != vanished);
+    assert!(paint(&mut app, 40, 22).contains("› Unavailable"));
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.selected, Some(choice));
+    assert!(paint(&mut app, 54, 28).contains("Director is no longer available"));
+}
+
+#[test]
+fn directors_without_a_chat_offer_only_new_and_back() {
+    let mut app = App::default();
+    app.open_directors();
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("No directors yet.") && view.contains("n New director"),
+        "{view}"
+    );
+    assert!(
+        !view.contains("Enter open") && view.contains("Esc back"),
+        "{view}"
+    );
+}
+
+#[test]
+fn directors_new_button_and_row_taps_require_matching_gestures_and_fresh_keys() {
+    use MouseEventKind::{Down, Drag, Up};
+    let left = MouseButton::Left;
+    let mut app = populated();
+    let mut peer = row("peer");
+    peer.role = Role::Director;
+    app.agents.push(peer);
+    app.open_directors();
+    let view = paint(&mut app, 40, 22);
+    let y = view
+        .lines()
+        .position(|line| line.contains("  peer"))
+        .unwrap() as u16;
+    let new = view
+        .lines()
+        .position(|line| line.starts_with("n New director"))
+        .unwrap() as u16;
+    for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('n')] {
+        app.key(KeyEvent::new_with_kind(
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert!(app.directors_open() && app.director_create.is_none());
+    }
+    app.mouse(Down(left), 2, y);
+    app.mouse(Drag(left), 3, y);
+    app.mouse(Up(left), 2, y);
+    app.mouse(Down(left), 2, y);
+    app.mouse(MouseEventKind::ScrollDown, 2, y);
+    paint(&mut app, 40, 22);
+    app.mouse(Up(left), 2, y);
+    assert!(app.directors_open());
+    app.mouse(Down(left), 2, y);
+    app.terminal_resized();
+    paint(&mut app, 40, 22);
+    app.mouse(Up(left), 2, y);
+    app.mouse(Down(left), 0, new);
+    app.mouse(Up(left), 14, new);
+    app.mouse(Down(left), 14, new);
+    app.mouse(Up(left), 14, new);
+    assert!(app.directors_open() && app.director_create.is_none());
+    app.mouse(Down(left), 13, new);
+    app.mouse(Up(left), 13, new);
+    assert!(app.director_create.is_some() && !app.desk_is_open());
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.focus, Focus::Input);
+    app.open_directors();
+    app.key(key(KeyCode::Char('n')));
+    app.key(KeyEvent::new_with_kind(
+        KeyCode::Char('n'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert!(app.director_create.as_ref().unwrap().name.is_empty());
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn directors_refusals_stay_visible_above_a_scrolled_desk() {
+    let mut app = populated();
+    for i in 0..24 {
+        let mut child = row(&format!("task-{i}"));
+        child.parent_id = app.selected.clone();
+        app.agents.push(child);
+    }
+    let mut peer = row("peer");
+    peer.role = Role::Director;
+    app.agents.push(peer);
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("task-23".into())));
+    let original = paint(&mut app, 40, 22);
+    assert!(app.desk.scroll > 0);
+    app.open_directors();
+    app.key(key(KeyCode::Down));
+    app.agents.retain(|r| r.id != "peer".into());
+    app.key(key(KeyCode::Enter));
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("Director is no longer available"), "{view}");
+    assert!(app.directors_open());
+    app.command_lane = CommandLane::Owner;
+    app.key(key(KeyCode::Char('n')));
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("Another action is in progress"), "{view}");
+    assert!(app.directors_open() && app.director_create.is_none());
+    app.command_lane = CommandLane::Idle;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.mouse(kind, 3, 20);
+    }
+    assert!(app.director_create.is_some());
+    app.key(key(KeyCode::Esc));
+    assert_eq!(paint(&mut app, 40, 22), original);
 }
 
 fn report(lead: &str, id: &str, turn: u32) -> ProjectUpdate {

@@ -1,9 +1,10 @@
-//! Project navigation. A row's identity is never the active chat recipient.
+//! Director and project navigation. Highlighting a row never changes the chat recipient.
 //!
 //! Looking, selecting, filtering and acknowledging reports do not write
 //! transcript folds or delivery receipts. Actual mutations cross their own
 //! command paths and are never inferred from a highlight.
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
@@ -53,6 +54,14 @@ use work_status::{BranchWork, DeskWork, WorkSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Page {
+    Directors {
+        // Keep the order shown on entry. Arrivals must not move a choice
+        // under the pointer, and a vanished director must not be replaced.
+        roots: Arc<[AgentId]>,
+        origin: Focus,
+        scroll: usize,
+        warning: Option<&'static str>,
+    },
     Projects,
     Overview(AgentId),
     Updates,
@@ -70,6 +79,7 @@ enum CommandTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RowId {
+    Director(AgentId),
     General(AgentId),
     Lead(AgentId),
     Chat(AgentId),
@@ -188,6 +198,7 @@ enum Action {
         acknowledge: bool,
     },
     Acknowledge(ObservedUpdate),
+    NewDirector,
     NewProject(AgentId),
     ProjectPrompt(project_start::PromptAction),
     ProjectLaunch(AgentId, u64, super::PickerKind),
@@ -241,7 +252,10 @@ impl Desk {
         if self.selected() != id.as_ref() {
             self.recovery_reader = None;
         }
-        if let Some((_, row)) = self.pages.last_mut() {
+        if let Some((page, row)) = self.pages.last_mut() {
+            if let Page::Directors { warning, .. } = page {
+                *warning = None;
+            }
             *row = id;
         }
         self.selection_visible = false;
@@ -447,6 +461,10 @@ impl App {
 
     pub(super) fn desk_location_label(&self) -> Option<String> {
         match self.desk.page().filter(|_| self.desk_is_open())? {
+            Page::Directors { .. } if self.desk.root.is_none() && self.has_directors_control() => {
+                None
+            }
+            Page::Directors { .. } => Some("Directors".into()),
             Page::Projects => Some("Project desk".into()),
             Page::Overview(lead) => Some(self.agent_name(lead)),
             // Updates and its report page already have their own headings.
@@ -482,7 +500,9 @@ impl App {
             return;
         }
         let root = self.desk_root();
-        if !nested || self.desk.root != root || !self.desk_is_open() {
+        // Directors can also be opened from a reader above a suspended Desk.
+        let suspended = matches!(page, Page::Directors { .. }) && self.desk.page().is_some();
+        if !nested || self.desk.root != root || !(self.desk_is_open() || suspended) {
             self.leave_project_prompt_page();
             let previous = self.desk.return_focus.unwrap_or(self.focus);
             self.desk.pages.clear();
@@ -491,6 +511,7 @@ impl App {
         self.desk.root = root;
         self.desk.pages.push((page, selected));
         self.desk.reset_render();
+        self.chat_header.clear_buttons();
         self.project_layout_only();
         self.cancel_chat_intent();
         self.transcript_drag = None;
@@ -498,6 +519,41 @@ impl App {
         // Retain the bound editor exactly as-is, including mode and caret.
         self.focus = Focus::Transcript;
         self.dirty = true;
+    }
+
+    pub(super) fn directors_open(&self) -> bool {
+        self.desk_is_open() && matches!(self.desk.page(), Some(Page::Directors { .. }))
+    }
+
+    pub(super) fn open_directors(&mut self) {
+        if self.leader.is_some() || self.directors_open() {
+            return;
+        }
+        let roots: Arc<[_]> = self
+            .director_roots()
+            .into_iter()
+            .map(|row| row.id.clone())
+            .collect();
+        let choice = self.desk_root().or_else(|| roots.first().cloned());
+        self.desk_open(
+            Page::Directors {
+                roots,
+                origin: self.focus,
+                scroll: self.desk.scroll,
+                warning: None,
+            },
+            choice.map(RowId::Director),
+            true,
+        );
+    }
+
+    pub(super) fn director_refusal(&mut self, reason: &'static str) {
+        // Chat notices are hidden on a Desk page. Keep the choice and
+        // explain the refusal in place until the owner moves or retries.
+        if let Some((Page::Directors { warning, .. }, _)) = self.desk.pages.last_mut() {
+            *warning = Some(reason);
+            self.invalidate_desk_paint();
+        }
     }
 
     pub(super) fn open_project_desk(&mut self) {
@@ -552,10 +608,14 @@ impl App {
 
     pub(super) fn desk_back(&mut self) {
         self.leave_project_prompt_page();
-        self.desk.pages.pop();
+        self.chat_header.clear_buttons();
+        let previous = self.desk.pages.pop();
         self.desk.reset_render();
         if self.desk.pages.is_empty() {
             self.close_desk();
+        } else if let Some((Page::Directors { origin, scroll, .. }, _)) = previous {
+            self.focus = origin;
+            self.desk.scroll = scroll;
         }
         self.dirty = true;
     }
@@ -915,8 +975,64 @@ impl App {
         )
     }
 
+    fn director_row(&self, id: &AgentId) -> Row {
+        let key = RowId::Director(id.clone());
+        let Some(agent) = self
+            .desk_row_agent(id)
+            .filter(|row| row.role == Role::Director && row.parent_id.is_none())
+        else {
+            return Row::new(key, "Unavailable", "", "").with_badge_style(theme::ATTENTION);
+        };
+        let requests = self
+            .inbox
+            .requests
+            .iter()
+            .filter(|r| &r.agent_id == id)
+            .count();
+        let stale = self.authoritative_snapshot_received && !self.telemetry_current();
+        let status = if stale {
+            "Status unknown".into()
+        } else {
+            super::chat_details::session_status(agent)
+        };
+        let (badge, state, style) = if requests > 0 {
+            (format!("Inbox {requests}"), status, theme::ATTENTION)
+        } else {
+            (
+                status,
+                String::new(),
+                if stale {
+                    theme::ATTENTION
+                } else {
+                    super::chat_header::project_status_style(agent)
+                },
+            )
+        };
+        let detail = match &agent.lifecycle {
+            Lifecycle::Failed { message }
+            | Lifecycle::Interrupted {
+                reason: Some(message),
+            } if !stale => safe_inline(message.lines().next().unwrap_or_default()),
+            _ => String::new(),
+        };
+        Row::new(key, self.desk_agent_label(id, 24), badge, "")
+            .with_badge_style(style)
+            .with_compact(
+                CompactRow {
+                    state,
+                    draft: self.desk_chat_draft_present(id),
+                    extra_detail: !detail.is_empty(),
+                    ..CompactRow::default()
+                },
+                detail,
+            )
+    }
+
     fn desk_rows(&self) -> Vec<Row> {
         match self.desk.page() {
+            Some(Page::Directors { roots, .. }) => {
+                roots.iter().map(|id| self.director_row(id)).collect()
+            }
             Some(page @ (Page::Projects | Page::ChooseCommand)) => self.desk_project_rows(page),
             Some(Page::Overview(lead)) => self.desk_overview_rows(lead),
             Some(Page::Updates) => self.desk_updates_rows(),
@@ -932,6 +1048,14 @@ impl App {
             return;
         }
         match id {
+            RowId::Director(root) => {
+                if self.director_root_for(&root).as_ref() == Some(&root) {
+                    // Even the current director opens General, not a remembered descendant.
+                    self.desk_open_chat(root);
+                } else {
+                    self.director_refusal("Director is no longer available");
+                }
+            }
             RowId::General(root) if page == Page::ChooseCommand => {
                 let Some(current_root) = self.desk.root.clone().filter(|current| {
                     current == &root && self.desk_root().as_ref() == Some(current)
@@ -1076,6 +1200,7 @@ impl App {
                 self.desk_open_report_lead(report, acknowledge);
             }
             Action::Acknowledge(report) => self.acknowledge_desk_report(report),
+            Action::NewDirector if self.directors_open() => self.open_director_create(),
             Action::NewProject(root)
                 if self.desk.root.as_ref() == Some(&root)
                     && self.desk.page() == Some(&Page::Projects) =>
@@ -1151,16 +1276,24 @@ impl App {
                 self.desk.select(Some(RowId::Lead(lead)));
             }
         } else if key.kind == KeyEventKind::Press {
+            if self.directors_open()
+                && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n'))
+            {
+                self.review_suffix_down = Some(key.code);
+            }
             match key.code {
                 KeyCode::Esc => self.desk_back(),
                 KeyCode::Char('?') => self.help = true,
                 KeyCode::Enter => {
-                    if self.desk.selection_visible
+                    // Directors uses an immutable order, so a quick j Enter
+                    // still confirms the exact root without waiting for a draw.
+                    if (self.desk.selection_visible || self.directors_open())
                         && let Some(id) = self.desk.selected().cloned()
                     {
                         self.activate_desk_row(id);
                     }
                 }
+                KeyCode::Char('n') if self.directors_open() => self.open_director_create(),
                 KeyCode::Char('n') if self.desk.page() == Some(&Page::Projects) => {
                     self.open_project_prompt();
                     if self.project_prompt_page() {
@@ -1189,6 +1322,10 @@ impl App {
     }
 
     pub(super) fn desk_mouse(&mut self, kind: MouseEventKind, at: Position) {
+        if self.chat_header.directors_hit(at) && self.chat_header_mouse(kind, at) {
+            self.desk.press = None;
+            return;
+        }
         if self.project_draft_editor().is_some() && self.completion_popup_mouse(kind, at) {
             self.desk.press = None;
             return;
@@ -1216,6 +1353,10 @@ impl App {
                 // Match keyboard movement on Updates, even at a list edge:
                 // cancel deferred advancement and require fresh painted hits.
                 if self.desk_on_updates() || self.desk.selected() != next.as_ref() {
+                    if self.directors_open() {
+                        // Pan with the choice; the next paint clamps at either edge.
+                        self.desk.scroll = self.desk.scroll.saturating_add_signed(delta.signum());
+                    }
                     self.desk.select(next);
                     self.dirty = true;
                 }
@@ -1241,6 +1382,9 @@ impl App {
                     .filter(|press| Some(press) == hit.as_ref())
                 {
                     match &hit.action {
+                        // Directors is a one-tap switcher. A drag, changed
+                        // hit or wheel report has already disarmed the press.
+                        Action::Row(RowId::Director(_)) => self.activate_desk_action(hit.action),
                         Action::Row(id) if self.desk.selected() != Some(id) => {
                             if self.desk_rows().iter().any(|r| &r.id == id) {
                                 self.desk.select(Some(id.clone()));
@@ -1274,6 +1418,7 @@ impl App {
             return;
         }
         let title = match &page {
+            Page::Directors { .. } => "Directors".to_owned(),
             Page::Projects => "Project desk".to_owned(),
             Page::Overview(lead) => format!("{} / Overview", self.agent_name(lead)),
             Page::Updates => "Updates".to_owned(),
@@ -1282,7 +1427,8 @@ impl App {
             Page::NewProject => "New project".into(),
             Page::RenameProject(..) => "Rename project".into(),
         };
-        let standalone_heading = !has_navigation || !matches!(page, Page::Projects);
+        let standalone_heading =
+            !has_navigation || !matches!(page, Page::Projects | Page::Directors { .. });
         if standalone_heading {
             let mut heading = take_rows(&mut area, 1);
             let back = surface::action("Esc", "back", theme::MUTED);
@@ -1319,7 +1465,10 @@ impl App {
         }
         if standalone_heading
             && area.height >= 10
-            && !matches!(page, Page::Updates | Page::Report(..) | Page::NewProject)
+            && !matches!(
+                page,
+                Page::Directors { .. } | Page::Updates | Page::Report(..) | Page::NewProject
+            )
         {
             let deck = take_rows(&mut area, 1);
             let (label, scope) = match &page {
@@ -1331,7 +1480,7 @@ impl App {
                         .map(|root| self.desk_agent_label(root, 20)),
                 ),
                 Page::Overview(lead) => ("Project", Some(self.desk_handler(lead))),
-                Page::Updates | Page::Report(..) => unreachable!(),
+                Page::Directors { .. } | Page::Updates | Page::Report(..) => unreachable!(),
                 Page::ChooseCommand => ("General or this director’s projects", None),
                 Page::NewProject | Page::RenameProject(..) => ("Project details", None),
             };
@@ -1341,6 +1490,17 @@ impl App {
                 spans.push(surface::literal(&scope, surface::CONSEQUENCE));
             }
             surface::draw_row(frame, deck, Line::from(spans));
+        }
+        if let Page::Directors {
+            warning: Some(reason),
+            ..
+        } = &page
+        {
+            surface::draw_row(
+                frame,
+                take_rows(&mut area, 1),
+                Line::styled(*reason, theme::ATTENTION),
+            );
         }
         let foot_height =
             u16::from(area.height >= 4 && !matches!(page, Page::NewProject | Page::Overview(_)));
@@ -1384,7 +1544,9 @@ impl App {
         }
         if !area.is_empty() {
             match &page {
-                Page::Projects => self.draw_project_controls(frame, area, standalone_heading),
+                Page::Projects | Page::Directors { .. } => {
+                    self.draw_project_controls(frame, area, standalone_heading)
+                }
                 Page::Updates | Page::Report(_, _) => {
                     self.draw_desk_update_footer(frame, area, &page, excerpt_painted);
                 }
@@ -1450,28 +1612,39 @@ impl App {
                 area.width -= used;
             }
         }
-        if let Some(root) = self
+        let new = if self.directors_open() {
+            Some((
+                surface::action("n", "New director", theme::ACCENT),
+                Action::NewDirector,
+            ))
+        } else if let Some(root) = self
             .desk
             .root
-            .clone()
+            .as_ref()
             .filter(|_| self.lightweight_project_available())
-            && let Some((key, verb)) = self.project_prompt_entry_label(&root).split_once(' ')
+            && let Some((key, verb)) = self.project_prompt_entry_label(root).split_once(' ')
         {
-            let line = surface::action(key, verb, theme::ACCENT);
-            if line.width() <= usize::from(area.width) {
-                let at = Rect::new(area.x, area.y, line.width() as u16, 1);
-                surface::draw_row(frame, at, line);
-                self.desk.hits.push(Hit {
-                    area: at,
-                    action: Action::NewProject(root),
-                });
-                let used = area.width.min(at.width + 2);
-                area.x += used;
-                area.width -= used;
-            }
+            Some((
+                surface::action(key, verb, theme::ACCENT),
+                Action::NewProject(root.clone()),
+            ))
+        } else {
+            None
+        };
+        if let Some((line, action)) = new
+            && line.width() <= usize::from(area.width)
+        {
+            let at = Rect::new(area.x, area.y, line.width() as u16, 1);
+            surface::draw_row(frame, at, line);
+            self.desk.hits.push(Hit { area: at, action });
+            let used = area.width.min(at.width + 2);
+            area.x += used;
+            area.width -= used;
         }
         let hint = surface::action("Enter", "open", theme::MUTED);
-        if hint.width() <= usize::from(area.width) {
+        if (!self.directors_open() || self.desk.selection_visible)
+            && hint.width() <= usize::from(area.width)
+        {
             surface::draw_row(frame, area, hint);
         }
     }
@@ -1481,7 +1654,10 @@ impl App {
             self.draw_overview_notes(frame, &mut area, lead);
         }
         let rows = self.desk_rows();
-        let compact_list = matches!(page, Page::Projects | Page::ChooseCommand);
+        let compact_list = matches!(
+            page,
+            Page::Directors { .. } | Page::Projects | Page::ChooseCommand
+        );
         let index = match self.desk.selected() {
             Some(id) => rows.iter().position(|row| &row.id == id),
             None => {
@@ -1661,6 +1837,7 @@ impl App {
         if rows.is_empty() && !area.is_empty() && !matches!(page, Page::Overview(_)) {
             let empty = match page {
                 Page::Updates => self.desk_updates_empty(),
+                Page::Directors { .. } => "No directors yet.",
                 Page::ChooseCommand => "Choose General or a verified project.",
                 _ => "No chats here yet.",
             };
@@ -1746,7 +1923,7 @@ impl App {
         };
 
         let id = match &row.id {
-            RowId::Lead(id) | RowId::Chat(id) => id,
+            RowId::Director(id) | RowId::Lead(id) | RowId::Chat(id) => id,
             _ => return,
         };
         let name = self.desk_agent_label(

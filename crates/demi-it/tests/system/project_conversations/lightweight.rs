@@ -85,8 +85,8 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
     world.expect_prompt(FOLLOWUP, FOLLOWUP_ANSWER);
     let mut tui = open_tui(&world);
     tui.key(b" g");
-    show(&mut tui, "Directors · n new");
-    // The named peer is listed above the primary by the existing chooser.
+    show(&mut tui, "n New director");
+    // The named peer is listed above the primary on the Directors page.
     tui.key(b"k\r");
     wait_recipient(&mut tui, PEER);
     tui.key(b"i");
@@ -112,7 +112,7 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
 
     // The unsent Studio project is not the primary director's project draft.
     tui.key(b" g");
-    show(&mut tui, "Directors · n new");
+    show(&mut tui, "n New director");
     tui.key(b"j\r");
     wait_recipient(&mut tui, "director");
     new_project(&mut tui, b" n");
@@ -120,7 +120,7 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
     tui.key(&[ESC, ESC].concat());
     wait_recipient(&mut tui, "director");
     tui.key(b" g");
-    show(&mut tui, "Directors · n new");
+    show(&mut tui, "n New director");
     tui.key(b"k\r");
     wait_recipient(&mut tui, PEER);
     tui.key(OPEN_PROJECTS);

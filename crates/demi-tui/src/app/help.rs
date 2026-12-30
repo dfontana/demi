@@ -570,6 +570,17 @@ impl App {
                 ],
             );
         }
+        if self.directors_open() {
+            return (
+                "Directors",
+                &[
+                    ("j k", "Select a director"),
+                    ("Enter", "Open General"),
+                    ("n", "New director"),
+                    ("Esc", "Back"),
+                ],
+            );
+        }
         if self.choosing_command_target() {
             return (
                 "Choose target",
