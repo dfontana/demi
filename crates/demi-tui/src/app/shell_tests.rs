@@ -13,6 +13,7 @@ use demi_render::model::{Item, ItemBody};
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
 use serde_json::json;
+use unicode_width::UnicodeWidthStr;
 
 fn fixture() -> App {
     let mut director = row("root");
@@ -107,6 +108,13 @@ fn press(app: &mut App, code: KeyCode) {
 }
 
 fn phone_fixture(handler: ProjectHandler) -> (App, ProjectScope) {
+    phone_fixture_with_update_count(handler, 1)
+}
+
+fn phone_fixture_with_update_count(
+    handler: ProjectHandler,
+    update_count: usize,
+) -> (App, ProjectScope) {
     let mut app = fixture();
     app.agents[0].name = "director".into();
     app.agents[0].status = RunStatus::Idle;
@@ -137,13 +145,17 @@ fn phone_fixture(handler: ProjectHandler) -> (App, ProjectScope) {
         DeskRead::Updates(ProjectUpdatesParams {
             director_id: scope.director_id.clone(),
         }),
-        Ok(DeskReadResult::Updates(vec![ProjectUpdate {
-            scope: scope.clone(),
-            latest: "reply-1".into(),
-            turn: 1,
-            settled_at: Timestamp(10),
-            checkpoint: None,
-        }])),
+        Ok(DeskReadResult::Updates(
+            (0..update_count)
+                .map(|index| ProjectUpdate {
+                    scope: scope.clone(),
+                    latest: format!("reply-{}", index + 1).as_str().into(),
+                    turn: index as u32 + 1,
+                    settled_at: Timestamp(10),
+                    checkpoint: None,
+                })
+                .collect(),
+        )),
     ));
     app.focus = Focus::Transcript;
     (app, scope)
@@ -156,7 +168,6 @@ fn select_lead(app: &mut App, scope: &ProjectScope) {
 }
 
 fn click_text(app: &mut App, text: &str, label: &str) {
-    use unicode_width::UnicodeWidthStr;
     // Click the last cell as well as validating the text is complete: the
     // logical hit should extend beyond the first character of the badge.
     let (y, x) = text
@@ -172,33 +183,74 @@ fn click_text(app: &mut App, text: &str, label: &str) {
 
 #[test]
 fn updates_pill_keeps_its_colors_and_click_target_inline_compact_and_on_the_rule() {
-    for (width, height, y, label) in [
-        (120, 24, 0, "Updates 1"),
-        (54, 28, 0, "Updates 1"),
-        (44, 16, 0, "Upd 1"),
-        (40, 22, 3, "Updates 1"),
+    for (width, height, y, label, no_inbox) in [
+        (120, 24, 0, "Updates 1", false),
+        (54, 28, 0, "Updates 1", true),
+        (44, 16, 0, "Upd 1", false),
+        (40, 22, 3, "Updates 1", false),
     ] {
-        let (mut app, _) = phone_fixture(ProjectHandler::Director);
+        let prepare = || {
+            let (mut app, _) = phone_fixture(ProjectHandler::Director);
+            if no_inbox {
+                app.agents[0].name = "Demi".into();
+                app.inbox.requests.clear();
+            }
+            app
+        };
+        let mut app = prepare();
         let buffer = paint(&mut app, width, height);
         let line: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
-        assert!(line.ends_with(label), "{width}×{height}: {line}");
-        let start = width - label.len() as u16;
-        for x in start..width {
+        let pill_start = width - label.len() as u16 - 2;
+        assert!(
+            line.ends_with(&format!(" {label} ")),
+            "{width}×{height}: {line}"
+        );
+        for x in pill_start..width {
             let cell = &buffer[(x, y)];
             // Reverse video displays the foreground as the fill and the background as ink.
             assert_eq!(cell.fg, Color::Rgb(144, 122, 169));
             assert_eq!(cell.bg, Color::Rgb(250, 244, 237));
             assert_eq!(cell.modifier, Modifier::BOLD | Modifier::REVERSED);
         }
-        for x in start - 2..start {
-            let gap = &buffer[(x, y)];
-            assert_eq!(gap.symbol(), " ");
-            assert_eq!((gap.fg, gap.bg), (Color::Reset, Color::Reset));
-            assert!(gap.modifier.is_empty());
+        let gap = &buffer[(pill_start - 1, y)];
+        assert_eq!(gap.symbol(), " ");
+        assert_eq!((gap.fg, gap.bg), (Color::Reset, Color::Reset));
+        assert!(gap.modifier.is_empty());
+        app.mouse(MouseEventKind::Down(MouseButton::Left), pill_start - 1, y);
+        assert!(!app.desk_on_updates());
+        if width == 54 {
+            let controls = " Demi ▾   General ▾ ";
+            let right = "  Updates 1 ";
+            let filler = usize::from(width) - controls.width() - right.width();
+            assert_eq!(line, format!("{controls}{}{right}", " ".repeat(filler)));
+            assert!(!line.contains("Inbox"), "{line}");
         }
-        app.mouse(MouseEventKind::Down(MouseButton::Left), width - 1, y);
-        assert!(app.desk_on_updates(), "{width}×{height}: {line}");
+        for x in [pill_start, width - 1] {
+            let mut clickable = prepare();
+            paint(&mut clickable, width, height);
+            clickable.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+            assert!(
+                clickable.desk_on_updates(),
+                "{width}×{height} x={x}: {line}"
+            );
+        }
     }
+}
+
+#[test]
+fn narrow_header_keeps_inbox_and_multi_digit_update_count_visible() {
+    let (mut app, _) = phone_fixture_with_update_count(ProjectHandler::Director, 12);
+    let request = app.inbox.requests[0].clone();
+    app.inbox.requests.resize(12, request);
+    let narrow = screen(&mut app, 40, 22);
+    assert!(narrow.contains("Inbox 12"), "{narrow}");
+    assert!(narrow.contains("Updates 12"), "{narrow}");
+
+    // No rule row and only eight cells left: keep the tappable count.
+    let tight = screen(&mut app, 44, 16);
+    assert!(tight.contains("Inbox 12"), "{tight}");
+    click_text(&mut app, &tight, "Upd 12");
+    assert!(app.desk_on_updates());
 }
 
 #[test]

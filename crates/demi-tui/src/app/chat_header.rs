@@ -26,6 +26,14 @@ enum Badge {
 
 type HeaderBadge = (Option<Badge>, String, Style);
 
+fn header_badge_gap(badge: Option<Badge>, label: &str) -> usize {
+    if matches!(badge, Some(Badge::Updates)) && label.starts_with(' ') {
+        1
+    } else {
+        2
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
     Root,
@@ -609,7 +617,7 @@ impl App {
             let mut x = width
                 - overflow
                     .iter()
-                    .map(|(_, label, _)| label.width() + 2)
+                    .map(|(badge, label, _)| label.width() + header_badge_gap(*badge, label))
                     .sum::<usize>();
             if x > 0 {
                 rule.push(Span::styled("─".repeat(x), theme::MUTED));
@@ -654,13 +662,14 @@ impl App {
         x: &mut usize,
         (badge, label, style): HeaderBadge,
     ) {
+        let gap = header_badge_gap(badge, &label);
         let len = label.width();
         if let Some(badge) = badge {
             self.chat_header.badges[badge as usize] =
-                Rect::new(start + (*x + 2) as u16, y, len as u16, 1);
+                Rect::new(start + (*x + gap) as u16, y, len as u16, 1);
         }
-        spans.extend([Span::raw("  "), Span::styled(label, style)]);
-        *x += len + 2;
+        spans.extend([Span::raw(" ".repeat(gap)), Span::styled(label, style)]);
+        *x += len + gap;
     }
 
     fn navigation_line(
@@ -696,7 +705,7 @@ impl App {
             UnicodeWidthStr::width,
         ) + 4
             + history_mark.width();
-        let nav_reserve = usize::from(has_root) * root_width.min(width / 2)
+        let nav_width = usize::from(has_root) * root_width.min(width / 2)
             + usize::from(has_root && has_project)
             + usize::from(has_project) * project_width;
         let mut kept = Vec::new();
@@ -705,7 +714,7 @@ impl App {
             kept.push((None, mode.to_owned(), theme::MUTED));
             badge_width = mode.width() + 2;
         }
-        let nav_reserve = nav_reserve.min(if has_rule { width } else { width * 2 / 3 });
+        let nav_reserve = nav_width.min(if has_rule { width } else { width * 2 / 3 });
         let mut badges = Vec::new();
         if !self.link.connected && self.link.problem.is_some() {
             badges.push((None, "! Offline".into(), theme::ATTENTION));
@@ -745,13 +754,22 @@ impl App {
         for (badge, mut label, style) in badges {
             let nav_room = width.saturating_sub(nav_reserve + badge_width);
             let rule_room = if has_rule { width - overflow_width } else { 0 };
-            if label.width() + 2 > nav_room.max(rule_room)
-                && matches!(badge, Some(Badge::Updates))
+            let available_room = nav_room.max(rule_room);
+            if matches!(badge, Some(Badge::Updates))
                 && let Some(count) = updates
             {
-                label = format!("Upd {count}");
+                // Two colored pads and one plain separator. At the old compact
+                // minimum, keep the count clickable rather than dropping it.
+                // Prefer compact text to clipping a navigation control on a single row.
+                let beside_controls = width.saturating_sub(nav_width + badge_width);
+                if label.width() + 3 > beside_controls.max(rule_room) {
+                    label = format!("Upd {count}");
+                }
+                if label.width() + 3 <= available_room {
+                    label = format!(" {label} ");
+                }
             }
-            let len = label.width() + 2;
+            let len = label.width() + header_badge_gap(badge, &label);
             if len <= nav_room {
                 badge_width += len;
                 kept.push((badge, label, style));
