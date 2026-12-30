@@ -1004,7 +1004,9 @@ async function exercise(cdp) {
     await clickControl(mode, 'Comment mode');
     await until('CDP blocked required rendition CSS', () => failedStylesheets.size > 0);
     await waitText('Comment mode is unavailable');
-    assert(await shell(`!(${mode}).checked && (${passive})${vis} && !(${rendition})${vis}`));
+    assert.equal(await shell(`document.querySelector('.review-status').textContent`),
+      'Comment mode is unavailable. [STYLE-ERROR] A stylesheet failed to load. Save or copy drafts before reloading.');
+    assert(await shell(`(${mode}).disabled && !(${mode}).checked && (${passive})${vis} && !(${rendition})${vis}`));
     assert(await inFrame('/b/', `location.hash === '#later' && scrollY > 0`)());
     await closed();
     blocked = [];

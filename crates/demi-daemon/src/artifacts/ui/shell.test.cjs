@@ -235,12 +235,12 @@ function harness(meta, { pathname = `/r/${TOKEN}/`, failMount = false, captureUn
         disconnect() {
           const hadFrameFocus = focused === this.frame;
           this.frame.remove();
-          params.onState('unavailable', hadFrameFocus);
+          params.onState('unavailable', hadFrameFocus, '[PORT-CLOSE] Comment channel closed.');
         }};
       session.frame.src = params.url;
       params.host.append(session.frame);
       sessions.push(session);
-      if (failMount) params.onState('unavailable');
+      if (failMount) params.onState('unavailable', false, '[BOOT-FRAME] Could not open the comment frame.');
       return {
         show(...args) {
           shows.push({ session, args: JSON.parse(JSON.stringify(args)) });
@@ -319,7 +319,8 @@ test('read preview stays mounted until Comment mode binds and is restored after 
   app.mode.click();
   const second = app.sessions.at(-1);
   second.onState('ready');
-  first.onState('unavailable');
+  first.onState('unavailable', false, '[BOOT-EXTRA] Unexpected frame message after ready.');
+  assert.equal(app.status.textContent, '', 'a stale diagnostic cannot replace a healthy session');
   first.onPick(1);
   assert.equal(app.adds.length, 1);
   assert.equal(app.read.hidden, true);
@@ -351,14 +352,16 @@ test('absent review data, unavailable renditions, and disconnect leave passive p
   assert.equal(immediate.mode.checked, false);
   assert.equal(immediate.mode.disabled, true);
   assert.equal(immediate.read.hidden, false);
-  assert.match(immediate.status.textContent, /unavailable/);
+  assert.equal(immediate.status.textContent,
+    'Comment mode is unavailable. [BOOT-FRAME] Could not open the comment frame. Save or copy drafts before reloading.');
 
   const later = harness(meta);
   assert.equal(later.notebook.requestPick(), true);
   const session = later.sessions.at(-1);
   session.onState('ready');
   assert.equal(later.focus(), session.frame);
-  session.onState('unavailable');
+  session.disconnect();
+  assert.match(later.status.textContent, /\[PORT-CLOSE\].*Save or copy drafts before reloading/);
   session.onPick(1);
   assert.equal(later.mode.checked, false);
   assert.equal(later.read.hidden, false);
@@ -392,7 +395,7 @@ test('an editor can mark the exact current anchor without requesting a pick or s
   app.notebook.clearTarget();
   assert.deepEqual(app.marks, [{session, id: 2}, {session, id: null}]);
   assert.deepEqual(app.adds, []);
-  session.onState('unavailable');
+  session.disconnect();
   assert.equal(app.notebook.markTarget(anchor), false);
 });
 
@@ -559,6 +562,7 @@ test('Read-originated show failure restores Read and only restores focus held by
       assert.ok(app.comments.focusOptions.preventScroll);
     }
     if (disconnected) {
+      assert.match(app.status.textContent, /\[PORT-CLOSE\].*Save or copy drafts before reloading/);
       assert.equal(app.notebook.canShowTarget(), false);
       assert.equal(app.referencesHidden(), 1);
     }

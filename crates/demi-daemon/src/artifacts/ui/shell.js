@@ -321,7 +321,7 @@
       session.channel = viewer.mount({
         host, url: `/v/${bearer}/${meta.edition}/${meta.page}`,
         page: `${meta.notebook}:entry`, edition: meta.edition, nodeAt: id => nodeAt(meta.nodes, id),
-        onState(state, hadFrameFocus) {
+        onState(state, hadFrameFocus, diagnostic) {
           if (!isCurrent()) return;
           if (state !== 'ready') {
             const showing = Boolean(reveal?.sent && reveal.session === session);
@@ -332,7 +332,8 @@
             if (showing && hadFrameFocus && document.hasFocus() && document.activeElement === document.body) {
               notebook.button.focus({preventScroll: true});
             }
-            if (!showing) status.textContent = 'Comment mode is unavailable. Save or copy drafts before reloading.';
+            const summary = showing ? revealError : 'Comment mode is unavailable.';
+            status.textContent = `${summary} ${diagnostic} Save or copy drafts before reloading.`;
             return;
           }
           session.ready = true;

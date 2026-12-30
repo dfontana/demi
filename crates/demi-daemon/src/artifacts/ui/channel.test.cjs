@@ -20,6 +20,7 @@ function receiver(props = {}) {
 function setup({ nodes = [{ id: 1, kind: "paragraph", text: "a 🐈‍⬛ x" },
   { id: 2, kind: "figure", text: "caption" }], ...overrides } = {}) {
   const events = [];
+  const diagnostics = [];
   const commands = [];
   const boot = [];
   const timers = new Map();
@@ -60,7 +61,10 @@ function setup({ nodes = [{ id: 1, kind: "paragraph", text: "a 🐈‍⬛ x" },
   const handle = window.DemiReviewChannel.mount({
     host, url: "/v/sample-bearer/7/entry.html", page, edition,
     nodeAt: id => nodeAt(nodes, id),
-    onState: value => events.push(["state", value]),
+    onState(value, focus, diagnostic) {
+      events.push(["state", value]);
+      if (diagnostic !== undefined) diagnostics.push(diagnostic);
+    },
     onPick: value => events.push(["pick", value]), onSelection: value => events.push(["selection", value]),
     onShow: value => events.push(["shown", value]), ...overrides,
   });
@@ -77,7 +81,7 @@ function setup({ nodes = [{ id: 1, kind: "paragraph", text: "a 🐈‍⬛ x" },
     frame.emit("load");
     message("bound", 1);
   }
-  return { handle, events, commands, boot, ready, frame, bind, message, timers, document,
+  return { handle, events, diagnostics, commands, boot, ready, frame, bind, message, timers, document,
     focusFrame(focused = true) { document.activeElement = frame; documentFocused = focused; },
     setNow(value) { now = value; },
     get port() { return port; } };
@@ -112,6 +116,7 @@ test("waits for one load plus ready from the exact opaque frame, then exchanges 
   s.message("shown", 4, { node: 2, request: 2, visible: false });
   assert.deepEqual(plain(s.events), [["state", "ready"], ["pick", 2],
     ["selection", { node: 1, start: 2, end: 7 }], ["shown", { node: 2, visible: false }]]);
+  assert.deepEqual(s.diagnostics, []);
   assert.equal(s.handle.clear(), true);
   assert.equal(Object.hasOwn(s.commands[2], "node"), false);
   s.handle.destroy();
@@ -231,6 +236,81 @@ test("redirected origin and crossed document, edition or projection bootstrap fa
   assert.ok(s.frame.removed);
 });
 
+test("bootstrap refusals report only an exact, scoped reason with bounded context", () => {
+  const secret = "https://review.test/v/sample-bearer/notes";
+  for (const [fields, code, event] of [
+    [{ reason: "INDEX-NONTEXT" }, "INDEX-NONTEXT"], [{ reason: "INDEX-JSON" }, "INDEX-JSON"],
+    [{ reason: "NODE-COUNT", actual: 1, expected: 2 }, "NODE-COUNT"],
+    [{ reason: "NODE-PARENT", node: 2 }, "NODE-PARENT 2"],
+    [{ reason: "STYLE-TIMEOUT" }, "STYLE-TIMEOUT"], [{}, "BOOT-UNSUPPORTED"],
+    [{ reason: "INDEX-JSON", v: 2 }, "BOOT-VERSION"], [{ reason: "INDEX-JSON", edition: "8" }, "BOOT-EDITION"],
+    [{ reason: "INDEX-JSON", page: secret }, "BOOT-PAGE"],
+    [{ reason: "INDEX-JSON" }, "BOOT-ORIGIN", { origin: secret }],
+    [{ reason: "INDEX-JSON" }, "BOOT-PORT", { ports: [{}] }],
+    [{ reason: secret }, "BOOT-SHAPE"], [{ reason: "constructor" }, "BOOT-SHAPE"],
+    [{ reason: ["INDEX-JSON"] }, "BOOT-SHAPE"], [{ reason: "INDEX-JSON", text: secret }, "BOOT-SHAPE"],
+    [{ reason: "NODE-ID", node: 0 }, "BOOT-SHAPE"], [{ reason: "NODE-ID", node: 1025 }, "BOOT-SHAPE"],
+    [{ reason: "NODE-TAG", node: secret }, "BOOT-SHAPE"], [{ reason: "NODE-ID", node: 1.2 }, "BOOT-SHAPE"],
+    [{ reason: "NODE-COUNT", actual: 1026, expected: 1 }, "BOOT-SHAPE"],
+    [{ reason: "NODE-COUNT", actual: 0, expected: secret }, "BOOT-SHAPE"],
+    [{ type: "ready", reason: "INDEX-JSON" }, "BOOT-SHAPE"], [{ type: secret }, "BOOT-TYPE"],
+    [{}, "BOOT-SHAPE", { data: { unrelated: secret } }],
+  ]) {
+    const s = setup();
+    s.ready({ type: "unsupported", ...fields }, event);
+    assert.equal(s.diagnostics.length, 1);
+    assert.ok(s.diagnostics[0].startsWith(`[${code}] `), s.diagnostics[0]);
+    assert.ok(!s.diagnostics[0].includes(secret));
+    assert.ok(s.frame.removed);
+    assert.deepEqual(s.boot, []);
+  }
+  const s = setup();
+  s.ready({ type: "unsupported", reason: "NODE-COUNT", actual: 1025, expected: 1024 });
+  assert.deepEqual(s.diagnostics, ["[NODE-COUNT] Found over 1024 targets; expected 1024."]);
+});
+
+test("startup deadline preserves load and ready milestones; destruction stays silent", () => {
+  for (const [load, ready, code] of [[false, false, "BOTH"], [false, true, "LOAD"],
+    [true, false, "READY"], [true, true, "BOUND"]]) {
+    const s = setup();
+    s.ready({ type: "unsupported", reason: "INDEX-JSON" }, { source: {} });
+    if (load) s.frame.emit("load");
+    if (ready) s.ready();
+    const [deadline] = s.timers.values();
+    assert.equal(deadline.ms, 10000);
+    deadline.fn();
+    assert.ok(s.diagnostics[0].startsWith(`[WAIT-${code}]`));
+    assert.ok(s.frame.removed);
+    assert.equal(s.timers.size, 0);
+  }
+  const s = setup();
+  const [deadline] = s.timers.values();
+  s.handle.destroy();
+  deadline.fn();
+  assert.deepEqual(s.diagnostics, []);
+});
+
+test("a second frame event, failed bind and lost channel are distinct terminal failures", () => {
+  for (const [action, code] of [
+    [s => s.ready(), "BOOT-EXTRA"], [s => s.frame.emit("load"), "BOOT-RELOAD"],
+    [s => s.message("pick", 1), "BIND-REPLY"], [s => s.message("bound", 2), "BIND-ENVELOPE"],
+    [s => s.port.emit("close"), "BIND-CLOSE"], [s => s.port.onmessageerror({}), "BIND-DECODE"],
+    [s => { s.message("bound", 1); s.message("pick", 2, { node: "x" }); }, "PORT-MESSAGE"],
+    [s => { s.message("bound", 1); s.message("pick", 3); }, "PORT-ENVELOPE"],
+    [s => { s.message("bound", 1); s.port.onmessageerror({}); }, "PORT-DECODE"],
+    [s => { s.message("bound", 1); s.handle.captureSelection(() => {}); [...s.timers.values()][0].fn(); }, "WAIT-SELECTION"],
+  ]) {
+    const s = setup();
+    s.ready();
+    s.frame.emit("load");
+    action(s);
+    s.port.emit("close");
+    assert.ok(s.port.closed && s.frame.removed);
+    assert.equal(s.diagnostics.length, 1);
+    assert.ok(s.diagnostics[0].startsWith(`[${code}] `), s.diagnostics[0]);
+  }
+});
+
 test("rejects forged envelopes, extraneous fields, duplicate sequences, and split graphemes", () => {
   for (const [type, seq, fields, event] of [
     ["pick", 2, { node: 1, generation: "f".repeat(32) }], ["pick", 2, { node: 1, edition: "8" }],
@@ -284,7 +364,7 @@ test("disconnect reports whether the exact removed iframe had document focus", (
     if (focused !== null) s.focusFrame(focused);
     s.port.emit("close");
     assert.equal(s.document.activeElement, null);
-    assert.deepEqual(states, [["ready"], ["unavailable", focused === true]]);
+    assert.deepEqual(states, [["ready"], ["unavailable", focused === true, "[PORT-CLOSE] Comment channel closed."]]);
     assert.deepEqual(s.commands, [], "focus provenance stays in the shell, off the wire");
   }
 });

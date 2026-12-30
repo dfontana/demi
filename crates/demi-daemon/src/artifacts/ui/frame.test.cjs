@@ -49,8 +49,10 @@ const textNode = data => ({ nodeType: 3, data });
 
 function fixture(options = {}) {
   const html = element("html", null, options.outline ? { "data-demi-outline-only": "" } : {});
+  if (options.bootError) html.hasAttribute = () => { throw new Error("private startup failure"); };
   const body = element("body", html);
-  const opening = element("p", body, { "data-demi-node": "1" });
+  const opening = element("p", body, { "data-demi-node": options.badMark ? "private marker" : "1" });
+  if (options.badNamespace) opening.namespaceURI = "http://www.w3.org/2000/svg";
   const canonical = "The sample 🐈‍⬛";
   const text = { nodeType: 3, parentElement: opening, data: options.nested ? "The " : canonical };
   opening.children.push(text);
@@ -77,9 +79,13 @@ function fixture(options = {}) {
   ];
   if (options.badParent) records[2].parent = 1;
   if (options.badTag) records[0].tag = "th";
+  if (options.badKind) records[0].kind = "private kind";
+  if (options.badRecordId) records[0].id = 99;
+  if (options.badRecordText) records[0].text = null;
+  if (options.badLineMark) lines[0].setAttribute("data-demi-line", "private line");
   if (options.badText) records[0].text += "missing";
   const template = Object.assign(element("template", body, { "data-demi-manifest": "" }), options.templateProps);
-  const raw = JSON.stringify(records);
+  const raw = options.manifestText ?? JSON.stringify(records);
   const childNodes = options.manifestChildren?.(raw) ?? [textNode(raw)];
   template.content = { childNodes, firstChild: childNodes[0] ?? null };
   const bootstrap = [];
@@ -102,7 +108,7 @@ function fixture(options = {}) {
     CSS: options.noHighlight ? {} : { highlights }, Highlight: class { constructor(range) { this.range = range; } },
   });
   if (options.topLevel) window.parent = window;
-  const styleSheet = { sheet: {}, remove() { this.removed = true; } };
+  const styleSheet = { sheet: options.noMarkSheet ? null : {}, remove() { this.removed = true; } };
   const links = Array.from({ length: options.styleCount ?? 1 }, (_, i) => {
     const attributes = options.legacyCss ? { href: "old.css" }
       : { "data-demi-style": options.badStylePath ? "//remote.test/x.css" : `../media/style${i}.css` };
@@ -130,7 +136,7 @@ function fixture(options = {}) {
     querySelectorAll(selector) {
       if (selector === 'link[rel="stylesheet"]') return links;
       assert.equal(selector, "[data-demi-node]");
-      return marked;
+      return options.markedOverride ?? marked;
     },
   });
   document.activeElement = body;
@@ -232,7 +238,7 @@ function picked(f) { return f.replies.filter(message => message.type === "pick")
 test("top-level review never binds; only expected origin and actual parent can bind", () => {
   assert.deepEqual(fixture({ topLevel: true }).bootstrap, []);
   const f = fixture();
-  assert.equal(f.bootstrap[0][0].type, "ready");
+  assert.deepEqual({ ...f.bootstrap[0][0] }, { type: "ready", ...identity });
   assert.equal(f.bootstrap[0][1], origin);
   f.bind({ source: {} });
   f.bind({ origin: "http://stranger.test" });
@@ -327,6 +333,40 @@ test("only positive load of every checked stylesheet enables the rendition", () 
     g.links[1].emit("load");
     assert.equal(g.bootstrap.length, 1);
     assert.equal(g.bootstrap[0][0].type, "unsupported");
+  }
+});
+
+test("unsupported diagnostics identify the failed startup check without echoing input or errors", () => {
+  const cases = [
+    ["BOOT-OUTLINE", { outline: true }],
+    ["BOOT-ERROR", { bootError: true }],
+    ["INDEX-TEMPLATE", { templateProps: { localName: "div" } }],
+    ["INDEX-NONTEXT", { manifestChildren: raw => [textNode(raw), { nodeType: 1, data: "private input" }] }],
+    ["INDEX-SIZE", { manifestChildren: () => [textNode("x".repeat(256 * 1024 + 1))] }],
+    ["INDEX-JSON", { manifestText: "private invalid JSON" }],
+    ["INDEX-RECORDS", { manifestText: "null" }],
+    ["NODE-COUNT", { markedOverride: Array(1_027).fill(null) }, { actual: 1_025, expected: 3 }],
+    ["NODE-ID", { badRecordId: true }, { node: 1 }],
+    ["NODE-MARK", { badMark: true }, { node: 1 }],
+    ["NODE-PLACE", { badNamespace: true }, { node: 1 }],
+    ["NODE-TAG", { badTag: true }, { node: 1 }],
+    ["NODE-KIND", { badKind: true }, { node: 1 }],
+    ["NODE-TEXT", { badRecordText: true }, { node: 1 }],
+    ["NODE-LINE", { lines: ["line"], badLineMark: true }, { node: 1 }],
+    ["NODE-PARENT", { badParent: true }, { node: 3 }],
+    ["STYLE-COUNT", { styleCount: 129 }],
+    ["STYLE-PATH", { badStylePath: true }],
+    ["STYLE-SHEET", { noCss: true }],
+    ["STYLE-ERROR", { delayCss: true }, undefined, f => f.links[0].emit("error")],
+    ["STYLE-TIMEOUT", { delayCss: true }, undefined, f => f.expireStyles()],
+    ["STYLE-MARK", { styleCount: 0, noMarkSheet: true }],
+  ];
+  for (const [reason, options, detail = {}, fail = () => {}] of cases) {
+    const f = fixture(options);
+    fail(f);
+    assert.deepEqual(f.bootstrap.map(([message]) => ({ ...message })),
+      [{ type: "unsupported", ...identity, reason, ...detail }], reason);
+    assert.equal(f.bootstrap[0][1], origin, reason);
   }
 });
 

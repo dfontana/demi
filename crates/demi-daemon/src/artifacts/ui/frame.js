@@ -55,36 +55,45 @@
   let active = false;
   let stopped = false;
 
-  function manifest() {
+  function manifestFailure() {
     // The only handle is the trusted current script's immediately preceding template.
     const template = current.previousElementSibling;
     if (!template || template.localName !== "template" || template.namespaceURI !== "http://www.w3.org/1999/xhtml"
-      || !template.hasAttribute("data-demi-manifest")) return false;
+      || !template.hasAttribute("data-demi-manifest")) return { reason: "INDEX-TEMPLATE" };
     // HTML parsers can split long template text into adjacent Text nodes.
     let raw = "";
     for (const chunk of template.content.childNodes) {
-      if (chunk.nodeType !== Node.TEXT_NODE || raw.length + chunk.data.length > 256 * 1024) return false;
+      if (chunk.nodeType !== Node.TEXT_NODE) return { reason: "INDEX-NONTEXT" };
+      if (raw.length + chunk.data.length > 256 * 1024) return { reason: "INDEX-SIZE" };
       raw += chunk.data;
     }
     let records;
-    try { records = JSON.parse(raw); } catch { return false; }
-    if (!Array.isArray(records) || records.length > MAX_NODES) return false;
+    try { records = JSON.parse(raw); } catch { return { reason: "INDEX-JSON" }; }
+    if (!Array.isArray(records) || records.length > MAX_NODES) return { reason: "INDEX-RECORDS" };
     const marked = document.querySelectorAll("[data-demi-node]");
-    if (marked.length !== records.length) return false;
+    if (marked.length !== records.length) {
+      return { reason: "NODE-COUNT", actual: Math.min(marked.length, MAX_NODES + 1), expected: records.length };
+    }
     for (const [i, record] of records.entries()) {
       const el = marked[i];
-      const id = i + 1;
-      if (!record || record.id !== id || el.getAttribute("data-demi-node") !== String(id)
-        || el.namespaceURI !== "http://www.w3.org/1999/xhtml" || !document.body.contains(el)
-        || el.localName !== record.tag || !recipes.get(record.kind)?.includes(record.tag)
-        || typeof record.text !== "string" || record.text.length > MAX_TEXT
-        || (el.localName === "span" && el.getAttribute("data-demi-line") !== String(record.line))
-        || (closest(el.parentElement)?.id ?? null) !== record.parent) return false;
-      const item = { id, el, kind: record.kind, text: record.text, line: record.line };
-      nodes.set(id, item);
+      const node = i + 1;
+      if (!record || record.id !== node) return { reason: "NODE-ID", node };
+      if (el.getAttribute("data-demi-node") !== String(node)) return { reason: "NODE-MARK", node };
+      if (el.namespaceURI !== "http://www.w3.org/1999/xhtml" || !document.body.contains(el)) {
+        return { reason: "NODE-PLACE", node };
+      }
+      if (el.localName !== record.tag) return { reason: "NODE-TAG", node };
+      if (!recipes.get(record.kind)?.includes(record.tag)) return { reason: "NODE-KIND", node };
+      if (typeof record.text !== "string" || record.text.length > MAX_TEXT) return { reason: "NODE-TEXT", node };
+      if (el.localName === "span" && el.getAttribute("data-demi-line") !== String(record.line)) {
+        return { reason: "NODE-LINE", node };
+      }
+      if ((closest(el.parentElement)?.id ?? null) !== record.parent) return { reason: "NODE-PARENT", node };
+      const item = { id: node, el, kind: record.kind, text: record.text, line: record.line };
+      nodes.set(node, item);
       ids.set(el, item);
     }
-    return true;
+    return null;
   }
 
   function closest(el) {
@@ -756,10 +765,10 @@
     announce("bound");
   }
 
-  function unsupported() {
+  function unsupported(details) {
     if (stopped) return;
     stop();
-    parentWindow.postMessage({ type: "unsupported", v: V, page, edition }, origin);
+    parentWindow.postMessage({ type: "unsupported", v: V, page, edition, ...details }, origin);
   }
 
   function ready() {
@@ -767,7 +776,7 @@
     finishStyles();
     markSheet = document.createElement("style");
     document.head.append(markSheet);
-    if (!markSheet.sheet) return unsupported();
+    if (!markSheet.sheet) return unsupported({ reason: "STYLE-MARK" });
     window.addEventListener("message", onBind);
     bindingTimeout = setTimeout(stop, 10000);
     parentWindow.postMessage({ type: "ready", v: V, page, edition }, origin);
@@ -776,10 +785,12 @@
   function start() {
     if (stopped) return;
     try {
-      if (document.documentElement.hasAttribute("data-demi-outline-only") || !manifest()) return unsupported();
+      if (document.documentElement.hasAttribute("data-demi-outline-only")) return unsupported({ reason: "BOOT-OUTLINE" });
+      const indexFailure = manifestFailure();
+      if (indexFailure) return unsupported(indexFailure);
       const links = document.querySelectorAll('link[rel="stylesheet"]');
       if (!links.length) return ready();
-      if (links.length > 128) return unsupported();
+      if (links.length > 128) return unsupported({ reason: "STYLE-COUNT" });
       const resources = [];
       for (const link of links) {
         const relative = link.getAttribute("data-demi-style");
@@ -787,7 +798,7 @@
         // response CSP and router additionally enforce the exact edition prefix.
         if (link.hasAttribute("href") || relative === null || relative.length > 261
           || !/^(?:\.\.\/){0,7}(?:[a-z0-9_-][a-z0-9_.-]{0,63}\/){0,7}[a-z0-9_-][a-z0-9_.-]{0,59}\.css$/i.test(relative)) {
-          return unsupported();
+          return unsupported({ reason: "STYLE-PATH" });
         }
         resources.push({ link, relative });
       }
@@ -796,20 +807,21 @@
         const loaded = () => {
           if (stopped) return;
           // A non-null sheet alone does NOT prove a successful resource load.
-          if (!link.sheet) return unsupported();
+          if (!link.sheet) return unsupported({ reason: "STYLE-SHEET" });
           if (--remaining === 0) ready();
         };
         link.addEventListener("load", loaded, { once: true });
-        link.addEventListener("error", unsupported, { once: true });
+        const errored = () => unsupported({ reason: "STYLE-ERROR" });
+        link.addEventListener("error", errored, { once: true });
         removeStyleListeners.push(() => {
           link.removeEventListener("load", loaded);
-          link.removeEventListener("error", unsupported);
+          link.removeEventListener("error", errored);
         });
       }
-      styleTimeout = setTimeout(unsupported, STYLE_TIMEOUT);
+      styleTimeout = setTimeout(() => unsupported({ reason: "STYLE-TIMEOUT" }), STYLE_TIMEOUT);
       for (const { link, relative } of resources) link.setAttribute("href", relative);
     } catch {
-      unsupported();
+      unsupported({ reason: "BOOT-ERROR" });
     }
   }
 
