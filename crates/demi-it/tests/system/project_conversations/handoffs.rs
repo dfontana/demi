@@ -426,6 +426,57 @@ fn refused_reply_without_a_new_pi_turn_preserves_the_exact_handoff() {
 }
 
 #[test]
+fn deleting_a_held_workspace_lead_retires_private_reports_and_keeps_reviewed_files() {
+    let mut world = World::sandbox();
+    enable_worker_witness(&mut world);
+    world.start_daemon(&[]);
+    let repo = world.init_repo("private", "plan", "original", true);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = world.agent_client(&root).id(
+        "agents.spawn",
+        json!({"role":"worker","name":LEAD,"cwd":repo,"workspace":{"kind":"isolated","base":"main"}}),
+    );
+    let row = owner.idle(&lead);
+    let dir = std::path::Path::new(row["cwd"].as_str().unwrap());
+    let jj = row["jjWorkspace"].as_str().unwrap();
+    transfer(&mut owner, &root, &lead, "project.takeQuiet", 0);
+    held_report(
+        &world,
+        &mut owner,
+        &lead,
+        1,
+        "Outcome: complete\nAudit finished.",
+    );
+    assert_eq!(checkpoints(&mut owner, &root)[0]["turn"], 1);
+    held_report(&world, &mut owner, &lead, 2, BLOCKED);
+    let blocked = handoff(&mut owner, &root, &lead, 2, true);
+    world.ok(&["agent", "stop", &lead]);
+    owner.until(&lead, "parked", |row| row["lifecycle"]["state"] == "parked");
+    let mut tui = open_tui(&world);
+    choose_project(&mut tui, LEAD);
+    show(&mut tui, "You handling");
+    tui.key(b" ad");
+    show(&mut tui, "Forget workspace; keep files");
+    show(&mut tui, &lead);
+    show(&mut tui, jj);
+    tui.key(b"f");
+    show(&mut tui, "Deleted Atlas.");
+    show(&mut tui, "Workspace forgotten; files kept at");
+    tui.key(ESC);
+    wait_recipient(&mut tui, "director");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("plan")).unwrap(),
+        "original"
+    );
+    assert!(!world.jj(&repo, &["workspace", "list"]).contains(jj));
+    assert_eq!(checkpoints(&mut owner, &root), json!([]));
+    assert!(owner.request(DISMISS, blocked).is_err());
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    assert!(tui.quit().success());
+}
+
+#[test]
 fn newer_work_fences_old_gestures_and_updates_never_consume_handoffs() {
     let (world, mut owner, root, lead) = setup();
     transfer(&mut owner, &root, &lead, "project.takeQuiet", 0);

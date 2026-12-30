@@ -716,6 +716,25 @@ impl Registry {
     }
 }
 
+/// Retire the exact lead in the agent deletion transaction, not by handing
+/// it back. The outcome belongs to the hold; operation receipts outlive it.
+pub(super) fn retire_lead_on(c: &Connection, lead: &AgentId) -> std::result::Result<(), TxError> {
+    // An Answer Once relay can move from queued to attempting after RPC
+    // admission. Once attempting, it owns the same fence as a return note.
+    if pending_project_note_on(c, lead, false)?.is_some() {
+        return Err(
+            "project delivery pending; wait for it to settle before removing the lead".into(),
+        );
+    }
+    c.execute(
+        "UPDATE project_answer_notes SET note_state='unconfirmed',note=NULL
+         WHERE lead_id=?1 AND note_state='queued'",
+        [&lead.0],
+    )?;
+    c.execute("DELETE FROM project_authority WHERE lead_id=?1", [&lead.0])?;
+    Ok(())
+}
+
 pub(super) fn director_has_boundary_on(
     c: &Connection,
     director: &AgentId,

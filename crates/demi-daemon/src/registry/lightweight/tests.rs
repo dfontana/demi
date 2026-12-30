@@ -111,6 +111,10 @@ fn owner_hold_and_first_intent_are_durable_and_retry_never_readmits() {
     );
     assert_eq!(reg.queue().unwrap().len(), 1);
     reg.remove_agent(&a.id).unwrap();
+    drop(reg);
+    let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+    assert!(!reg.director_has_boundary(&d.id).unwrap());
+    assert!(!reg.project_epochs().unwrap().contains_key(&a.id));
     assert!(!reg.is_lightweight_lead(&a.id).unwrap());
     let status = ProjectCreateStatusParams {
         director_id: d.id.clone(),

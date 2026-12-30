@@ -940,6 +940,7 @@ mod tests {
                 .is_err(),
             "repo membership is not a parent edge"
         );
+        reg.remove_agent(&"a-child".into()).unwrap();
         reg.remove_agent(&a.id).unwrap();
         assert!(reg.repo_threads(Some(&a.id), query.clone()).is_err());
         assert_eq!(reg.repo_threads(None, query).unwrap().items.len(), 1);

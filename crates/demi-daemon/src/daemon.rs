@@ -321,6 +321,7 @@ impl Daemon {
         {
             return Err("the agent has a live or unproven session writer or active lease; stop it before removal".into());
         }
+        let _removal = self.reg.begin_removal(id)?;
         // Its children report to it: removing it would orphan them.
         let children: Vec<String> = self
             .reg

@@ -60,6 +60,7 @@ impl RemoveDialog {
 #[derive(PartialEq, Eq)]
 struct RemovePlan {
     lifecycle: Lifecycle,
+    draft_revision: Option<u64>,
     primary: Option<AgentId>,
     parent: Option<AgentId>,
     workspace: Option<WorkspaceId>,
@@ -81,6 +82,12 @@ impl RemovePlan {
             surface::field("Agent ID", &id.0),
             "Remove the agent record and Demi logs.".into(),
         ];
+        if self.draft_revision.is_some() {
+            lines.push(Line::styled(
+                "Discard local drafts and stash for this chat.",
+                surface::CONSEQUENCE,
+            ));
+        }
         if files {
             lines.push(Line::styled(
                 "Permanently delete eligible Demi-owned workspace files and its disposable cache.",
@@ -106,7 +113,7 @@ impl RemovePlan {
                 &self.cwd.display().to_string(),
             ));
         } else {
-            lines.push("No Demi workspace (shared checkout). Files stay.".into());
+            lines.push("No Demi workspace. Files stay.".into());
         }
         lines
     }
@@ -225,6 +232,7 @@ impl App {
         }
         Ok(RemovePlan {
             lifecycle: row.lifecycle.clone(),
+            draft_revision: self.remove_draft_revision(&row.id),
             parent: row.parent_id.clone(),
             primary: if row.role == Role::Director {
                 self.primary_director_id.clone()
@@ -239,6 +247,17 @@ impl App {
             users,
             unavailable,
         })
+    }
+
+    fn remove_draft_revision(&self, id: &AgentId) -> Option<u64> {
+        if !self.desk_chat_draft_present(id) {
+            return None;
+        }
+        if self.editor_agent.as_ref() == Some(id) {
+            Some(self.editor_revision)
+        } else {
+            self.drafts.get(id).map(|draft| draft.revision)
+        }
     }
 
     fn remove_review_current(&self, dialog: &RemoveDialog, plan: &RemovePlan) -> bool {
@@ -360,6 +379,20 @@ impl App {
             .map_or_else(|| self.agent_name(id), |d| d.name.clone());
         let shown = safe_inline(&name);
         let ok = result.is_ok();
+        // RowRemoved may already have switched to General. Only a positive
+        // receipt for the reviewed draft can discard it, never a newer edit.
+        if ok
+            && let Some(dialog) = &self.remove
+            && dialog.id == *id
+            && let Stage::Pending(plan, selected) = &dialog.stage
+            && *selected == choice
+            && let Some(revision) = plan.draft_revision
+            && self.remove_draft_revision(id) == Some(revision)
+        {
+            self.clear_chat_revision(id, revision);
+            self.prompt_stashes.remove(id);
+            self.discard_removed_chat_attachments(id);
+        }
         let unconfirmed = matches!(result, Err(OperationError::Unconfirmed(_)));
         let lines = match result {
             Err(OperationError::NotAttempted(error)) => vec![format!(
@@ -633,7 +666,7 @@ impl App {
 fn workspace_receipt(choice: RemoveChoice, result: &RemoveResult) -> String {
     let Some(path) = &result.workspace_path else {
         return if result.workspace_id.is_none() {
-            "No Demi workspace; shared checkout kept.".into()
+            "No Demi workspace. Files kept.".into()
         } else {
             "No workspace directory was reported by the removal receipt.".into()
         };

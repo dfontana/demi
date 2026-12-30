@@ -2611,6 +2611,93 @@ fn director_can_reap_a_previously_registered_direct_lead_only_through_combined_r
     assert!(!world.rows().iter().any(|row| row["id"] == lead_id));
 }
 
+#[test]
+fn owner_removes_a_stopped_taken_workspace_lead_without_handback() {
+    const PRIVATE: &str = "Owner-only check after taking over.";
+    const RESULT: &str = "Private result retained by the owner.";
+    let mut world = World::for_workspace_api();
+    world.expect_prompt(PRIVATE, RESULT);
+    world.start_daemon(&[]);
+    let repo = world.bookmarked_repo("owner-taken-remove");
+    let mut owner = world.client();
+    let root = common::ensure_director(&mut owner);
+    let mut director = world.agent_client(&root);
+    for (name, operation) in [
+        ("lead", "01M9TH7A28JVDZ30P89K9R0037"),
+        ("kept", "01M9TH7A28JVDZ30P89K9R0038"),
+    ] {
+        let id = director.id(
+            "agents.spawn",
+            json!({"role":"worker", "cwd":repo, "name":name,
+                   "workspace":{"kind":"isolated", "base":"main"}}),
+        );
+        let row = owner.idle(&id);
+        let workspace = PathBuf::from(row["cwd"].as_str().unwrap());
+        let jj_name = row["jjWorkspace"].as_str().unwrap();
+        let taken = owner.ok(
+            "project.takeQuiet",
+            json!({"leadId":id, "directorId":root, "expectedRevision":0, "operationId":operation}),
+        );
+        assert_eq!(taken["authority"]["handler"], "owner");
+        owner.ok(
+            "agents.send",
+            json!({"id":id, "text":PRIVATE, "authority":{"leadId":id, "revision":1}}),
+        );
+        assert!(common::wait(|| owner.ok("agents.result", json!({"id":id}))
+            ["text"]
+            == RESULT));
+        world.ok(&["agent", "stop", &id, "--kill"]);
+        owner.until(&id, "stop before deletion", |row| {
+            row["lifecycle"]["state"] == "stopped"
+        });
+        assert!(
+            director
+                .request("agents.remove", json!({"id":id, "workspace":"forget"}))
+                .is_err()
+        );
+        let keep = name == "kept";
+        if keep {
+            let output = world.ok(&["agent", "remove", &id, "--keep-workspace"]);
+            assert!(
+                output.contains(&format!("Workspace kept at {}.", workspace.display())),
+                "{output}"
+            );
+        } else {
+            // Substituting the checkout must fail closed, even for its owner.
+            let moved = workspace.with_extension("saved");
+            fs::rename(&workspace, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &workspace).unwrap();
+            let refused = world.demi(&["agent", "remove", &id]);
+            assert!(!refused.status.success());
+            assert!(
+                String::from_utf8_lossy(&refused.stderr).contains("not a Demi-created workspace")
+            );
+            assert_eq!(
+                owner.ok("project.authority", json!({"leadId":id}))["authority"],
+                taken["authority"]
+            );
+            assert_eq!(owner.ok("agents.result", json!({"id":id}))["text"], RESULT);
+            assert!(director.request("agents.result", json!({"id":id})).is_err());
+            assert!(workspace.is_symlink() && moved.is_dir());
+            fs::remove_file(&workspace).unwrap();
+            fs::rename(moved, &workspace).unwrap();
+            assert_eq!(world.ok(&["agent", "remove", &id]), "lead: removed\n");
+        }
+        assert_eq!(workspace.is_dir(), keep);
+        assert_eq!(
+            world.jj(&repo, &["workspace", "list"]).contains(jj_name),
+            keep
+        );
+        assert!(!world.rows().iter().any(|row| row["id"] == id));
+        let status = owner.ok(
+            "project.authority",
+            json!({"leadId":id, "operationId":operation}),
+        );
+        assert!(status["authority"].is_null());
+        assert_eq!(status["receipt"], taken);
+    }
+}
+
 /// `demi agent remove lead kid` removes leaf first, whatever the order given, and
 /// disposes the registered workspace only when it reaches its creator.
 #[test]

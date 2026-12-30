@@ -10521,7 +10521,7 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
             Some("not the recorded workspace creator"),
         ),
         ("forgotten", "kD", Some("no live JJ registration")),
-        ("shared", "k", Some("shared checkout")),
+        ("shared", "k", Some("No Demi workspace. Files stay.")),
     ] {
         let mut app = app();
         app.agents.extend([

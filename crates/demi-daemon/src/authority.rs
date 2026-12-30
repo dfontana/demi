@@ -106,7 +106,9 @@ impl Drop for Replacement {
 pub(crate) enum Action<'a> {
     Read,
     Mutate,
-    Remove,
+    Remove {
+        owner: bool,
+    },
     Send {
         fence: Option<&'a AuthorityFence>,
         legacy_cli: bool,
@@ -171,7 +173,10 @@ impl Coordinator {
             Some(a) if a.handler == ProjectHandler::Owner || s.switching.contains(&a.lead_id) => {
                 same_branch(&a, reg.authority(caller)?.as_ref())
             }
-            _ => true,
+            Some(_) => true,
+            // A list snapshot can predate deletion. Missing authority is
+            // not permission to return a formerly private row.
+            None => reg.agent_exists(target)?,
         })
     }
 
@@ -220,6 +225,11 @@ impl Coordinator {
             return Err("artifact feedback requires a checked viewer submission".into());
         }
         let to = reg.authority(target)?;
+        // A request push can already hold the body from a prior snapshot.
+        // Don't admit it as unscoped after its source disappears.
+        if to.is_none() && matches!(action, Action::Read) && !reg.agent_exists(target)? {
+            return Err("agent is no longer registered".into());
+        }
         let from = caller.map(|id| reg.authority(id)).transpose()?.flatten();
         let mut leads = Vec::new();
         let mut actors = Vec::new();
@@ -257,9 +267,11 @@ impl Coordinator {
                     return Err("retry after private run".into());
                 }
             }
-            if matches!(action, Action::Remove) && target == &a.lead_id {
-                if a.handler == ProjectHandler::Owner {
-                    return Err("hand back this project before removing its lead".into());
+            if let Action::Remove { owner } = action
+                && target == &a.lead_id
+            {
+                if a.handler == ProjectHandler::Owner && !owner {
+                    return Err("only the owner can remove a directly handled project lead".into());
                 }
                 if let Some(note) = reg.pending_project_note(&a.lead_id)? {
                     let director = reg.require_agent(&a.director_id)?;

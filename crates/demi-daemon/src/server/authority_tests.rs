@@ -1,5 +1,6 @@
 use super::*;
 
+mod deletion;
 mod live;
 use crate::daemon::test_support::{
     director_record, install_handle, question, record, scratch_daemon, settle,

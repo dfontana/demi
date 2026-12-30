@@ -427,6 +427,10 @@ impl App {
         }
     }
 
+    pub(super) fn discard_removed_chat_attachments(&mut self, id: &AgentId) {
+        self.attachments.drafts.remove(id);
+    }
+
     pub(super) fn forget_empty_attachment_draft(&mut self, id: &AgentId) {
         if !self.has_attachment_refs(id) && !self.attachment_check_exists(id) {
             self.attachments.drafts.remove(id);

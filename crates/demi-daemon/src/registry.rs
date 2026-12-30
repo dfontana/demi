@@ -430,12 +430,24 @@ impl From<&WorkspaceRecord> for crate::workspace::Plan {
 pub struct Registry {
     conn: Mutex<Connection>,
     pub(crate) coordination: crate::authority::Coordinator,
+    removing: Mutex<HashSet<AgentId>>,
     /// What each harness process last reported: shown in rows, never
     /// persisted or inherited.
     live: Mutex<HashMap<AgentId, Live>>,
     /// Workspace staleness (M3-02) as Demi last observed it: in memory only.
     /// After a restart the check before each turn finds it again.
     stale: Mutex<HashSet<WorkspaceId>>,
+}
+
+pub(crate) struct Removal<'a> {
+    registry: &'a Registry,
+    id: &'a AgentId,
+}
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        self.registry.removing.lock().unwrap().remove(self.id);
+    }
 }
 
 /// Characters of each queued message a row carries (its first line).
@@ -656,6 +668,7 @@ impl Registry {
         Ok(Registry {
             conn: Mutex::new(conn),
             coordination: Default::default(),
+            removing: Mutex::default(),
             live: Mutex::default(),
             stale: Mutex::default(),
         })
@@ -785,6 +798,14 @@ impl Registry {
         let conflict = self.with_tx(|tx| {
             if primary_director && Self::primary_director_on(tx)?.is_some() {
                 return Err("the primary director already exists".into());
+            }
+            // Placement can await external work after resolving its caller.
+            // Never commit a new child after that parent was removed.
+            if let Some(parent) = &a.parent_id
+                && (self.removing.lock().unwrap().contains(parent)
+                    || !Self::agent_exists_on(tx, parent)?)
+            {
+                return Err("dispatch parent is being or has been removed".into());
             }
             // Check the exact unique key in the insertion transaction, before
             // writing any workspace intent. Never resolve an ID prefix here.
@@ -1047,14 +1068,16 @@ impl Registry {
         })
     }
 
+    fn agent_exists_on(c: &Connection, id: &AgentId) -> rusqlite::Result<bool> {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+            [&id.0],
+            |r| r.get(0),
+        )
+    }
+
     pub(crate) fn agent_exists(&self, id: &AgentId) -> Result<bool> {
-        self.with(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
-                [&id.0],
-                |r| r.get(0),
-            )
-        })
+        self.with(|c| Self::agent_exists_on(c, id))
     }
 
     /// Live subtree checks for RPC reach and default waits share the same
@@ -1742,6 +1765,16 @@ impl Registry {
         )
     }
 
+    /// Fence child registration before checking children or touching files.
+    /// A dispatch that already passed the fence holds the registry transaction,
+    /// so the child check will see it. A later one must still prove its parent.
+    pub(crate) fn begin_removal<'a>(&'a self, id: &'a AgentId) -> Result<Removal<'a>> {
+        if !self.removing.lock().unwrap().insert(id.clone()) {
+            return Err("agent removal already in progress".into());
+        }
+        Ok(Removal { registry: self, id })
+    }
+
     /// Delete only registry metadata. Harness sessions and workspaces are separate.
     /// The durable primary director is protected here as well as in the daemon
     /// API; callers may only remove a peer root through ordinary removal.
@@ -1759,13 +1792,16 @@ impl Registry {
             {
                 return Err("the primary director identity is missing; refusing director removal".into());
             }
-            // A dormant peer can be removed while a client creates a lead.
-            // The outer daemon check alone cannot prevent an orphan here.
-            if agent.as_ref().is_some_and(AgentRecord::is_root_director)
-                && tx.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN lightweight_leads l ON l.lead_id=a.id WHERE a.parent_id=?1)", [&id.0], |r| r.get::<_, bool>(0))?
-            {
-                return Err("the director still has children; remove them first".into());
+            // Project creation or an admitted dispatch can race the actor's
+            // child check. Never orphan a child or retire its private boundary.
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE parent_id=?1)",
+                [&id.0],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err("the agent still has children; remove them first".into());
             }
+            authority::retire_lead_on(tx, id)?;
             tx.execute(
                 "DELETE FROM request_routes WHERE request_id IN
                  (SELECT id FROM requests WHERE agent_id = ?1)",

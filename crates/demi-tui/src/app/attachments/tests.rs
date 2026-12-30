@@ -572,6 +572,60 @@ fn refusal_keeps_draft_and_uncertainty_cannot_be_bypassed_by_edit_or_detach() {
 }
 
 #[test]
+fn deletion_only_discards_the_reviewed_chat_drafts_on_a_confirmed_receipt() {
+    use demi_protocol::agent::Lifecycle;
+    use demi_protocol::history::RemoveResult;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    for outcome in ["refusal", "unconfirmed", "newer edit", "success"] {
+        let (mut app, _feed) = setup();
+        let first = attach(&mut app).draft;
+        app.selected = Some("agent-b".into());
+        app.sync_editor_agent();
+        app.editor.set_text("private stash");
+        app.stash_current_prompt();
+        let second = attach(&mut app).draft;
+        app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
+        app.open_remove();
+        Terminal::new(TestBackend::new(54, 28))
+            .unwrap()
+            .draw(|frame| app.draw(frame))
+            .unwrap();
+        press(&mut app, KeyCode::Enter);
+        let Some(Work::Remove { id, choice }) = app.pending.take() else {
+            panic!("expected the reviewed deletion");
+        };
+        assert_eq!(id, second.id);
+        if outcome == "newer edit" {
+            app.editor.set_text("new text");
+            app.editor_revision += 1;
+        }
+        app.selected = Some(first.id.clone());
+        app.sync_editor_agent();
+        let result = match outcome {
+            "refusal" => Err(OperationError::Refused("still busy".into())),
+            "unconfirmed" => Err(OperationError::Unconfirmed("disconnected".into())),
+            _ => Ok(RemoveResult {
+                workspace_id: None,
+                workspace_path: None,
+                jj_workspace: None,
+                workspace_forgotten: false,
+            }),
+        };
+        app.removed(&id, choice, result);
+        assert!(app.has_attachment_draft_identity(&first));
+        assert_eq!(
+            app.has_attachment_draft_identity(&second),
+            outcome != "success"
+        );
+        assert_eq!(app.prompt_stashes.contains_key(&id), outcome != "success");
+        if outcome == "newer edit" {
+            assert_eq!(app.drafts[&id].editor.text(), "new text");
+        }
+    }
+}
+
+#[test]
 fn file_only_draft_is_not_stashed_taken_back_or_lost_without_quit_confirmation() {
     let (mut app, _feed) = setup();
     let target = attach(&mut app);

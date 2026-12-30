@@ -271,6 +271,80 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
 }
 
 #[test]
+fn delete_owner_held_discussion_without_handing_back_or_prompting_general() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let mut director = world.agent_client(&root);
+    world.expect_prompt("Quiet sketch", "Private draft ready.");
+    let mut tui = mobile(&world);
+    tui.key(b"i");
+    tui.paste(GENERAL_DRAFT.as_bytes());
+    show(&mut tui, GENERAL_DRAFT);
+    transcript_focus(&mut tui);
+    new_project(&mut tui, b" n");
+    tui.paste(b"Quiet sketch");
+    tui.key(b"\r");
+    wait_recipient(&mut tui, "Quiet sketch");
+    show(&mut tui, "Private draft ready.");
+    let lead = one_project(&mut owner, &root, "Quiet sketch");
+    owner.idle(&lead);
+    let held = authority(&mut owner, &lead);
+    assert_eq!(held["handler"], "owner");
+    transcript_focus(&mut tui);
+    tui.key(b"i");
+    tui.paste(b"Unsent private sketch");
+    show(&mut tui, "Unsent private sketch");
+    transcript_focus(&mut tui);
+    world.ok(&["agent", "stop", &lead]);
+    show(&mut tui, "parked");
+    show(&mut tui, "You handling");
+    tui.key(b" ad");
+    show(&mut tui, "Delete agent?");
+    show(&mut tui, &lead);
+    show(&mut tui, "Enter/k");
+    show(&mut tui, "No Demi workspace");
+    show(&mut tui, "Discard local drafts");
+    tui.key(ESC);
+    wait_recipient(&mut tui, "Quiet sketch");
+    show(&mut tui, "Unsent private sketch");
+    assert_eq!(authority(&mut owner, &lead), held);
+    assert!(director.request("agents.get", json!({"id":lead})).is_err());
+    assert_eq!(prompt_inputs(&world, &lead, 1), ["Quiet sketch"]);
+
+    tui.key(b" ad");
+    show(&mut tui, "Enter/k");
+    tui.key(b"\r");
+    show(&mut tui, "Deleted Quiet sketch.");
+    show(&mut tui, "No Demi workspace.");
+    tui.key(ESC);
+    wait_recipient(&mut tui, "director");
+    tui.key(OPEN_PROJECTS);
+    tui.wait_for(DESK, WAIT, |t| desk_page(t, DESK));
+    assert!(tui.shown("General"));
+    assert!(!tui.shown("Quiet sketch"));
+    assert!(projects(&mut owner).is_empty());
+    assert!(authority(&mut owner, &lead).is_null());
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    tui.key(ESC);
+    show(&mut tui, GENERAL_DRAFT);
+    assert!(!tui.shown("Unsent private sketch"));
+    tui.key(b" q");
+    show(&mut tui, "q quit TUI");
+    assert!(
+        tui.shown("Unsaved drafts (1): director"),
+        "{}",
+        tui.screen()
+    );
+    tui.key(b"q");
+    assert!(tui.wait_exit(WAIT).success());
+    world.restart();
+    assert!(projects(&mut world.client()).is_empty());
+    assert!(authority(&mut world.client(), &lead).is_null());
+}
+
+#[test]
 fn director_general_shows_real_workspace_free_lead_message_after_handback() {
     use demi_protocol::{envelope::format_agent_message, ids::AgentId};
 

@@ -1916,7 +1916,7 @@ impl App {
         }
     }
 
-    fn desk_chat_draft_present(&self, id: &AgentId) -> bool {
+    pub(super) fn desk_chat_draft_present(&self, id: &AgentId) -> bool {
         let bound = self.current_prompt_scope() == Some(DraftScope::Chat(id.clone()));
         (if bound {
             !self.editor.text().is_empty()

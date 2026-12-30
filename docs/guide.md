@@ -456,6 +456,14 @@ Stop the agent and resolve children and workspace users first. In the TUI,
 keep the workspace, forget its JJ registration but keep the directory, or
 delete an eligible owned directory and cache. The CLI is `demi agent remove`.
 
+If you're handling a project yourself, you can delete its stopped lead
+directly, including a Discussion with no workspace. You don't need to hand
+it back first. Only you can do this while you hold the project. Deleting
+ends the hold without sending the director a note or starting a turn.
+Canceling or a refusal leaves the project with you. If Delete warns about
+local drafts, copy anything you need before confirming. A successful
+receipt discards that chat’s reviewed draft, attachments and stash.
+
 `demi agent remove <agent>` deletes Demi's record and launch logs, never the harness session. By default, an eligible creator's workspace and cache are deleted after snapshot. A parked creator's stale workspace gets guarded `jj workspace update-stale`; recovery or snapshot failure blocks deletion. Save or merge work first; ignored build output is not snapshotted. Never delete a directory Demi did not create.
 
 For new isolated workers under a workspace-free project, the registered project lead handles cleanup, even through a workspace-free intermediate. The lead removes a creator with `forget_workspace: true` after preserving its work, and a joiner without it. An intermediate parent cannot take over that cleanup. During live handback, a fork from the managed checkout may say `retry after private run` while the recorded lead finishes private work. Wait for that work to settle before retrying.

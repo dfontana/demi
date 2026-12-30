@@ -184,9 +184,11 @@ pub(super) fn admit_rpc(
         }
         rpc_method::AGENTS_REMOVE => {
             let p: RemoveParams = params(p.clone())?;
-            permits.push(grant(&p.id, Action::Remove)?);
+            let target = agent(d, &p.id)?;
+            let owner = is_owner_client(kind, caller);
+            permits.push(grant(&target.id, Action::Remove { owner })?);
             if p.workspace != RemoveWorkspace::Keep
-                && let Some(ws) = agent(d, &p.id)?.workspace_id
+                && let Some(ws) = target.workspace_id
             {
                 for a in d
                     .reg

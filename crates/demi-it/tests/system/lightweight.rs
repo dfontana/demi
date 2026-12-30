@@ -456,11 +456,26 @@ fn owner_creation_is_atomic_exact_and_durable_without_replaying_discussion() {
     assert_eq!(inputs[0]["message"], NEXT);
     owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
     world.assert_script_exit(&lead, 2);
-    reject(&mut owner, AGENTS_REMOVE, json!({"id":other}));
+    reject(
+        &mut world.agent_client(&director),
+        AGENTS_REMOVE,
+        json!({"id":other}),
+    );
+    world.ok(&["agent", "remove", &other]);
+    world.restart();
+    let mut owner = world.client();
     assert_eq!(
         owner.ok(PROJECT_CREATE_STATUS, status_params(&director, 2)),
         another
     );
+    assert_eq!(
+        owner.ok(PROJECT_CREATE, create_params(&director, 2, SECOND)),
+        another
+    );
+    assert!(authority(&mut owner, &other).is_null());
+    reject(&mut owner, AGENTS_GET, json!({"id":other}));
+    assert_eq!(authority(&mut owner, &lead)["handler"], "owner");
+    assert!(!launch_receipt(&world, &other, 2).exists());
     assert_eq!(sql(&world, version), json!([["4"]]));
 }
 
