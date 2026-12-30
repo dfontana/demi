@@ -342,10 +342,18 @@ impl App {
         };
         let wheel = wheel_delta(kind);
         if matches!(kind, MouseEventKind::Down(Left)) || wheel.is_some() {
+            let paths = self.hit_rects.path_choice.is_some();
             let count = match self.at_matches() {
-                Some((_, _, AtState::Ready(matches))) => matches.len(),
-                Some(_) => 0,
+                Some((_, AtState::Ready(page))) if self.path_popup_painted() => page.rows.len(),
+                Some(_) => return true,
+                // Never interpret a stale path rectangle as a slash menu.
+                None if paths => return true,
                 None => self.slash_matches().map_or(0, |m| m.len()),
+            };
+            let row_hit = if paths {
+                at.y > popup.y && at.x > popup.x && at.x < popup.right().saturating_sub(1)
+            } else {
+                at.y > popup.y || self.project_prompt_root().is_none()
             };
             if let Some(delta) = wheel.map(isize::signum) {
                 let last = count.saturating_sub(1);
@@ -353,7 +361,7 @@ impl App {
                 if index.saturating_add_signed(delta).min(last) != index {
                     self.step_popup(delta, count);
                 }
-            } else if at.y > popup.y || self.project_prompt_root().is_none() {
+            } else if row_hit {
                 let row = usize::from(at.y.saturating_sub(popup.y + 1));
                 if row < usize::from(popup.height.saturating_sub(2)) && start + row < count {
                     self.popup.slash_index = start + row;

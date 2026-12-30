@@ -96,6 +96,13 @@ impl AgentTags {
     }
 }
 
+/// Keep a distinguishing segment when the normal tail clip would make two
+/// completion rows read identically.
+pub(super) fn distinguish(name: &str, other: &str, width: usize) -> String {
+    let (head, tail) = common_ends(name, other);
+    keep_middle(name, width, head, tail)
+}
+
 fn common_ends(left: &str, right: &str) -> (usize, usize) {
     let head = left
         .graphemes(true)

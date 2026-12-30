@@ -363,8 +363,14 @@ impl App {
                 .unwrap_or_default();
             (status, false)
         };
+        let path_open = self.at_query().is_some();
+        let escape = if path_open {
+            "Esc close paths"
+        } else {
+            "Esc normal"
+        };
         let direct = (owner == InputOwner::Pane && current && cancel.is_none())
-            .then(|| self.direct_footer_hints(width))
+            .then(|| self.direct_footer_hints(width, path_open))
             .flatten();
         let hints: &[&str] = if self.chat_header.detail.is_some() {
             &["Esc back"]
@@ -381,9 +387,11 @@ impl App {
                 &["Offline · draft kept"]
             }
         } else if !current && self.focus == Focus::Input && self.editor.is_inserting() {
-            &["Refreshing · draft kept", "Esc normal"]
+            &["Refreshing · draft kept", escape]
+        } else if path_open {
+            &[escape]
         } else if self.focus == Focus::Input && self.editor.is_inserting() {
-            &["Enter send", "Esc normal"]
+            &["Enter send", escape]
         } else if self.global_shortcuts_available() {
             &["? keys"]
         } else {
@@ -433,7 +441,11 @@ impl App {
         );
     }
 
-    fn direct_footer_hints(&self, width: usize) -> Option<Vec<(&'static str, Style)>> {
+    fn direct_footer_hints(
+        &self,
+        width: usize,
+        path_open: bool,
+    ) -> Option<Vec<(&'static str, Style)>> {
         if !matches!(self.focus, Focus::Transcript | Focus::Input) {
             return None;
         }
@@ -461,7 +473,7 @@ impl App {
         {
             return Some(vec![(hint, theme::ATTENTION)]);
         }
-        if !blocked && self.direct.send_paint_clipped.as_ref() == Some(id) {
+        if !blocked && !path_open && self.direct.send_paint_clipped.as_ref() == Some(id) {
             hints.push(("Enlarge to send", theme::ATTENTION));
         }
         if request_opens {
@@ -485,6 +497,7 @@ impl App {
                 } else if blocked && !request_opens {
                     hints.push(("Request pending · use Inbox", theme::ATTENTION));
                 } else if !blocked
+                    && !path_open
                     && self.focus == Focus::Input
                     && self.editor.is_inserting()
                     && self.direct_send_admission(id).is_ok()
@@ -500,6 +513,7 @@ impl App {
                     hints.push(("Request pending · use Inbox", theme::ATTENTION));
                 } else if self.direct.live_supported
                     && !blocked
+                    && !path_open
                     && self.focus == Focus::Input
                     && self.editor.is_inserting()
                     && self.direct_send_admission(id).is_ok()
@@ -519,7 +533,14 @@ impl App {
         if global {
             hints.push(("? keys", theme::MUTED));
         } else if self.focus == Focus::Input && self.editor.is_inserting() {
-            hints.push(("Esc normal", theme::MUTED));
+            hints.push((
+                if path_open {
+                    "Esc close paths"
+                } else {
+                    "Esc normal"
+                },
+                theme::MUTED,
+            ));
         }
         Some(hints)
     }

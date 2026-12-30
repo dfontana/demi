@@ -250,6 +250,19 @@ Keep screen-specific feedback scoped to that screen.
 > risk and way back, cancel, then confirm separately. Plain CLI Resume
 > should explain how to make the same decision for that one agent.
 
+> **Prefer** the same fuzzy search for files and folders regardless of how
+> the path starts. Let the owner finish a folder reference or continue inside it.
+>
+> **Where this applies** Demi’s `@` popup in chat and New project. The
+> Repository field chooses a folder locally; it isn't a prompt.
+>
+> **Why** An explicit prefix says where to look. It shouldn't make a nested
+> file disappear, or force the owner to select a child to mention a repo.
+>
+> **How to check it** In a workspace-free chat, finish `@~/code/repo/` with
+> Enter, then try Tab and type a nested filename. Check the exact reference
+> and caret, including a path with spaces. Neither completion sends.
+
 ### For agents maintaining this guide
 
 Leave unanswered prompts blank. Keep the owner's wording intact in the form.

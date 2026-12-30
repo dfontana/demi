@@ -4,22 +4,19 @@ use super::host::HostAction;
 use super::message::Severity;
 use super::text::{ComposerText, classify_input, unquote_path};
 use super::{
-    App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, InputOwner, Listing,
+    App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, InputOwner,
     NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PendingPicker, PickerIntent, PickerKind,
-    PickerTarget, Submission, is_slash_command_prefix, may_dequeue,
+    PickerTarget, Submission, may_dequeue,
 };
 use crate::editor::{Outcome, SubmitKind};
-use crate::files;
-use crate::files::{AtToken, Entry, Query};
+use crate::files::{self, AtToken, Entry};
 use crate::terminal::input_key;
-use crate::worker::{Work, spawn_listing};
+use crate::worker::Work;
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
-use demi_protocol::agent::Role;
 use demi_protocol::control::{AgentCommand, AgentControl, CommandAction, ModelsResult};
 use demi_protocol::daemon::SendMode;
 use demi_protocol::ids::AgentId;
-use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 #[derive(PartialEq, Eq)]
@@ -76,7 +73,7 @@ impl App {
     // Track the physical Enter independently of artifact confirmations. Alt
     // or Meta may come up before Enter; legacy repeats can look like presses
     // of a different shortcut. Never change the event routed to the editor.
-    fn transfer_holds_enter(&mut self, key: KeyEvent, owner: InputOwner, now: Instant) -> bool {
+    fn composer_holds_enter(&mut self, key: KeyEvent, owner: InputOwner, now: Instant) -> bool {
         let last = self.attachments.fenced_enter.take();
         if key.kind == KeyEventKind::Release {
             return false;
@@ -112,7 +109,7 @@ impl App {
         let owner = self.input_owner();
         // Even when a refusal or completion consumes the event, observe
         // each Enter report: a swallowed repeat isn't a quiet interval.
-        let transfer_held = key.code == Enter && self.transfer_holds_enter(key, owner, now);
+        let composer_held = key.code == Enter && self.composer_holds_enter(key, owner, now);
         if self.paste_refusal.is_some() {
             if is_shortcut_press(key) && key.code == CrosstermKeyCode::Esc {
                 self.paste_refusal = None;
@@ -123,7 +120,7 @@ impl App {
         let original_kind = key.kind;
         let key = self.normalize_arrow(key, now);
         let held_enter = self.artifacts.enter_held(key, now);
-        if transfer_held {
+        if composer_held {
             return None;
         }
         // Esc may be the first byte of a delayed reply. Let it cancel
@@ -1303,6 +1300,7 @@ impl App {
             && event.code == CrosstermKeyCode::Enter
             && !event.modifiers.contains(KeyModifiers::SHIFT)
             && classify_input(&self.editor.text()) == ComposerText::Text
+            && (!event.modifiers.is_empty() || self.at_query().is_none())
             && self.inspect_unconfirmed_chat()
         {
             return;
@@ -1347,65 +1345,70 @@ impl App {
     }
 
     fn route_at_completion(&mut self, event: KeyEvent, plain: bool) -> bool {
-        if !plain {
+        use CrosstermKeyCode::{Down, Enter, Esc, Tab, Up};
+        if !plain || !matches!(event.code, Esc | Up | Down | Enter | Tab) {
             return false;
         }
-        let Some((token, query, state)) = self.at_matches() else {
+        let Some((token, state)) = self.at_matches() else {
             return false;
         };
-        let matches = match state {
-            AtState::Ready(matches) if !matches.is_empty() => matches,
-            AtState::Loading
-                if self.project_prompt_root().is_some()
-                    && event.code == CrosstermKeyCode::Enter
-                    && event.modifiers.is_empty() =>
-            {
-                self.dirty = true;
-                return true;
-            }
-            // Nothing to choose from on a finished listing: Enter sends as typed.
-            _ if event.code == CrosstermKeyCode::Tab && event.modifiers.is_empty() => {
-                let (scope, revision) = self.completion_revision();
-                self.popup.path_tab_wait = scope.map(|scope| (scope, revision));
-                self.dirty = true;
-                return true;
-            }
-            _ => Vec::new(),
-        };
-        let count = matches.len();
         match event.code {
-            CrosstermKeyCode::Esc => {
-                self.popup.at_dismissed = Some(self.completion_revision());
-                if self.project_prompt_root().is_some() {
+            Esc => {
+                if event.kind == KeyEventKind::Press {
+                    self.popup.at_dismissed = Some(self.completion_revision());
                     self.reset_popup_choice();
+                    self.reset_path_search();
+                    self.dirty = true;
+                }
+                true
+            }
+            Up | Down => {
+                if let AtState::Ready(page) = state
+                    && !page.rows.is_empty()
+                {
+                    self.step_popup(if event.code == Up { -1 } else { 1 }, page.rows.len());
+                    self.dirty = true;
+                }
+                // A navigation key must not move the caret out of a pending
+                // @ token and turn the next Enter into an accidental send.
+                true
+            }
+            Enter | Tab if event.modifiers.is_empty() => {
+                let tab = event.code == Tab;
+                if !tab {
+                    // Loading, an empty page and a clipped popup all own Enter.
+                    // Never replay this press, or let its repeats submit later.
+                    self.fence_composer_enter();
+                }
+                if let AtState::Ready(ref page) = state
+                    && event.kind == KeyEventKind::Press
+                    && self.path_choice_painted()
+                    && (!page.needs_choice || self.popup.slash_chosen)
+                    && let Some(entry) = page.rows.get(self.popup.slash_index)
+                {
+                    let self_row = page.has_self && self.popup.slash_index == 0;
+                    if tab && self_row {
+                        if page.rows.len() > 1 {
+                            self.step_popup(1, page.rows.len());
+                        }
+                    } else if !tab && self_row && self.repository_self_chooses(&token) {
+                        self.commit_project_repository_field();
+                    } else {
+                        self.accept_path(&token, entry, tab && entry.is_dir());
+                    }
+                } else if tab && matches!(state, AtState::Loading) {
+                    let (scope, revision) = self.completion_revision();
+                    self.popup.path_tab_wait = scope.map(|scope| (scope, revision));
                 }
                 self.dirty = true;
-                true
-            }
-            CrosstermKeyCode::Up | CrosstermKeyCode::Down if count > 0 => {
-                self.step_popup(
-                    if event.code == CrosstermKeyCode::Up {
-                        -1
-                    } else {
-                        1
-                    },
-                    count,
-                );
-                true
-            }
-            CrosstermKeyCode::Enter | CrosstermKeyCode::Tab
-                if count > 0 && event.modifiers.is_empty() =>
-            {
-                if (event.code != CrosstermKeyCode::Enter || event.kind == KeyEventKind::Press)
-                    && (self.project_prompt_root().is_none()
-                        || self.project_completion_is_painted())
-                {
-                    self.accept_path(token, query, matches);
-                }
                 true
             }
             _ => false,
         }
+    }
+
+    pub(super) fn fence_composer_enter(&mut self) {
+        self.attachments.fenced_enter = Some(Instant::now());
     }
 
     fn route_slash_completion(&mut self, event: KeyEvent, plain: bool) -> bool {
@@ -1457,7 +1460,8 @@ impl App {
     pub(super) fn reset_popup_choice(&mut self) {
         self.popup.slash_index = 0;
         self.popup.slash_chosen = false;
-        if self.project_prompt_root().is_some() {
+        let had_path = self.hit_rects.path_choice.take().is_some();
+        if had_path || self.project_prompt_root().is_some() {
             self.hit_rects.slash_popup = None;
             self.hit_rects.project_completion_choice = None;
         }
@@ -2181,7 +2185,7 @@ impl App {
         true
     }
 
-    fn completion_editor(&self) -> Option<&crate::editor::Editor> {
+    pub(super) fn completion_editor(&self) -> Option<&crate::editor::Editor> {
         if self.project_prompt_page() {
             return self
                 .project_repository_field_editor()
@@ -2191,7 +2195,7 @@ impl App {
         (self.focus == Focus::Input).then_some(&self.editor)
     }
 
-    fn completion_revision(&self) -> (Option<DraftScope>, u64) {
+    pub(super) fn completion_revision(&self) -> (Option<DraftScope>, u64) {
         if let Some((_, revision)) = self
             .project_repository_field_editor()
             .or_else(|| self.project_draft_editor())
@@ -2207,163 +2211,51 @@ impl App {
         }
     }
 
-    /// The `@` query at the cursor while the popup may show: Insert mode in
-    /// the input, not a slash command, and not closed with Esc since.
-    pub(super) fn at_query(&self) -> Option<(AtToken, Query)> {
-        let editor = self.completion_editor()?;
-        if !editor.is_inserting()
-            || self.popup.at_dismissed.as_ref() == Some(&self.completion_revision())
-        {
-            return None;
-        }
-        if self.project_prompt_root().is_some() {
-            if !matches!(self.input_owner(), InputOwner::Desk) {
-                return None;
-            }
-            let cwd = self.popup.launch_dir.as_deref()?;
-            let text = editor.text();
-            if !self.project_repository_field_active()
-                && super::desk::project_draft_slash(&text).is_some()
-            {
-                return None;
-            }
-            let token = if self.project_repository_field_active() {
-                files::leading_at_token(&text, editor.cursor_offset())?
+    /// A painted self row can choose locally only if the whole field already
+    /// spells that directory. A caret before a closing quote counts as the end.
+    pub(super) fn repository_self_chooses(&self, token: &AtToken) -> bool {
+        let Some((editor, _)) = self.project_repository_field_editor() else {
+            return false;
+        };
+        let raw = editor.text();
+        let end = raw.chars().count();
+        let cursor = editor.cursor_offset();
+        token.start == 0
+            && token.end == end
+            && token.query.ends_with('/')
+            && if raw.starts_with("@\"") {
+                raw.ends_with('"') && cursor + 1 == end
             } else {
-                files::at_token(&text, editor.cursor_offset())?
-            };
-            let mut query = files::parse_query(&token.query, cwd, self.popup.home.as_deref());
-            if query
-                .prefix
-                .strip_prefix("~/")
-                .is_some_and(|rest| rest.starts_with('/'))
-            {
-                return None;
+                cursor == end
             }
-            if let Some(prefix) = query.prefix.strip_prefix("~/") {
-                let home = self.popup.home.as_deref()?.to_str()?;
-                query.prefix = format!("{}/{prefix}", home.trim_end_matches('/'));
-            }
-            cwd.to_str()?;
-            query.anchor(cwd, None);
-            return Some((token, query));
-        }
-        let scope = self.live_composer_address()?;
-        let selected = scope.writer()?;
-        let agent = self.agents.iter().find(|a| &a.id == selected)?;
-        // The director's tools resolve relative paths against its empty
-        // private cwd, so it completes from the launch directory and gets
-        // `~/` or absolute paths.
-        let launch = self
-            .popup
-            .launch_dir
-            .as_deref()
-            .filter(|_| agent.role == Role::Director);
-        let cwd = launch.unwrap_or(&agent.cwd);
-        let text = self.editor.text();
-        if is_slash_command_prefix(&text) {
-            return None;
-        }
-        // A recalled message is resent as it was until the owner edits it.
-        if let Some((agent, pos)) = &self.history_pos
-            && matches!(scope, DraftScope::Chat(_))
-            && agent == selected
-            && self.history.get(agent).and_then(|h| h.get(*pos)) == Some(&text)
-        {
-            return None;
-        }
-        let token = files::at_token(&text, self.editor.cursor_offset())?;
-        let mut query = files::parse_query(&token.query, cwd, self.popup.home.as_deref());
-        if query
-            .prefix
-            .strip_prefix("~/")
-            .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return None;
-        }
-        if let Some(launch) = launch {
-            query.anchor(launch, self.popup.home.as_deref());
-        }
-        Some((token, query))
     }
 
-    /// Start the listing the open `@` popup needs and collect finished ones;
-    /// a closed popup drops them all, so a stale result is never shown.
-    pub(super) fn refresh_listings(&mut self) {
-        let Some((_, query)) = self.at_query() else {
-            self.popup.listings.clear();
-            self.popup.at_ranked = None;
-            return;
-        };
-        let source = query.source;
-        self.popup
-            .listings
-            .entry(source.clone())
-            .or_insert_with(|| match spawn_listing(source) {
-                Ok(listing) => Listing::Loading(listing),
-                Err(error) => Listing::Failed(error),
-            });
-        for listing in self.popup.listings.values_mut() {
-            if let Listing::Loading(rx) = listing {
-                *listing = match rx.try_recv() {
-                    Ok(Ok(entries)) => Listing::Ready(entries),
-                    Ok(Err(error)) => Listing::Failed(error),
-                    Err(TryRecvError::Empty) => continue,
-                    Err(TryRecvError::Disconnected) => Listing::Failed("listing stopped".into()),
-                };
-                self.dirty = true;
-            }
-        }
-    }
-
-    /// The open `@` popup: its token, query and ranked matches.
-    pub(super) fn at_matches(&mut self) -> Option<(AtToken, Query, AtState)> {
-        let (token, query) = self.at_query()?;
-        let state = match self.popup.listings.get(&query.source) {
-            None | Some(Listing::Loading(_)) => AtState::Loading,
-            Some(Listing::Failed(error)) => AtState::Failed(error.clone()),
-            Some(Listing::Ready(entries)) => match &self.popup.at_ranked {
-                Some((ranked_for, ranked)) if ranked_for == &query => {
-                    AtState::Ready(ranked.clone())
-                }
-                _ => {
-                    let mut ranked = query.matches(entries);
-                    if self.project_prompt_root().is_some() {
-                        ranked.retain(|entry| files::reference_can_complete(&query, entry));
-                    }
-                    self.popup.at_ranked = Some((query.clone(), ranked.clone()));
-                    AtState::Ready(ranked)
-                }
-            },
-        };
-        Some((token, query, state))
-    }
-
-    /// Insert the highlighted path; a bare `@` (or `@dir/`) with several
-    /// candidates waits for a choice instead of guessing.
-    fn accept_path(&mut self, token: AtToken, query: Query, matches: Vec<Entry>) {
-        if matches.len() > 1 && !self.popup.slash_chosen && query.needle.is_empty() {
-            // A bare @ with several paths needs a choice from the visible list.
-            return;
-        }
-        let entry = &matches[self.popup.slash_index.min(matches.len() - 1)];
-        let (text, cursor) = files::insertion(&format!("{}{}", query.base, query.prefix), entry);
-        // Whitespace already after the token: consume it rather than
-        // doubling it, and step past the inserted space as usual.
+    fn accept_path(&mut self, token: &AtToken, entry: &Entry, descend: bool) {
         let Some(editor) = self.completion_editor() else {
             return;
         };
-        let end = token.end
-            + usize::from(text.ends_with(' ') && editor.text().chars().nth(token.end) == Some(' '));
+        let draft = editor.text();
+        let quoted = draft.chars().nth(token.start + 1) == Some('"');
+        let (mut text, cursor) = files::insertion(entry, descend, quoted);
+        let mut end = token.end;
+        if text.ends_with(' ')
+            && let Some(separator) = draft.chars().nth(end).filter(|ch| ch.is_whitespace())
+        {
+            // Reuse the separator verbatim (even a tab or newline), and
+            // land after it without inserting another space before it.
+            text.pop();
+            text.push(separator);
+            end += 1;
+        }
+        let edit =
+            |editor: &mut crate::editor::Editor| editor.replace(token.start, end, &text, cursor);
         if self.project_repository_field_active() {
-            let quoted_directory = entry.is_dir() && text.ends_with('"');
-            self.project_repository_field_edit(quoted_directory, |editor| {
-                editor.replace(token.start, end, &text, cursor)
-            });
+            let quoted_directory = descend && text.ends_with('"');
+            self.project_repository_field_edit(quoted_directory, edit);
         } else if self.project_prompt_root().is_some() {
-            self.project_draft_edit(|editor| editor.replace(token.start, end, &text, cursor));
+            self.project_draft_edit(edit);
         } else {
-            self.editor.replace(token.start, end, &text, cursor);
+            edit(&mut self.editor);
             self.editor_revision += 1;
             self.reset_popup_choice();
         }

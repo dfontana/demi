@@ -29,6 +29,7 @@ mod mouse;
 mod operations;
 mod outbox;
 mod panel;
+mod paths;
 mod program_status;
 mod project_attention;
 mod project_files;
@@ -104,7 +105,7 @@ use unicode_width::UnicodeWidthStr;
 
 #[cfg(any(test, feature = "integration-test-support"))]
 use crate::clipboard::TextClipboard;
-use crate::files::{Entry, Query, Source};
+use crate::files::Page;
 use crate::graphics::{self, Images};
 use crate::terminal::{
     Input, PasteRefusal, Screen, TerminalGuard, TerminalPath, with_terminal_suspended,
@@ -248,6 +249,7 @@ fn draw_popup(
     input: Rect,
     transcript_top: u16,
     title: &str,
+    note: Option<&'static str>,
     (first, lines): (usize, Vec<Line<'static>>),
 ) -> Option<(Rect, usize)> {
     // Keep the popup between the transcript top and the composer.
@@ -261,6 +263,10 @@ fn draw_popup(
         .title(title)
         .borders(Borders::ALL)
         .border_style(theme::ACCENT);
+    let block = match note {
+        Some(note) => block.title_bottom(note),
+        None => block,
+    };
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
     Some((area, first))
@@ -837,18 +843,12 @@ fn fuzzy_subsequence_score(candidate: &str, query: &[char]) -> Option<(usize, us
     Some((last - first + 1 - query.len(), first))
 }
 
-/// `@` completion candidates for one source.
-enum Listing {
-    Loading(Receiver<Result<Vec<Entry>, String>>),
-    Ready(Vec<Entry>),
-    Failed(String),
-}
-
 /// What the `@` popup shows.
+#[derive(Clone, Debug)]
 enum AtState {
     Loading,
     Failed(String),
-    Ready(Vec<Entry>),
+    Ready(Arc<Page>),
 }
 
 #[derive(Default)]
@@ -968,14 +968,10 @@ struct PopupState {
     /// owner chose it (↑/↓, wheel or click) rather than it being the default.
     slash_index: usize,
     slash_chosen: bool,
-    /// `@` completion: the home `~/` means, the directory the TUI started in
-    /// (the director's own cwd is empty, so it completes from here), listings
-    /// by source (kept only while the popup is open), the last ranking, and
-    /// the agent and draft revision Esc closed the popup at.
     home: Option<PathBuf>,
     launch_dir: Option<PathBuf>,
-    listings: HashMap<Source, Listing>,
-    at_ranked: Option<(Query, Vec<Entry>)>,
+    paths: paths::Paths,
+    /// Editor and draft revision that dismissed the current token.
     at_dismissed: Option<(Option<drafts::DraftScope>, u64)>,
     /// A completion key was pressed before its path listing had a match.
     path_tab_wait: Option<(drafts::DraftScope, u64)>,
@@ -996,6 +992,8 @@ struct HitRects {
     project_input: Option<(AgentId, u64, u64)>,
     /// Where the popup was drawn and its first row's match index.
     slash_popup: Option<(Rect, usize)>,
+    /// Immutable result generation and selected index on this frame.
+    path_choice: Option<(u64, usize)>,
     project_completion_choice: Option<usize>,
     project_picker_choice: Option<usize>,
     help: Rect,
@@ -2385,6 +2383,9 @@ impl App {
         let project = self.project_prompt_root().is_some();
         let repository = self.project_repository_field_active();
         let mut selectable = true;
+        let mut note = None;
+        let mut path_choice = None;
+        let path_title;
         let (title, rows, fallback) = if !project
             && self
                 .popup
@@ -2404,25 +2405,13 @@ impl App {
                 (0, vec![line.clone()]),
                 line.clone(),
             )
-        } else if let Some((_, query, state)) = self.at_matches() {
-            let title = match &state {
-                AtState::Ready(matches) if !matches.is_empty() => {
-                    if repository {
-                        " Paths · ↑/↓ choose · Tab inserts "
-                    } else {
-                        " Files · ↑/↓ choose · tab/enter insert · esc close "
-                    }
-                }
-                _ => {
-                    selectable = false;
-                    if repository {
-                        " Paths · Esc cancels picker "
-                    } else if project && matches!(state, AtState::Loading) {
-                        " Files · listing · Esc closes "
-                    } else {
-                        " Files · Enter as typed · esc close "
-                    }
-                }
+        } else if let Some((token, state)) = self.at_matches() {
+            selectable = false;
+            let name = if repository { "Paths" } else { "Files" };
+            let mut hint = if repository {
+                "Esc cancel"
+            } else {
+                "Esc close"
             };
             let (rows, fallback) = match state {
                 AtState::Loading => {
@@ -2430,53 +2419,86 @@ impl App {
                         "Listing paths…"
                     } else if self.path_tab_waiting() {
                         "No path yet · listing files…"
-                    } else if project {
-                        "Listing files… · Esc to send as typed"
                     } else {
-                        "Listing files… · Enter as typed"
+                        "Listing files…"
                     };
                     let line = Line::styled(text, theme::ACCENT);
                     ((0, vec![line.clone()]), line)
                 }
                 AtState::Failed(error) => {
-                    let line = form_issue(message::Severity::Error, &error);
+                    let line = form_issue(message::Severity::Error, &board::safe_inline(&error));
                     ((0, vec![line.clone()]), line)
                 }
-                AtState::Ready(matches) if matches.is_empty() => {
-                    let line = Line::raw("No matching path · Enter as typed");
+                AtState::Ready(page) if page.rows.is_empty() => {
+                    let line = Line::raw(if page.limited {
+                        "Search limited · Narrow the folder"
+                    } else {
+                        "No matching path"
+                    });
                     ((0, vec![line.clone()]), line)
                 }
-                AtState::Ready(matches) => (
-                    popup_rows(&matches, self.popup.slash_index, height, |entry| {
+                AtState::Ready(page) => {
+                    let chosen = self.popup.slash_index.min(page.rows.len() - 1);
+                    let self_row = page.has_self && chosen == 0;
+                    hint = if page.needs_choice && !self.popup.slash_chosen {
+                        if repository {
+                            "↑/↓ choose · Esc cancel"
+                        } else {
+                            "↑/↓ choose · Esc close"
+                        }
+                    } else if self_row {
+                        match (repository, page.rows.len() > 1) {
+                            (true, true) if self.repository_self_chooses(&token) => {
+                                "Enter choose · Tab children"
+                            }
+                            (true, false) if self.repository_self_chooses(&token) => "Enter choose",
+                            (true, true) => "Enter fill · Tab children",
+                            (true, false) => "Enter fill",
+                            (false, true) => "Enter use · Tab children",
+                            (false, false) => "Enter use",
+                        }
+                    } else if repository {
+                        "Enter fill · Tab open"
+                    } else if page.rows[chosen].is_dir() {
+                        "Enter use · Tab open"
+                    } else {
+                        "Enter insert · Esc close"
+                    };
+                    note = if page.limited {
+                        Some(" Narrow the folder ")
+                    } else if page.has_self && page.rows.len() == 1 {
+                        Some(" No visible children ")
+                    } else {
+                        None
+                    };
+                    if input.width >= 12 {
+                        selectable = true;
+                        path_choice = Some((self.popup.paths.generation, chosen));
+                    }
+                    let rows = popup_rows(&page.rows, chosen, height, |entry| {
                         let style = if entry.is_dir() {
                             theme::ACCENT
                         } else {
                             Style::default()
                         };
-                        let path = if repository {
-                            // Preserve the distinguishing checkout name; the
-                            // match and insertion still use the full path.
-                            inbox::compact_tail(
-                                &format!("{}{}", query.prefix, entry.path),
-                                usize::from(input.width.saturating_sub(4)),
-                            )
+                        let label = if page.has_self && entry == &page.rows[0] {
+                            "This folder · "
                         } else {
-                            format!(
-                                "{}{}",
-                                board::safe_inline(&query.prefix),
-                                board::safe_inline(&entry.path)
-                            )
+                            ""
                         };
-                        Line::styled(format!(" {path} "), style)
-                    }),
-                    if project {
-                        Line::styled("Files hidden · resize or Esc", theme::ATTENTION)
-                    } else {
-                        Line::raw("Files · ↑/↓ choose")
-                    },
-                ),
+                        let width = usize::from(input.width.saturating_sub(4));
+                        let path =
+                            paths::display(&entry.path, &page, width.saturating_sub(label.width()));
+                        Line::styled(format!(" {label}{path} "), style)
+                    });
+                    (
+                        rows,
+                        Line::styled("Paths hidden · resize or Esc", theme::ATTENTION),
+                    )
+                }
             };
-            (title, rows, fallback)
+            path_title = format!(" {name} · {hint} ");
+            (path_title.as_str(), rows, fallback)
         } else {
             let mut title = " Commands · ↑/↓ choose · tab complete · enter run ";
             let (rows, fallback) = match self.slash_matches() {
@@ -2531,12 +2553,15 @@ impl App {
             (title, rows, fallback)
         };
         let painted = if height > 0 {
-            draw_popup(frame, input, top, title, rows)
+            draw_popup(frame, input, top, title, note, rows)
         } else {
             None
         };
         if !project || selectable {
             self.hit_rects.slash_popup = painted;
+        }
+        if painted.is_some() {
+            self.hit_rects.path_choice = path_choice;
         }
         if project && selectable && painted.is_some() {
             self.hit_rects.project_completion_choice = Some(self.popup.slash_index);

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, Receiver, Sender, SyncSender},
 };
 
@@ -35,7 +36,7 @@ use crate::app::{
     PickerKind, PreparedAction, ReadAuthority, ReceiptTransport, RemoveChoice, ResumePlan,
     Snapshot, Submission, Subscription, TransferCommand, TreeJob, TreeOperation, TreeReceipt,
 };
-use crate::files::{self, Entry, Source};
+use crate::files::{Page, SearchCache, SearchSpec};
 
 /// Notifications buffered between the stream reader and the UI. A UI this
 /// far behind stops reading; demid then reports it lagged.
@@ -751,17 +752,124 @@ pub(crate) fn spawn_feed(mut sub: Box<dyn Subscription>) -> Result<Receiver<Feed
     Ok(feed)
 }
 
-/// Lists `@` completion candidates on their own thread: a big cwd walk must
-/// never stall the UI or queue behind host work. Dropping the receiver (the
-/// popup closed) discards the result.
-pub(crate) fn spawn_listing(
-    source: Source,
-) -> Result<Receiver<Result<Vec<Entry>, String>>, String> {
-    let (tx, listing) = mpsc::sync_channel(1);
-    spawn_named("demi-files", "file listing", move || {
-        let _ = tx.send(files::list(&source));
-    })?;
-    Ok(listing)
+/// One long-lived completion worker. A busy filesystem must neither block input
+/// nor leave a thread or queued walk behind for each directory the owner types.
+pub(crate) struct PathWorker {
+    pending: Arc<Mutex<PathQueue>>,
+    wake: SyncSender<()>,
+    epoch: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct PathQueue {
+    // A quick reopen can replace a queued job, but mustn't erase the
+    // preceding close: a new popup needs a fresh directory listing.
+    reset: bool,
+    job: Option<PathJob>,
+}
+
+struct PathJob {
+    epoch: u64,
+    spec: SearchSpec,
+    reply: Sender<Result<Page, String>>,
+}
+
+impl PathWorker {
+    pub(crate) fn start() -> Result<Self, String> {
+        let (wake, updates) = mpsc::sync_channel(1);
+        let pending = Arc::new(Mutex::new(PathQueue::default()));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let jobs = pending.clone();
+        let current = epoch.clone();
+        spawn_named("demi-files", "path search", move || {
+            let mut cache = SearchCache::default();
+            while updates.recv().is_ok() {
+                let next = std::mem::take(&mut *jobs.lock().expect("path search queue"));
+                if next.reset {
+                    cache = SearchCache::default();
+                }
+                let Some(job) = next.job else { continue };
+                let result =
+                    cache.search(&job.spec, || current.load(Ordering::Relaxed) != job.epoch);
+                let _ = job.reply.send(result);
+            }
+        })?;
+        Ok(Self {
+            pending,
+            wake,
+            epoch,
+        })
+    }
+
+    pub(crate) fn search(&self, spec: SearchSpec) -> Receiver<Result<Page, String>> {
+        let (reply, result) = mpsc::channel();
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.replace(Some(PathJob { epoch, spec, reply }));
+        result
+    }
+
+    pub(crate) fn clear(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.replace(None);
+    }
+
+    fn replace(&self, next: Option<PathJob>) {
+        let mut pending = self.pending.lock().expect("path search queue");
+        pending.reset |= next.is_none();
+        pending.job = next;
+        // A pending wake already covers the newest job. If the thread
+        // stopped, drop the job so the UI sees a disconnected reply.
+        if let Err(mpsc::TrySendError::Disconnected(_)) = self.wake.try_send(()) {
+            pending.job = None;
+        }
+    }
+}
+
+impl Drop for PathWorker {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use crate::files::Anchor;
+
+    #[test]
+    fn busy_search_keeps_one_wake_and_only_the_latest_request_across_reopen() {
+        // Don't consume the wake until the entire burst has arrived, just
+        // as if the worker were blocked in an earlier directory read.
+        let (wake, updates) = mpsc::sync_channel(1);
+        let worker = PathWorker {
+            pending: Arc::new(Mutex::new(PathQueue::default())),
+            wake,
+            epoch: Arc::new(AtomicU64::new(0)),
+        };
+        let spec = |query: &str| SearchSpec {
+            query: query.into(),
+            anchor: Anchor::Relative,
+            cwd: "/unused".into(),
+            home: None,
+            directories_only: false,
+        };
+        let previous = worker.search(spec("earlier"));
+        worker.clear();
+        let prefix = worker.search(spec("file"));
+        let latest = worker.search(spec("file.py"));
+        for stale in [previous, prefix] {
+            assert_eq!(stale.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
+        updates.try_recv().unwrap();
+        assert_eq!(updates.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let next = std::mem::take(&mut *worker.pending.lock().unwrap());
+        assert!(next.reset);
+        let job = next.job.unwrap();
+        assert_eq!(job.spec, spec("file.py"));
+        assert_eq!(job.epoch, worker.epoch.load(Ordering::Relaxed));
+        job.reply.send(Ok(Page::default())).unwrap();
+        assert_eq!(latest.try_recv().unwrap().unwrap(), Page::default());
+    }
 }
 
 #[cfg(test)]

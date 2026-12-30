@@ -33,9 +33,29 @@ fn keys(app: &mut App, keys: &str) {
 fn enter(app: &mut App) {
     app.key(key(KeyCode::Enter));
 }
+fn release_enter(app: &mut App) {
+    let mut release = key(KeyCode::Enter);
+    release.kind = crossterm::event::KeyEventKind::Release;
+    app.key(release);
+}
 fn esc(app: &mut App) {
     app.key(key(KeyCode::Esc));
 }
+fn paths_ready(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        app.refresh_listings();
+        if !matches!(app.at_matches(), Some((_, crate::app::AtState::Loading))) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "path search never arrived"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn create(app: &mut App, text: &str) -> (ProjectCreateParams, ProjectCreateStatusParams) {
     app.paste(text);
     paint(app, 54, 28);
@@ -763,27 +783,22 @@ fn launch_choices_and_late_hints_stay_in_their_exact_visit_and_scope() {
 
 #[test]
 fn local_completion_inserts_an_absolute_reference_without_sending() {
-    use crate::app::Listing;
-    use crate::files::{Entry, Source};
+    use crate::files::{Entry, Page};
     let mut app = app();
-    let launch = std::path::PathBuf::from("/tui launch");
-    app.popup.launch_dir = Some(launch.clone());
+    app.popup.launch_dir = Some(std::path::PathBuf::from("/tui launch"));
     keys(&mut app, " n");
     app.paste("Read @rea");
-    app.popup.listings.insert(
-        Source::Walk(launch),
-        Listing::Ready(vec![
-            Entry {
-                path: "reading notes.md".into(),
-            },
-            Entry {
-                path: "read\"bad.md".into(),
-            },
-        ]),
-    );
+    app.seed_paths(Page {
+        rows: vec![Entry {
+            path: "/tui launch/reading notes.md".into(),
+        }],
+        has_self: false,
+        needs_choice: false,
+        limited: false,
+    });
     let page = paint(&mut app, 54, 28);
     assert!(
-        page.contains("reading notes.md") && !page.contains("bad.md"),
+        page.contains("Files ·") && page.contains("reading notes.md"),
         "{page}"
     );
     enter(&mut app);
@@ -797,8 +812,72 @@ fn local_completion_inserts_an_absolute_reference_without_sending() {
     app.mouse(tap, layout.x + 1, layout.y);
     assert!(app.pending.is_none());
     paint(&mut app, 54, 28);
+    release_enter(&mut app);
     enter(&mut app);
     assert!(matches!(app.pending, Some(Work::ProjectCreate(_))));
+}
+
+#[test]
+fn repository_completion_is_directory_only_and_exact_self_commits_locally() {
+    use crate::files::Entry;
+
+    let temp = tempfile::tempdir().unwrap();
+    let launch = temp.path().join("launch with spaces");
+    std::fs::create_dir_all(launch.join("repo/src")).unwrap();
+    std::fs::create_dir_all(launch.join("repo-old")).unwrap();
+    std::fs::write(launch.join("replica.txt"), "not a directory").unwrap();
+
+    let mut app = app();
+    app.popup.launch_dir = Some(launch.clone());
+    keys(&mut app, " n");
+    esc(&mut app);
+    keys(&mut app, " cr");
+    app.paste("@rep");
+    paths_ready(&mut app);
+    let view = paint(&mut app, 54, 28);
+    assert!(view.contains("Paths ·"), "{view}");
+    let Some((_, crate::app::AtState::Ready(page))) = app.at_matches() else {
+        panic!("expected a ready repository path page")
+    };
+    assert!(!page.rows.is_empty());
+    assert!(page.rows.iter().all(Entry::is_dir), "{:?}", page.rows);
+    assert!(
+        page.rows
+            .iter()
+            .any(|entry| entry.path == format!("{}/repo/", launch.display())),
+        "{:?}",
+        page.rows
+    );
+    assert!(
+        page.rows
+            .iter()
+            .all(|entry| !entry.path.contains("replica.txt"))
+    );
+    assert!(app.project_repository_field_active());
+    app.key(key(KeyCode::Tab));
+    assert!(app.pending.is_none(), "@ completion cannot start a project");
+    let (field, _) = app.project_repository_field_editor().unwrap();
+    assert_eq!(field.text(), format!("@\"{}/repo/\"", launch.display()));
+    assert_eq!(field.cursor_offset() + 1, field.text().chars().count());
+
+    // The exact quoted directory is already filled. Enter on its self row
+    // chooses locally, not as an Enter-to-send gesture.
+    paths_ready(&mut app);
+    let view = paint(&mut app, 54, 28);
+    assert!(view.contains("This folder"), "{view}");
+    let Some((_, crate::app::AtState::Ready(page))) = app.at_matches() else {
+        panic!("expected a ready exact-directory page")
+    };
+    assert!(page.has_self);
+    assert!(page.rows[0].is_dir());
+    release_enter(&mut app);
+    enter(&mut app);
+    assert!(!app.project_repository_field_active());
+    assert_eq!(
+        app.project_draft_repository(),
+        Some(format!("{}/repo/", launch.display()).as_str())
+    );
+    assert!(app.pending.is_none());
 }
 
 #[test]

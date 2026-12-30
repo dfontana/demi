@@ -310,8 +310,7 @@ impl App {
         self.reset_popup_choice();
         self.popup.at_dismissed = None;
         self.popup.path_tab_wait = None;
-        self.popup.listings.clear();
-        self.popup.at_ranked = None;
+        self.reset_path_search();
     }
 
     pub(in crate::app) fn project_prompt_page(&self) -> bool {
@@ -506,8 +505,8 @@ impl App {
             return Some((
                 "Repository path",
                 &[
-                    ("Enter", "Choose this root; daemon validates it"),
-                    ("@path", "Complete from the TUI launch folder"),
+                    ("Enter", "Fill a suggestion or choose the filled root"),
+                    ("@path · Tab", "Open a folder from the TUI launch folder"),
                     ("Ctrl+x", "Clear the saved repository"),
                     ("Esc", "Cancel; previous choice unchanged"),
                 ],
@@ -527,7 +526,7 @@ impl App {
                 Some((
                     "New project",
                     &[
-                        ("Enter", "Send to start this project"),
+                        ("Enter", "Send to start when no completion is open"),
                         ("/mcp · Space c p", "Choose MCP for this draft"),
                         ("Alt+d", "Remove the last file from this draft"),
                         ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
@@ -540,7 +539,7 @@ impl App {
                         ("… inherit", "Clear a draft override, even offline"),
                         ("Space c r · /repo", "Choose a source for this new lead"),
                         ("/repo clear", "Clear source · Ctrl+x in picker"),
-                        ("@path", "Complete from the TUI launch folder"),
+                        ("@path", "Enter use · Tab open (TUI launch folder)"),
                         ("Esc", "Normal, then back · draft kept"),
                     ],
                 ))
@@ -664,19 +663,8 @@ impl App {
         self.dirty = true;
     }
 
-    fn project_repository_exact_directory(&self) -> bool {
-        let Some((editor, _)) = self.project_repository_field_editor() else {
-            return false;
-        };
-        repository_path(
-            &editor.text(),
-            self.popup.launch_dir.as_deref(),
-            self.popup.home.as_deref(),
-        )
-        .is_ok_and(|path| path.ends_with('/') && Path::new(&path).is_dir())
-    }
-
-    fn commit_project_repository_field(&mut self) {
+    pub(in crate::app) fn commit_project_repository_field(&mut self) {
+        self.fence_composer_enter();
         let Some(root) = self.project_prompt_root().cloned() else {
             return;
         };
@@ -732,7 +720,7 @@ impl App {
     }
 
     fn project_prompt_action(&self) -> Option<PromptAction> {
-        if self.project_repository_field_active() {
+        if self.project_repository_field_active() || self.at_query().is_some() {
             return None;
         }
         let root = self.desk.root.as_ref()?;
@@ -986,16 +974,6 @@ impl App {
             return true;
         }
         let root = self.project_prompt_root().cloned();
-        if self.project_repository_field_active()
-            && press
-            && key.modifiers.is_empty()
-            && key.code == KeyCode::Enter
-            && !self.popup.slash_chosen
-            && self.project_repository_exact_directory()
-        {
-            self.commit_project_repository_field();
-            return true;
-        }
         if self.project_repository_field_active()
             && press
             && key.modifiers.is_empty()
@@ -1855,10 +1833,10 @@ impl App {
             self.draw_panel(frame, input, transcript.y);
             return;
         }
-        // The launch picker owns Enter. Don't advertise Send beneath it.
+        // Don't advertise Send when a picker or completion owns Enter.
         if controls != 0 && self.input_owner() != InputOwner::Picker {
             let width = usize::from(area.width);
-            let button = if !repository_field
+            let button = if action.is_some()
                 && current
                 && !stale_choices
                 && !stale_repository
@@ -1872,7 +1850,11 @@ impl App {
                 ""
             };
             let hint = if repository_field {
-                " · Enter · ^X clear · Esc"
+                if self.at_query().is_some() {
+                    " · ^X clear · Esc"
+                } else {
+                    " · Enter choose · ^X clear · Esc"
+                }
             } else if stashed {
                 " · Stashed"
             } else {

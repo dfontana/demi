@@ -5191,16 +5191,31 @@ fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_famil
             (120, 13, Rect::new(0, 4, 120, 6), 6),
             (60, 13, Rect::new(0, 4, 60, 6), 6),
         ] {
-            let mut clicks = vec![
-                (area.x + 2, area.y, Some(start)), // Top border retains its row-zero mapping.
-                (area.x, area.y + 1, Some(start)),
-                (area.right() - 1, area.y + 2, Some(start + 1)),
-                (area.x + 2, area.bottom() - 2, Some(9)),
-                (area.x + 2, area.bottom() - 1, None),
-                (area.right(), area.y + 1, None),
-                (area.x + 2, area.y - 1, None),
-                (area.x + 2, area.bottom(), None),
-            ];
+            let mut clicks = if paths {
+                vec![
+                    (area.x + 2, area.y, None),
+                    (area.x, area.y + 1, None),
+                    (area.right() - 1, area.y + 2, None),
+                    (area.x + 2, area.y + 1, Some(start)),
+                    (area.x + 2, area.y + 2, Some(start + 1)),
+                    (area.x + 2, area.bottom() - 2, Some(9)),
+                    (area.x + 2, area.bottom() - 1, None),
+                    (area.right(), area.y + 1, None),
+                    (area.x + 2, area.y - 1, None),
+                    (area.x + 2, area.bottom(), None),
+                ]
+            } else {
+                vec![
+                    (area.x + 2, area.y, Some(start)), // Slash keeps its historic border mapping.
+                    (area.x, area.y + 1, Some(start)),
+                    (area.right() - 1, area.y + 2, Some(start + 1)),
+                    (area.x + 2, area.bottom() - 2, Some(9)),
+                    (area.x + 2, area.bottom() - 1, None),
+                    (area.right(), area.y + 1, None),
+                    (area.x + 2, area.y - 1, None),
+                    (area.x + 2, area.bottom(), None),
+                ]
+            };
             if area.x > 0 {
                 clicks.push((area.x - 1, area.y + 1, None));
             }
@@ -5228,6 +5243,11 @@ fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_famil
                     );
                 }
                 if let Some(index) = selected {
+                    if paths {
+                        // A path click chooses a row; acceptance requires that exact
+                        // highlighted row to have been painted after the click.
+                        popup_buffer(&mut app, width, height);
+                    }
                     app.key(code(CrosstermKeyCode::Tab));
                     let expected = if paths {
                         format!("@c{index:02} ")
@@ -5269,6 +5289,9 @@ fn compact_completions_wheel_moves_the_visible_choice_without_scrolling_chat() {
         assert_eq!(app.transcript.view.scroll, 0);
         assert_eq!(app.editor.text(), draft);
         app.key(code(CrosstermKeyCode::Up));
+        if paths {
+            popup_buffer(&mut app, 38, 9);
+        }
         app.key(code(CrosstermKeyCode::Tab));
         assert_eq!(app.editor.text(), if paths { "@c08 " } else { "/c08" });
         assert!(app.pending.is_none());
@@ -9675,7 +9698,13 @@ fn extension_text_drops_terminal_escapes_and_controls() {
 
 /// An agent whose cwd is `root/repo` and whose `~` is `root/home`.
 fn at_app(root: &std::path::Path) -> App {
-    for dir in ["repo/src/a/b", "repo/docs", "repo/target", "home/notes"] {
+    for dir in [
+        "repo/src/a/b",
+        "repo/docs",
+        "repo/empty",
+        "repo/target",
+        "home/notes",
+    ] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     for file in [
@@ -9696,45 +9725,65 @@ fn at_app(root: &std::path::Path) -> App {
     app
 }
 
-/// Let the `@` popup's listing arrive, as the event loop's pump would.
+/// Let the current `@` search finish as the event loop's pump would.
 fn listed(app: &mut App) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         app.refresh_listings();
-        if !app
-            .popup
-            .listings
-            .values()
-            .any(|l| matches!(l, Listing::Loading(_)))
-        {
+        if !matches!(app.at_matches(), Some((_, AtState::Loading))) {
             return;
         }
-        assert!(Instant::now() < deadline, "listing never arrived");
+        assert!(Instant::now() < deadline, "path search never arrived");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-// Seed a deterministic listing so navigation tests exercise actual popup routing.
+fn seeded_path_page(paths: &[&str]) -> crate::files::Page {
+    crate::files::Page {
+        rows: paths
+            .iter()
+            .map(|path| crate::files::Entry {
+                path: (*path).into(),
+            })
+            .collect(),
+        has_self: false,
+        needs_choice: paths.len() > 1,
+        limited: false,
+    }
+}
+
+// Seed a deterministic page so navigation tests exercise popup routing without
+// depending on background-worker timing.
 fn path_navigation_app(root: &std::path::Path, paths: &[&str]) -> App {
     let mut app = at_app(root);
     app.editor.set_text("@");
-    let (_, query) = app.at_query().unwrap();
-    app.popup.listings.insert(
-        query.source,
-        Listing::Ready(
-            paths
-                .iter()
-                .map(|path| Entry {
-                    path: (*path).into(),
-                })
-                .collect(),
-        ),
-    );
+    app.seed_paths(seeded_path_page(paths));
     app
 }
 
 #[test]
-fn path_popup_steps_bounds_stale_indices_and_selection() {
+fn clipped_path_choices_keep_the_different_branch_and_reject_stale_carets() {
+    let root = tempfile::tempdir().unwrap();
+    let names = ["repo-east", "repo-west"]
+        .map(|repo| format!("~/code/{repo}/very/long/shared/path/with/identical/manifest/file.py"));
+    let mut app = path_navigation_app(root.path(), &[&names[0], &names[1]]);
+    let shown = screen(&mut app, 40, 22);
+    assert!(shown.contains("east") && shown.contains("west"), "{shown}");
+    app.key(code(CrosstermKeyCode::Down));
+    screen(&mut app, 40, 22);
+    assert!(app.path_choice_painted());
+    let previous = app.selected.take();
+    app.selected = Some("another-recipient".into());
+    assert!(!app.path_choice_painted());
+    app.selected = previous;
+    app.key(code(CrosstermKeyCode::Left));
+    assert!(!app.path_choice_painted(), "a move need not edit the text");
+    assert_eq!(app.editor.text(), "@");
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn path_popup_steps_bound_indices_and_only_accept_a_fresh_painted_choice() {
     let root = tempfile::tempdir().unwrap();
     for (index, direction, expected) in [
         (0, CrosstermKeyCode::Up, 0),
@@ -9746,6 +9795,7 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
     ] {
         let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
         app.popup.slash_index = index;
+        screen(&mut app, 120, 30);
         app.key(code(direction));
         assert_eq!(app.popup.slash_index, expected, "{index} {direction:?}");
         assert!(app.popup.slash_chosen);
@@ -9753,9 +9803,10 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
     }
 
     let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none() && !app.popup.slash_chosen);
-    assert_eq!(app.editor.text(), "@");
+    assert_eq!(app.editor.text(), "@", "a bare reference needs a choice");
     for modifiers in [
         KeyModifiers::CONTROL,
         KeyModifiers::ALT | KeyModifiers::SHIFT,
@@ -9775,8 +9826,13 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
     ));
     assert_eq!(app.popup.slash_index, 1);
     assert!(app.popup.slash_chosen);
+    screen(&mut app, 120, 30);
     app.key(repeat(CrosstermKeyCode::Enter));
-    assert_eq!(app.editor.text(), "@");
+    assert_eq!(app.editor.text(), "@", "a held Enter cannot accept");
+    app.key(KeyEvent {
+        kind: KeyEventKind::Release,
+        ..code(CrosstermKeyCode::Enter)
+    });
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@b ");
     assert_eq!(app.popup.slash_index, 0);
@@ -9784,6 +9840,7 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
     assert!(app.pending.is_none());
 
     let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Down));
     app.key(KeyEvent::new(CrosstermKeyCode::Enter, KeyModifiers::SHIFT));
     assert_eq!(app.editor.text(), "@\n");
@@ -9792,12 +9849,12 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
 }
 
 #[test]
-fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
+fn path_popup_empty_and_loading_keep_wait_escape_and_no_send_behavior() {
     let root = tempfile::tempdir().unwrap();
     for loading in [false, true] {
         let mut app = path_navigation_app(root.path(), &[]);
         if loading {
-            app.popup.listings.clear();
+            app.reset_path_search();
         }
         app.popup.slash_index = 8;
         for direction in [CrosstermKeyCode::Up, CrosstermKeyCode::Down] {
@@ -9814,8 +9871,9 @@ fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
         assert!(!app.path_tab_waiting());
         app.focus = Focus::Input;
         app.key(code(CrosstermKeyCode::Tab));
-        assert!(app.path_tab_waiting());
+        assert_eq!(app.path_tab_waiting(), loading);
         assert_eq!(app.editor.text(), "@");
+        assert!(app.pending.is_none());
         app.key(code(CrosstermKeyCode::Esc));
         assert!(app.at_query().is_none());
         assert!(app.editor.is_inserting());
@@ -9823,12 +9881,40 @@ fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
 
         let mut app = path_navigation_app(root.path(), &[]);
         if loading {
-            app.popup.listings.clear();
+            app.reset_path_search();
         }
         app.key(code(CrosstermKeyCode::Enter));
-        assert!(
-            matches!(app.pending, Some(Work::Send(Submission { ref text, .. })) if text == "@")
-        );
+        assert!(app.pending.is_none(), "active path completion never sends");
+        assert_eq!(app.editor.text(), "@");
+    }
+}
+
+#[test]
+fn active_path_popup_absorbs_up_and_enter_in_multiline_loading_and_empty_queries() {
+    let root = tempfile::tempdir().unwrap();
+    for loading in [true, false] {
+        let mut app = at_app(root.path());
+        app.editor.set_text("first\n@slow");
+        app.editor_revision += 1;
+        if loading {
+            app.reset_path_search();
+        } else {
+            app.seed_paths(crate::files::Page {
+                rows: Vec::new(),
+                has_self: false,
+                needs_choice: false,
+                limited: false,
+            });
+        }
+        let text = app.editor.text();
+        let cursor = app.editor.cursor_offset();
+        app.key(code(CrosstermKeyCode::Up));
+        assert_eq!(app.editor.text(), text, "loading={loading}");
+        assert_eq!(app.editor.cursor_offset(), cursor, "loading={loading}");
+        app.key(code(CrosstermKeyCode::Enter));
+        assert!(app.pending.is_none(), "loading={loading}");
+        assert_eq!(app.editor.text(), text, "loading={loading}");
+        assert_eq!(app.editor.cursor_offset(), cursor, "loading={loading}");
     }
 }
 
@@ -9846,6 +9932,8 @@ fn at_lists_cwd_paths_and_tab_or_enter_inserts_the_match() {
     assert!(!rendered.contains("target"), "ignored: {rendered}");
 
     type_text(&mut app, "main");
+    listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "see @src/main.rs ");
     listed(&mut app);
@@ -9853,6 +9941,7 @@ fn at_lists_cwd_paths_and_tab_or_enter_inserts_the_match() {
 
     type_text(&mut app, "@app");
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "see @src/main.rs @src/app.rs ");
     assert!(app.pending.is_none(), "enter inserted rather than sent");
@@ -9863,6 +9952,7 @@ fn at_lists_cwd_paths_and_tab_or_enter_inserts_the_match() {
     app.editor.set_text("@\"my no");
     app.editor_revision += 1;
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@\"docs/my notes.md\" ");
 }
@@ -9908,12 +9998,14 @@ fn the_director_completes_from_the_launch_directory_with_anchored_paths() {
 
     type_text(&mut app, "@main");
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "@~/repo/src/main.rs ");
 
     // A path already anchored at home is inserted as typed.
     type_text(&mut app, "@~/home/notes/to");
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(
         app.editor.text(),
@@ -9925,6 +10017,7 @@ fn the_director_completes_from_the_launch_directory_with_anchored_paths() {
     app.editor.set_text("@deepn");
     app.editor_revision += 1;
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     let repo = root.path().join("repo");
     assert_eq!(
@@ -9934,36 +10027,66 @@ fn the_director_completes_from_the_launch_directory_with_anchored_paths() {
 }
 
 #[test]
-fn bare_at_waits_for_a_choice_and_directories_continue() {
+fn bare_at_waits_for_a_choice_while_folders_distinguish_use_from_open() {
     let root = tempfile::tempdir().unwrap();
     let mut app = at_app(root.path());
     type_text(&mut app, "@");
     listed(&mut app);
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("↑/↓ choose"), "{rendered}");
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@", "no guess on a bare @");
     assert!(app.pending.is_none());
 
-    // Rows: .gitignore, docs/, src/, … — click the second, then enter.
-    let text = screen(&mut app, 120, 30);
-    assert!(text.contains("↑/↓ choose"), "{text}");
-    let (popup, _) = app.hit_rects.slash_popup.expect("popup drawn");
-    app.mouse(
-        MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        popup.x + 2,
-        popup.y + 2,
-    );
-    app.key(code(CrosstermKeyCode::Enter));
-    assert_eq!(app.editor.text(), "@docs/", "a directory adds no space");
+    // This fixture's stable shallow-first order keeps .gitignore, docs/, src/.
+    let docs = match app.at_matches() {
+        Some((_, AtState::Ready(page))) => page
+            .rows
+            .iter()
+            .position(|entry| entry.path == "docs/")
+            .expect("docs folder in the bare listing"),
+        _ => panic!("expected a ready path page"),
+    };
+    for _ in 0..docs {
+        app.key(code(CrosstermKeyCode::Down));
+        screen(&mut app, 120, 30);
+    }
+    screen(&mut app, 120, 30);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@docs/", "Tab opens a folder in place");
     listed(&mut app);
-    // The popup now lists the directory's contents, never `docs/` itself.
     let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("This folder"), "{rendered}");
     assert!(rendered.contains("docs/my notes.md"), "{rendered}");
     assert!(!rendered.contains("src/"), "{rendered}");
-    assert!(!rendered.contains(" docs/ "), "{rendered}");
+
+    // From the self row, Tab highlights its first child without inserting.
     app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@docs/");
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("docs/my notes.md"), "{rendered}");
+    app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@\"docs/my notes.md\" ");
+    assert!(app.pending.is_none());
+
+    // Enter uses the selected folder, including an empty explicit directory.
+    let mut app = at_app(root.path());
+    app.editor.set_text("@empty/");
+    app.editor_revision += 1;
+    listed(&mut app);
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("This folder"), "{rendered}");
+    assert!(rendered.contains("No visible children"), "{rendered}");
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.editor.text(), "@empty/");
+    assert!(!app.path_tab_waiting());
+    screen(&mut app, 120, 30);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "@empty/ ");
+    assert!(app.pending.is_none());
 
     // A directory under the cwd is searched recursively, inserted cwd-relative.
+    let mut app = at_app(root.path());
     app.editor.set_text("@src/deepn");
     app.editor_revision += 1;
     listed(&mut app);
@@ -9973,20 +10096,31 @@ fn bare_at_waits_for_a_choice_and_directories_continue() {
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "@src/a/b/deepname.rs ");
 
+    let mut app = at_app(root.path());
     app.editor.set_text("@~");
     app.editor_revision += 1;
     listed(&mut app);
+    screen(&mut app, 120, 30);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(
+        app.editor.text(),
+        "@~",
+        "self Tab selects rather than inserts"
+    );
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "@~/notes/");
     listed(&mut app);
     let rendered = screen(&mut app, 120, 30);
     assert!(rendered.contains("~/notes/todo.md"), "{rendered}");
     app.key(code(CrosstermKeyCode::Enter));
-    assert_eq!(app.editor.text(), "@~/notes/todo.md ");
+    assert_eq!(app.editor.text(), "@~/notes/ ");
 
+    let mut app = at_app(root.path());
     app.editor.set_text("@../ho");
     app.editor_revision += 1;
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "@../home/");
 }
@@ -10015,11 +10149,12 @@ fn esc_closes_the_at_popup_and_other_inputs_do_not_open_it() {
     assert_eq!(app.editor.mode(), Mode::Normal);
     assert!(app.at_query().is_none(), "normal mode");
 
-    // Before the listing arrives, enter sends the text as typed.
+    // Before the search arrives, Enter still cannot send an active reference.
     let mut app = at_app(root.path());
     type_text(&mut app, "@x");
     app.key(code(CrosstermKeyCode::Enter));
-    assert!(matches!(app.pending.take(), Some(Work::Send(_))));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "@x");
 }
 
 #[test]
@@ -10033,6 +10168,7 @@ fn a_quoted_directory_keeps_its_closing_quote_and_completion_continues_inside() 
     app.editor.set_text("@\"my di");
     app.editor_revision += 1;
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "@\"my dir/\"");
     assert_eq!(app.editor.cursor_offset(), 9, "before the closing quote");
@@ -10040,6 +10176,7 @@ fn a_quoted_directory_keeps_its_closing_quote_and_completion_continues_inside() 
     type_text(&mut app, "inn");
     assert_eq!(app.editor.text(), "@\"my dir/inn\"");
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "@\"my dir/inner.txt\" ");
 }
@@ -10081,13 +10218,16 @@ fn path_wait_is_draft_bound_and_keeps_an_unrelated_notice() {
     app.editor.set_text("@");
     app.editor_revision += 1;
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none() && !app.popup.slash_chosen);
+    assert_eq!(app.editor.text(), "@", "bare @ never guesses or sends");
     app.key(code(CrosstermKeyCode::Down));
     assert_eq!(app.notice_text(), "Unrelated notice");
     assert!(app.popup.slash_chosen);
     assert_eq!(app.popup.slash_index, 1);
-    app.key(code(CrosstermKeyCode::Enter));
+    screen(&mut app, 120, 30);
+    app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "@docs/");
     assert_eq!(app.editor.cursor_offset(), 6);
     assert!(app.pending.is_none());
@@ -10101,6 +10241,7 @@ fn path_completion_mid_text_keeps_one_space() {
     app.editor.replace(0, 3, "@ma", 3);
     app.editor_revision += 1;
     listed(&mut app);
+    screen(&mut app, 120, 30);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.editor.text(), "@src/main.rs rest");
     assert_eq!(app.editor.cursor_offset(), 13, "after the one space");

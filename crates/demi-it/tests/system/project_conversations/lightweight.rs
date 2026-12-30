@@ -10,6 +10,15 @@ const GENERAL_DRAFT: &str = "General draft stays with Studio";
 const LEAD_DRAFT: &str = "Stay a lead draft through both handler changes";
 const FOLLOWUP: &str = "Keep both sign-offs";
 const FOLLOWUP_ANSWER: &str = "Both sign-offs stay in the plan.";
+const ENTER_RELEASE: &[u8] = b"\x1b[13;1:3u";
+
+fn composer_row_shows(tui: &TuiPty, text: &str) -> bool {
+    tui.cursor_cell().is_some_and(|(row, _)| {
+        tui.screen_rows()
+            .get(usize::from(row))
+            .is_some_and(|line| line.contains(text))
+    })
+}
 
 fn mobile(world: &World) -> TuiPty {
     let mut tui = TuiPty::spawn(world, 28, 54, &[("TERM", "xterm-256color")]);
@@ -526,7 +535,7 @@ fn mobile_repository_completion_space_then_enter_binds_the_exact_checkout() {
         tui.paste(format!("@{}", world.path("work/rel").display()).as_bytes());
         let first = parent.unwrap_or(name);
         show(&mut tui, &format!("{first}/"));
-        tui.key(b"\r"); // Accept the completion, not the repository or opening.
+        tui.key(b"\t"); // Open the selected folder instead of taking it with Enter.
         wait_for_directory(&mut tui, first);
         if parent.is_some() {
             // Still inside the closing quote: ordinary typing and Tab can
@@ -537,6 +546,7 @@ fn mobile_repository_completion_space_then_enter_binds_the_exact_checkout() {
             wait_for_directory(&mut tui, name);
         }
         tui.key(b" \r"); // Leave completion and choose the directory.
+        tui.key(ENTER_RELEASE);
         tui.wait_for("the repository choice and unchanged opening", WAIT, |t| {
             t.shown(name) && !t.shown("Repository path") && t.shown(OPENING)
         });
@@ -564,6 +574,159 @@ fn mobile_repository_completion_space_then_enter_binds_the_exact_checkout() {
         assert!(tui.quit().success());
         world.check_script_exit(OPENING);
     }
+}
+
+#[test]
+fn workspace_free_discussion_completes_folder_and_deep_file_without_leaking_or_sending_early() {
+    const OPENING: &str = "Discuss path search";
+    const OPENING_REPLY: &str = "Discussion is ready.";
+    const FOLDER_PROMPT: &str = "Inspect @~/code/repo/ listing";
+    const FOLDER_REPLY: &str = "Folder reference noted.";
+    const FILE_PROMPT: &str = "Read @\"~/code/repo/src/deep folder/parser/file.py\" ok";
+    const FILE_REPLY: &str = "File reference noted.";
+    const PRIVATE_FILE_BODY: &str = "PRIVATE_FILE_CONTENT_MUST_NOT_REACH_THE_PROMPT";
+
+    let mut world = World::sandbox();
+    let file = world.path("home/code/repo/src/deep folder/parser/file.py");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, PRIVATE_FILE_BODY).unwrap();
+    world.expect_case(
+        "worker",
+        vec![
+            pi_text_exchange(OPENING, OPENING_REPLY),
+            pi_text_exchange(FOLDER_PROMPT, FOLDER_REPLY),
+            pi_text_exchange(FILE_PROMPT, FILE_REPLY),
+        ],
+    );
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let mut tui = mobile(&world); // 28×54: keep the real conversation narrow.
+    new_project(&mut tui, b" n");
+    tui.paste(OPENING.as_bytes());
+    tui.key(b"\r");
+    wait_recipient(&mut tui, OPENING);
+    show(&mut tui, OPENING_REPLY);
+
+    let lead = one_project(&mut owner, &root, OPENING);
+    assert!(owner.row(&lead)["workspaceId"].is_null());
+    assert!(owner.row(&lead)["projectRepository"].is_null());
+    assert_eq!(
+        common::sql(&world, "SELECT COUNT(*) FROM workspaces"),
+        json!([[0]])
+    );
+    assert_eq!(prompt_inputs(&world, &lead, 1), vec![OPENING]);
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    wait_recipient(&mut tui, OPENING);
+
+    // A fast Enter burst accepts the folder token once, but never submits it.
+    tui.key(b"i");
+    tui.paste(b"Inspect @~/code/rep");
+    tui.wait_for("repo folder suggestion", WAIT, |t| {
+        t.inserting("Inspect @~/code/rep") && t.shown("repo/")
+    });
+    tui.send(b"\r\r");
+    tui.wait_for(
+        "rapid Enter leaves the selected folder in the composer",
+        WAIT,
+        |t| {
+            addressed_to(t, OPENING)
+                && t.shown("INSERT")
+                && composer_row_shows(t, "Inspect @~/code/repo/")
+        },
+    );
+    assert_eq!(prompt_inputs(&world, &lead, 1), vec![OPENING]);
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    tui.key(ENTER_RELEASE);
+    tui.paste(b"listing");
+    tui.wait_for("folder token remains editable", WAIT, |t| {
+        t.inserting(FOLDER_PROMPT)
+    });
+    tui.key(b"\r");
+    show(&mut tui, FOLDER_REPLY);
+    owner.idle(&lead);
+    assert_eq!(
+        prompt_inputs(&world, &lead, 1),
+        vec![OPENING, FOLDER_PROMPT]
+    );
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    wait_recipient(&mut tui, OPENING);
+
+    // A missing path is only a local suggestion failure. Esc keeps the draft;
+    // then replace it with the owner's deep-file search in the same chat.
+    tui.key(b"i");
+    tui.paste(b"Keep this @~/code/missing");
+    tui.wait_for("missing path is visible without submission", WAIT, |t| {
+        t.shown("No matching path") && composer_row_shows(t, "Keep this @~/code/missing")
+    });
+    tui.key(ESC);
+    tui.wait_for(
+        "Esc dismisses completion and preserves the draft",
+        WAIT,
+        |t| {
+            addressed_to(t, OPENING)
+                && !t.shown("No matching path")
+                && composer_row_shows(t, "Keep this @~/code/missing")
+        },
+    );
+    assert_eq!(
+        prompt_inputs(&world, &lead, 1),
+        vec![OPENING, FOLDER_PROMPT]
+    );
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    tui.key(&[ESC, b"%c"].concat());
+    tui.wait_for("replace the canceled draft", WAIT, |t| t.inserting(""));
+
+    tui.paste(b"Read @~/code/rep");
+    tui.wait_for("folder for the deep file search", WAIT, |t| {
+        t.inserting("Read @~/code/rep") && t.shown("repo/")
+    });
+    tui.key(b"\t");
+    tui.wait_for("Tab opens the folder without sending", WAIT, |t| {
+        addressed_to(t, OPENING) && t.inserting("Read @~/code/repo/") && t.shown("src/")
+    });
+    tui.paste(b"file.py");
+    tui.wait_for("owner example searches a deeper file", WAIT, |t| {
+        t.inserting("Read @~/code/repo/file.py") && t.shown("deep folder/parser/file.py")
+    });
+    let file_reference = "@\"~/code/repo/src/deep folder/parser/file.py\"";
+    let selected_file = format!("Read {file_reference} ");
+    tui.key(b"\r");
+    tui.wait_for("deep file is quoted and filled, not sent", WAIT, |t| {
+        addressed_to(t, OPENING)
+            && t.shown("INSERT")
+            && composer_row_shows(t, selected_file.trim_end())
+    });
+    assert_eq!(
+        prompt_inputs(&world, &lead, 1),
+        vec![OPENING, FOLDER_PROMPT]
+    );
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    tui.key(ENTER_RELEASE);
+    tui.paste(b"ok");
+    tui.wait_for(
+        "quoted reference remains in the conversation draft",
+        WAIT,
+        |t| t.inserting(FILE_PROMPT),
+    );
+    assert!(!tui.shown(PRIVATE_FILE_BODY));
+    assert_eq!(
+        prompt_inputs(&world, &lead, 1),
+        vec![OPENING, FOLDER_PROMPT]
+    );
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    tui.key(b"\r");
+    show(&mut tui, FILE_REPLY);
+    owner.idle(&lead);
+
+    assert_eq!(
+        prompt_inputs(&world, &lead, 1),
+        vec![OPENING, FOLDER_PROMPT, FILE_PROMPT]
+    );
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    assert!(!tui.shown(PRIVATE_FILE_BODY));
+    assert!(tui.quit().success());
+    world.check_script_exit(OPENING);
 }
 
 #[test]
@@ -619,7 +782,13 @@ fn new_project_repository_journey() {
         assert!(!tui.shown("Enter send"));
         tui.paste(format!("@\"{}", outside.join("ext").display()).as_bytes());
         show(&mut tui, "external checkout");
-        tui.key(b"\r\r");
+        tui.key(b"\r"); // Finish the token, leaving the filled field for review.
+        tui.key(ENTER_RELEASE);
+        tui.wait_for("exact external checkout choice is painted", WAIT, |t| {
+            t.shown("Repository path") && t.shown("external checkout/") && t.shown("Enter choose")
+        });
+        tui.key(b"\r"); // Choose the exact repository locally, not the project.
+        tui.key(ENTER_RELEASE);
         tui.wait_for("selected external checkout in local draft", WAIT, |t| {
             t.shown("external checkout") && !t.shown("Repository path")
         });
@@ -672,8 +841,10 @@ fn new_project_repository_journey() {
         show(&mut tui, "Repository path");
         tui.paste(nested.to_str().unwrap().as_bytes());
         tui.key(b"\r");
+        tui.key(ENTER_RELEASE);
         show(&mut tui, "not the root");
         tui.key(b"\r");
+        tui.key(ENTER_RELEASE);
         tui.wait_for(
             "invalid target refused with draft and target intact",
             WAIT,
@@ -693,6 +864,7 @@ fn new_project_repository_journey() {
         // though the underlying draft is in Normal mode.
         tui.key(external.to_str().unwrap().as_bytes());
         tui.key(b"\r");
+        tui.key(ENTER_RELEASE);
         tui.wait_for("corrected draft with selected source", WAIT, |t| {
             t.shown("external checkout") && t.shown(NAME) && !t.shown("Repository path")
         });
