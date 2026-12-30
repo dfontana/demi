@@ -11,6 +11,7 @@ use demi_protocol::agent::ReportOutcome;
 use demi_protocol::chat::{ChatBlockKey, HistoricalTopicBlock};
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::AgentId;
+use demi_protocol::meta::{CodemodeCall, CodemodeRole};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
@@ -88,8 +89,63 @@ impl ScrollAnchor {
 /// How far tool, thinking and mail blocks sit right of prose.
 pub(crate) const BLOCK_INDENT: usize = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Branch {
+    Parent,
+    Child,
+    LastChild,
+}
+
+impl Branch {
+    const INDENT: usize = 3;
+
+    /// Exact membership is necessary but not sufficient: don't draw
+    /// through unrelated rows, reorder events, or start mid-page.
+    fn next(
+        connected: &mut Option<CodemodeCall>,
+        role: Option<CodemodeRole>,
+        following: Option<CodemodeRole>,
+    ) -> Option<Self> {
+        use CodemodeRole::{Child, Parent};
+        let previous = connected.take();
+        let (call, branch) = match role? {
+            Parent(call) => (call, Self::Parent),
+            Child(call) if previous == Some(call) => (call, Self::Child),
+            Child(_) => return None,
+        };
+        if following == Some(Child(call)) {
+            *connected = Some(call);
+            Some(branch)
+        } else {
+            (branch == Self::Child).then_some(Self::LastChild)
+        }
+    }
+
+    fn decorate(self, rows: &mut [Row]) {
+        let style = theme::MUTED.not_reversed();
+        for (i, row) in rows.iter_mut().enumerate() {
+            if self != Self::Parent {
+                // Shift copy cells and link fragments with the ink, but
+                // never give the tree itself source text or a link.
+                row.indent(Self::INDENT);
+            }
+            let gutter = match (self, i) {
+                (Self::Parent, 0) => continue,
+                // Continue through the existing two-column body pad.
+                (Self::Parent, _) => "│ ",
+                (Self::Child, 0) => "├─ ",
+                (Self::Child, _) => "│  ",
+                (Self::LastChild, 0) => "└─ ",
+                (Self::LastChild, _) => "   ",
+            };
+            row.line.spans[0] = Span::styled(gutter, style);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Key {
+    branch: Option<Branch>,
     rev: u64,
     width: usize,
     expanded: bool,
@@ -150,6 +206,7 @@ pub struct TranscriptView {
     cache: HashMap<ItemId, Arc<Rendered>>,
     // Typed projection evidence stays beside stable transcript item IDs.
     project_activity: HashMap<ItemId, Activity>,
+    codemode: HashMap<ItemId, CodemodeRole>,
     project_sources: SourceIndex,
     // Unlike positional item IDs, sender colors survive reset_entries on a history prepend.
     sender_colors: SenderColors,
@@ -350,11 +407,16 @@ fn render_item(
             (lines, body_start)
         }
         ItemBody::Tool(tool) => {
-            let rows = if crate::tool::image_read(tool).is_some() {
+            let child = matches!(key.branch, Some(Branch::Child | Branch::LastChild));
+            let inner = if child { inner - Branch::INDENT } else { inner };
+            let mut rows = if crate::tool::image_read(tool).is_some() {
                 crate::tool::image_read_rows(tool, inner, expanded, key.quiet, gfx)
             } else {
-                crate::tool::tool_rows(tool, inner, expanded, gfx)
+                crate::tool::tool_rows(tool, inner, expanded, child, gfx)
             };
+            if let Some(branch) = key.branch {
+                branch.decorate(&mut rows);
+            }
             let lines = indented(rows, indent);
             let body_start = if expanded { 1 } else { lines.len() };
             (lines, body_start)
@@ -428,6 +490,7 @@ impl TranscriptView {
         self.items.clear();
         self.cache.clear();
         self.project_activity.clear();
+        self.codemode.clear();
         self.project_sources = SourceIndex::default();
         self.stamp = None;
         self.sync_entries(entries, &HashSet::new());
@@ -449,6 +512,11 @@ impl TranscriptView {
             let entry = &entries[i];
             let rev = self.items.get(i).map_or(0, |item| item.rev + 1);
             let item = crate::acp::item(i as ItemId, rev, entry);
+            let role = crate::acp::codemode_role(entry);
+            let role_changed = match role {
+                Some(role) => self.codemode.insert(item.id, role) != Some(role),
+                None => self.codemode.remove(&item.id).is_some(),
+            };
             let next = crate::acp::project_activity(entry);
             let prior = self.project_activity.get(&item.id);
             let activity_changed = prior != next.as_ref();
@@ -461,7 +529,7 @@ impl TranscriptView {
                 }
             }
             if let Some(prior) = self.items.get_mut(i) {
-                if activity_changed || prior.body != item.body {
+                if role_changed || activity_changed || prior.body != item.body {
                     *prior = item;
                 }
             } else {
@@ -692,7 +760,22 @@ impl TranscriptView {
         let mut after_prompt = false;
         let mut end = 0;
         let mut focused_was_hidden = false;
-        for item in items {
+        let mut connected = None;
+        let show_tree =
+            !quiet && !self.codemode.is_empty() && width >= BLOCK_INDENT + Branch::INDENT + 2;
+        for (i, item) in items.iter().copied().enumerate() {
+            let branch = if show_tree {
+                Branch::next(
+                    &mut connected,
+                    self.codemode.get(&item.id).copied(),
+                    items
+                        .get(i + 1)
+                        .and_then(|n| self.codemode.get(&n.id))
+                        .copied(),
+                )
+            } else {
+                None
+            };
             let activity = self.project_activity.get(&item.id);
             let projection = groups.project(
                 &mut self.sender_colors,
@@ -742,6 +825,7 @@ impl TranscriptView {
                 _ => Class::Project,
             };
             let key = Key {
+                branch,
                 rev: item.rev,
                 width,
                 expanded: here == Class::Block && expanded,

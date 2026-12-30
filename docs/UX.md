@@ -281,6 +281,18 @@ Keep screen-specific feedback scoped to that screen.
 > the other project and any report arriving during the send remain in Updates,
 > and the owner stays in the chat they chose.
 
+> **Prefer** keeping codemode’s tool calls individually readable, with a
+> quiet connector back to the script that started them. No group fold.
+>
+> **Where this applies** Visible tool rows in the transcript. Preserve event
+> order and keep the row flat if its parent is missing or the path is broken.
+>
+> **Why** A separate tool row can look like a new action by the model.
+>
+> **How to check it** Expand a multiline result, copy across child rows,
+> then switch between Quiet and All. Neither the connector nor a hidden
+> tool should become new transcript text.
+
 ### For agents maintaining this guide
 
 Leave unanswered prompts blank. Keep the owner's wording intact in the form.

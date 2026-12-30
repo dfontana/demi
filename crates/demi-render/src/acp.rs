@@ -8,7 +8,7 @@ use demi_protocol::acp::{
 };
 use demi_protocol::chat::{ChatBlockKey, ChatBlockKind};
 use demi_protocol::event::TranscriptEntry;
-use demi_protocol::meta::{DemiMeta, ExtraToolKind, Origin};
+use demi_protocol::meta::{CodemodeRole, DemiMeta, ExtraToolKind, Origin};
 use demi_protocol::transcript::verified_wait_project;
 
 use crate::model::{Image, Item, ItemBody, ItemId, Level, Tool, ToolKind, ToolOut, ToolStatus};
@@ -212,6 +212,13 @@ fn body(u: &SessionUpdate) -> ItemBody {
             level: Level::Info,
             text: "(unsupported entry)".into(),
         },
+    }
+}
+
+pub(crate) fn codemode_role(entry: &TranscriptEntry) -> Option<CodemodeRole> {
+    match &entry.update {
+        SessionUpdate::ToolCall(t) => DemiMeta::read(t.meta.as_ref()).codemode,
+        _ => None,
     }
 }
 

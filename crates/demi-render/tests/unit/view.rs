@@ -450,6 +450,174 @@ fn tool_with_id(id: &str, name: &str, output: &str, verified_wait: bool) -> Tran
     }
 }
 
+fn grouped_tool(id: &str, name: &str, output: &str, role: CodemodeRole) -> TranscriptEntry {
+    let mut entry = tool_with_id(id, name, output, false);
+    let SessionUpdate::ToolCall(t) = &mut entry.update else {
+        panic!()
+    };
+    DemiMeta {
+        codemode: Some(role),
+        ..Default::default()
+    }
+    .write(&mut t.meta);
+    entry
+}
+
+#[test]
+fn codemode_needs_an_unbroken_chain_from_the_exact_parent() {
+    use demi_protocol::meta::{
+        CodemodeCall,
+        CodemodeRole::{Child, Parent},
+    };
+
+    let a = CodemodeCall {
+        launch: 1,
+        execution: 1,
+    };
+    let b = CodemodeCall {
+        launch: 1,
+        execution: 2,
+    };
+    let other_launch = CodemodeCall {
+        launch: 2,
+        execution: 1,
+    };
+    let parent = grouped_tool("p", "codemode", "first", Parent(a));
+    let child = grouped_tool("x", "read", "child", Child(a));
+    let mut entries = vec![parent.clone(), child.clone()];
+    let mut v = TranscriptView::from_entries(&entries[1..]);
+    assert_eq!(plain(&v.snapshot_lines(40)), ["  read ✓ child"]);
+    v.reset_entries(&entries);
+    assert_eq!(plain(&v.snapshot_lines(40))[1], "  └─ read ✓ child");
+    entries.push(grouped_tool("y", "read", "sibling", Child(a)));
+    v.sync_entries(&entries, &HashSet::new());
+    assert_eq!(
+        plain(&v.snapshot_lines(40)),
+        [
+            "  codemode ✓ first",
+            "  ├─ read ✓ child",
+            "  └─ read ✓ sibling",
+        ]
+    );
+    // Metadata alone changing must invalidate both this and adjacent rows.
+    entries[1] = grouped_tool("x", "read", "child", Child(other_launch));
+    v.sync_entries(&entries, &HashSet::from([1]));
+    assert_eq!(
+        plain(&v.snapshot_lines(40)),
+        ["  codemode ✓ first", "  read ✓ child", "  read ✓ sibling",]
+    );
+    for intervening in [
+        grouped_tool("other", "codemode", "second", Parent(b)),
+        tool_with_id("p/1", "read", "ordinary", false),
+        tool_with_id("other", "codemode", "unwitnessed", false),
+    ] {
+        v.reset_entries(&[parent.clone(), intervening, child.clone()]);
+        let lines = plain(&v.snapshot_lines(40));
+        assert_eq!(lines[0], "  codemode ✓ first");
+        assert_eq!(lines[2], "  read ✓ child");
+        assert!(!lines.join("").contains(['├', '└', '│']));
+    }
+}
+
+#[test]
+fn codemode_child_status_survives_a_long_name_on_a_phone() {
+    use demi_protocol::meta::CodemodeCall;
+    let call = CodemodeCall {
+        launch: 1,
+        execution: 1,
+    };
+    let name = "synthetic_long_tool_for_regression";
+    let mut child = grouped_tool("long", name, "problem", CodemodeRole::Child(call));
+    let SessionUpdate::ToolCall(t) = &mut child.update else {
+        panic!()
+    };
+    t.status = ToolCallStatus::Failed;
+    let mut v = TranscriptView::from_entries(&[
+        grouped_tool("p", "codemode", "script", CodemodeRole::Parent(call)),
+        child,
+    ]);
+    // The 40-column terminal has a 38-column transcript.
+    let compact = v.snapshot_lines(38);
+    assert!(compact[1].to_string().ends_with("… ✗"), "{compact:?}");
+    assert!(compact[1].width() <= 38);
+    assert!(
+        v.snapshot_lines(54)[1]
+            .to_string()
+            .contains(&format!("{name} ✗"))
+    );
+}
+
+#[test]
+fn codemode_gutter_is_not_source_text_and_keeps_wrapped_targets_and_hits() {
+    use demi_protocol::meta::{
+        CodemodeCall,
+        CodemodeRole::{Child, Parent},
+    };
+    let call = CodemodeCall {
+        launch: 1,
+        execution: 1,
+    };
+    let mut link = grouped_tool(
+        "child",
+        "web_fetch",
+        "[Details](https://example.org/long-document)",
+        Child(call),
+    );
+    let SessionUpdate::ToolCall(t) = &mut link.update else {
+        panic!()
+    };
+    t.kind = demi_protocol::acp::ToolKind::Fetch;
+    let entries = [
+        grouped_tool("p", "codemode", "first\nsecond", Parent(call)),
+        link,
+        grouped_tool("last", "read", "last", Child(call)),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    v.expanded.extend([0, 1]);
+    for width in [40, 54, 120] {
+        v.scroll = 0;
+        let lines = v.snapshot_lines(width);
+        assert!(lines.iter().all(|line| line.width() <= width));
+        let ink = plain(&lines);
+        assert_eq!(&ink[1..3], ["  │ first", "  │ second"]);
+        let body = 4..v.item_start(2).unwrap();
+        assert!(ink[body.clone()].iter().all(|s| s.starts_with("  │    ")));
+        let link = &v.visible_web_links(40).nth(body.start).unwrap()[0];
+        assert_eq!(link.target(), "https://example.org/long-document");
+        assert_eq!(
+            &ink[body.start]
+                .chars()
+                .skip(link.columns.start)
+                .take(link.columns.len())
+                .collect::<String>(),
+            "Details"
+        );
+        let copy = v.visible_copy_rows(40).cloned().collect::<Vec<_>>();
+        assert!(copy.iter().all(|row| !row.text.contains(['│', '├', '└'])));
+        assert!(!copy[3].contains(2) && copy[3].contains(5));
+        let text = crate::selection::selected_text(&copy, (body.start, 0), (body.end - 1, width));
+        assert_eq!(text, "Details (https://example.org/long-document)");
+        v.scroll = body.start;
+        assert_eq!(v.hit(0), Some(Hit::Tool(1)));
+        let anchor = v.scroll_anchor().unwrap();
+        v.scroll = 0;
+        v.restore_anchor(anchor);
+        assert_eq!(v.visible(1)[0], lines[body.start]);
+        assert!(v.focus_step(true, 4));
+        assert_eq!(v.focused, Some(2));
+        v.focused = None;
+    }
+    for width in 1..12 {
+        assert!(
+            v.snapshot_lines(width)
+                .iter()
+                .all(|line| line.width() <= width)
+        );
+    }
+    general(&mut v, "Owner", "Worker", false);
+    assert!(v.snapshot_lines(40).is_empty());
+}
+
 fn general(v: &mut TranscriptView, director: &str, lead: &str, raw: bool) {
     let ProjectResultProvenance { root_id, lead_id } = lane();
     v.set_coordination_labels([(lead_id.clone(), lead.to_owned())].into());

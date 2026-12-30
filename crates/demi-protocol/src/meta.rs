@@ -137,6 +137,22 @@ pub enum CoordinationNoticeKind {
     Handback,
 }
 
+/// Display-only identity of one execution. The adapter resolves exact live
+/// parent IDs before assigning this token; raw IDs need not escape into
+/// other rows, and repeated IDs across executions or launches cannot alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodemodeCall {
+    pub launch: u32,
+    pub execution: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum CodemodeRole {
+    Parent(CodemodeCall),
+    Child(CodemodeCall),
+}
+
 /// Fields ACP lacks. Every field is optional so that unknown or older
 /// payloads still decode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -168,6 +184,9 @@ pub struct DemiMeta {
     pub multiline: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_kind: Option<ExtraToolKind>,
+    /// One codemode execution or a direct tool call it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode: Option<CodemodeRole>,
     /// The title may carry result metadata, so a renderer can avoid repeating it as a summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_title_has_metadata: Option<bool>,

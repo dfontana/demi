@@ -503,7 +503,7 @@ fn every_collapsed_tool_is_one_row_and_long_body_notices_fit() {
     for item in fixtures::dense() {
         if let ItemBody::Tool(tool) = item.body {
             for width in [1, 12, 40, 100] {
-                let rows = crate::tool::tool_rows(&tool, width, false, None);
+                let rows = crate::tool::tool_rows(&tool, width, false, false, None);
                 assert_eq!(rows.len(), 1);
                 physical(
                     &rows.into_iter().map(|row| row.line).collect::<Vec<_>>(),

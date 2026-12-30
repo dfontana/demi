@@ -24,7 +24,7 @@ use demi_protocol::ids::{AgentId, RequestId, Timestamp};
 use demi_protocol::interaction::{
     CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
 };
-use demi_protocol::meta::{DemiMeta, Origin, ProjectReplyContext};
+use demi_protocol::meta::{CodemodeCall, CodemodeRole, DemiMeta, Origin, ProjectReplyContext};
 use serde_json::{Value, json};
 
 use super::harness::PiSessionStats;
@@ -206,6 +206,7 @@ impl CustomQuestion {
 struct Tool {
     name: String,
     args: Value,
+    active_codemode: Option<CodemodeCall>,
 }
 
 pub struct PiCodec {
@@ -220,6 +221,10 @@ pub struct PiCodec {
     messages: u64,
     history_incomplete: bool,
     tools: HashMap<String, Tool>,
+    codemode_executions: u64,
+    // A reused caller ID is ambiguous until settlement: after overlapping
+    // starts, one end does not establish which execution is still active.
+    seen_codemodes: HashSet<String>,
     dialogs: BTreeMap<String, Dialog>,
     /// A custom-answer step expected after a recorded Pi dialog response.
     question_continuation: Option<(RequestId, Method, CustomQuestion)>,
@@ -335,6 +340,8 @@ impl PiCodec {
             messages: 0,
             history_incomplete: false,
             tools: HashMap::new(),
+            codemode_executions: 0,
+            seen_codemodes: HashSet::new(),
             dialogs: BTreeMap::new(),
             question_continuation: None,
             status: None,
@@ -489,6 +496,7 @@ impl PiCodec {
     /// Marks unfinished tool calls failed (interrupt, crash).
     fn close_tools(&mut self, out: &mut Vec<Decoded>) {
         self.question_continuation = None;
+        self.seen_codemodes.clear();
         let mut ids: Vec<String> = self.tools.drain().map(|(id, _)| id).collect();
         ids.sort();
         for id in ids {
@@ -543,6 +551,7 @@ impl PiCodec {
             self.review.agent_edge(false, &mut out);
             self.pending_prompts.fence();
             self.fence_project_context();
+            self.fence_codemode();
             out.push(Decoded::Event(AgentEvent::Raw(rec)));
         }
         out
@@ -554,6 +563,7 @@ impl PiCodec {
     /// and `agent_settled` ends the turn. Anything else becomes a warning.
     pub fn decode_oversized(&mut self, head: &[u8], bytes: u64, at: Timestamp) -> Vec<Decoded> {
         self.fence_project_context();
+        self.fence_codemode();
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
         self.pending_prompts.invalidate_review();
@@ -801,6 +811,8 @@ impl PiCodec {
                 self.set_status(out, RunStatus::Thinking, None);
             }
             "agent_end" => {
+                // Pi drops its nested execution scopes here, even before a retry.
+                self.fence_codemode();
                 if r["willRetry"] == true {
                     self.pending_prompts.invalidate_review();
                 }
@@ -1227,11 +1239,15 @@ impl PiCodec {
                     .kind(desc.kind)
                     .status(ToolCallStatus::Pending)
                     .meta(with_meta(&meta));
+                if name == "codemode" && self.tools.contains_key(&id) {
+                    self.seen_codemodes.insert(id.clone());
+                }
                 self.tools.insert(
                     id,
                     Tool {
                         name,
                         args: Value::Null,
+                        active_codemode: None,
                     },
                 );
                 Self::update(out, SessionUpdate::ToolCall(call));
@@ -1245,6 +1261,7 @@ impl PiCodec {
                     call["name"].as_str(),
                     args,
                     ToolCallStatus::Pending,
+                    None,
                     out,
                 );
             }
@@ -1261,12 +1278,18 @@ impl PiCodec {
         name: Option<&str>,
         args: Value,
         status: ToolCallStatus,
+        codemode: Option<CodemodeRole>,
         out: &mut Vec<Decoded>,
     ) {
         let tool = self.tools.entry(id.to_owned()).or_insert_with(|| Tool {
             name: name.unwrap_or("tool").to_owned(),
             args: Value::Null,
+            active_codemode: None,
         });
+        tool.active_codemode = match codemode {
+            Some(CodemodeRole::Parent(call)) => Some(call),
+            _ => None,
+        };
         tool.args = args.clone();
         let desc = describe_pi(&tool.name, &args, &self.cwd);
         let mut fields = ToolCallUpdateFields::new()
@@ -1279,19 +1302,56 @@ impl PiCodec {
         if !diffs.is_empty() {
             fields = fields.content(diffs);
         }
-        Self::update(
-            out,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id.to_owned(), fields)),
-        );
+        let mut update = ToolCallUpdate::new(id.to_owned(), fields);
+        if codemode.is_some() {
+            update.meta = with_meta(&DemiMeta {
+                codemode,
+                ..Default::default()
+            });
+        }
+        Self::update(out, SessionUpdate::ToolCallUpdate(update));
+    }
+
+    fn fence_codemode(&mut self) {
+        for tool in self.tools.values_mut() {
+            tool.active_codemode = None;
+        }
+    }
+
+    // Pi gives each nested execution its immediate caller's exact ID. Do
+    // not infer it from the child ID, tool title or the session's flattened
+    // nestedCalls summary. Only active, top-level codemode executions qualify.
+    fn codemode_role(&mut self, id: &str, r: &Value) -> Option<CodemodeRole> {
+        if self.history_incomplete || id.trim().is_empty() {
+            return None;
+        }
+        let name = r["toolName"].as_str().filter(|s| !s.trim().is_empty())?;
+        if let Some(parent) = r.get("parentToolCallId") {
+            let call = self.tools.get(parent.as_str()?)?.active_codemode?;
+            return (!self.tools.contains_key(id)).then_some(CodemodeRole::Child(call));
+        }
+        if name != "codemode"
+            || self.tools.get(id).is_some_and(|tool| tool.name != name)
+            || !self.seen_codemodes.insert(id.to_owned())
+        {
+            return None;
+        }
+        self.codemode_executions += 1;
+        Some(CodemodeRole::Parent(CodemodeCall {
+            launch: self.launch,
+            execution: self.codemode_executions,
+        }))
     }
 
     fn tool_start(&mut self, r: &Value, out: &mut Vec<Decoded>) {
         let id = r["toolCallId"].as_str().unwrap_or_default().to_owned();
+        let codemode = self.codemode_role(&id, r);
         self.tool_args(
             &id,
             r["toolName"].as_str(),
             r["args"].clone(),
             ToolCallStatus::InProgress,
+            codemode,
             out,
         );
         self.set_status(

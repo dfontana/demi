@@ -171,6 +171,28 @@ mod tests {
         serde_json::to_string(&h).unwrap()
     }
     #[test]
+    fn session_only_codemode_does_not_turn_flat_summaries_into_child_rows() {
+        let data = json!({"entries":[
+            entry("a", Value::Null, json!({"role":"assistant","content":[{"type":"toolCall","id":"c","name":"codemode","arguments":{}}]})),
+            entry("t", json!("a"), json!({"role":"toolResult","toolCallId":"c","toolName":"codemode","isError":false,
+                "content":[{"type":"text","text":"done"}],
+                "nestedCalls":{"complete":true,"calls":[{"id":"c/1","name":"read","status":"ok","arguments":{"path":"not-visible"}}]}}))
+        ],"leafId":"t"});
+        let entries = read(data, None);
+        assert_eq!(entries.len(), 1);
+        assert!(!text(&entries).contains("not-visible"));
+        let SessionUpdate::ToolCall(t) = &entries[0].update else {
+            panic!()
+        };
+        assert_eq!(t.title, "codemode");
+        assert!(
+            demi_protocol::meta::DemiMeta::read(t.meta.as_ref())
+                .codemode
+                .is_none()
+        );
+    }
+
+    #[test]
     fn raw_branch_keeps_pre_compaction_text_thought_and_tools() {
         let data = json!({"entries":[
             user("u", Value::Null, "hello"),

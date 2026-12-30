@@ -958,6 +958,94 @@ fn pi_1_4_aborted_stop_reason_fixture_is_an_interrupt_not_a_failure() {
 }
 
 #[test]
+fn codemode_tracks_only_active_direct_calls_by_exact_id_and_survives_abort() {
+    use demi_protocol::meta::CodemodeRole::{Child, Parent};
+    use demi_protocol::transcript::Transcript;
+
+    let mut codec = codec();
+    let start = |id: &str, name: &str| json!({"type":"tool_execution_start","toolName":name,"toolCallId":id,"args":{}});
+    let child = |id: &str, parent: &str| {
+        let mut r = start(id, "read");
+        r["parentToolCallId"] = json!(parent);
+        r
+    };
+    let mut transcript = Transcript::default();
+    for event in feed(
+        &mut codec,
+        &[
+            json!({"type":"agent_start"}),
+            start("a", "codemode"),
+            start("b", "codemode"),
+            child("opaque", "a"),
+            child("a/1", "b"), // Looks like a's, but the explicit caller is b.
+            start("a/2", "read"),
+            child("grandchild", "opaque"),
+            child("missing", "not-here"),
+            child("other", "a/2"),
+            json!({"type":"tool_execution_end","toolName":"codemode","toolCallId":"a","result":{}}),
+            child("late", "a"),
+            json!({"type":"agent_settled","aborted":true}),
+            child("after", "b"),
+        ],
+    ) {
+        if let AgentEvent::Update(update) = event {
+            transcript.apply(Timestamp(7), &update);
+        }
+    }
+    let tools = transcript
+        .entries()
+        .iter()
+        .map(|entry| {
+            let SessionUpdate::ToolCall(t) = &entry.update else {
+                panic!()
+            };
+            (DemiMeta::read(t.meta.as_ref()).codemode, t.status)
+        })
+        .collect::<Vec<_>>();
+    let (Some(Parent(a)), Some(Parent(b))) = (tools[0].0, tools[1].0) else {
+        panic!()
+    };
+    assert_ne!(a, b);
+    assert_eq!(tools[2], (Some(Child(a)), ToolCallStatus::Failed));
+    assert_eq!(tools[3], (Some(Child(b)), ToolCallStatus::Failed));
+    assert!(tools[4..].iter().all(|(role, _)| role.is_none()));
+
+    let record = |c: &mut PiCodec, r| {
+        events_at(c, &r, 8).into_iter().find_map(|e| match e {
+            AgentEvent::Update(SessionUpdate::ToolCallUpdate(u)) => {
+                DemiMeta::read(u.meta.as_ref()).codemode
+            }
+            _ => None,
+        })
+    };
+    let again = record(&mut codec, start("b", "codemode")).unwrap();
+    assert_ne!(again, Parent(b));
+
+    // An overlapping second announcement makes this caller ID ambiguous.
+    let announcement = json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","toolName":"codemode","id":"b"}});
+    record(&mut codec, announcement.clone());
+    record(&mut codec, start("b", "codemode"));
+    let duplicate = record(&mut codec, child("ambiguous", "b"));
+    // One end cannot tell us which of the two overlapping callers closed.
+    record(
+        &mut codec,
+        json!({"type":"tool_execution_end","toolName":"codemode","toolCallId":"b","result":{}}),
+    );
+    record(&mut codec, announcement);
+    record(&mut codec, start("b", "codemode"));
+    let reused = record(&mut codec, child("reused", "b"));
+
+    record(&mut codec, start("c", "codemode"));
+    codec.decode(b"{malformed", Timestamp(8));
+    let malformed = record(&mut codec, child("after-malformed", "c"));
+    assert_eq!((duplicate, reused, malformed), (None, None, None));
+
+    assert!(record(&mut codec, start("d", "codemode")).is_some());
+    codec.history_gap();
+    assert_eq!(record(&mut codec, child("after-gap", "d")), None);
+}
+
+#[test]
 fn edit_tools_carry_diffs_and_status_changes_are_deduplicated() {
     let mut c = codec();
     let args = json!({"path": "/repo/src/a.rs", "edits": [{"oldText": "a", "newText": "b"}, {"oldText": "c", "newText": "d"}]});

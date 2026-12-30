@@ -455,9 +455,18 @@ pub(crate) fn tool_rows(
     t: &Tool,
     width: usize,
     expanded: bool,
+    nested: bool,
     gfx: Option<&mut Gfx<'_>>,
 ) -> Vec<Row> {
-    let mut v = vec![Row::from(header(t, width))];
+    // Don't let the gutter push a long custom tool's status off-screen.
+    let heading = if nested && width >= 3 && t.name.width() + 3 > width {
+        let mut line = truncate(Line::styled(t.name.clone(), theme::TOOL_NAME), width - 2);
+        line.spans.extend([" ".into(), glyph(t.status)]);
+        line
+    } else {
+        header(t, width)
+    };
+    let mut v = vec![Row::from(heading)];
     if expanded {
         v.extend(body_rows(t, width, gfx));
     }

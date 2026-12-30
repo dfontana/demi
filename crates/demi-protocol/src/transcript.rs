@@ -4,10 +4,12 @@
 
 use std::collections::HashMap;
 
-use crate::acp::{ContentBlock, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus};
+use crate::acp::{
+    ContentBlock, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+};
 use crate::event::TranscriptEntry;
 use crate::ids::Timestamp;
-use crate::meta::{DemiMeta, ProjectResultProvenance};
+use crate::meta::{CodemodeRole, DemiMeta, ProjectResultProvenance};
 
 /// A wait is a child source only when the adapter annotated its intact
 /// successful direct return. Keep the witnessed shape (one nonblank text
@@ -43,6 +45,27 @@ pub struct Transcript {
     index: HashMap<Key, usize>,
 }
 
+/// Nested starts create their own rows. Reusing an ID patches an earlier
+/// position, so it cannot establish continuity. A model-issued parent, on
+/// the other hand, can have a pending row from the argument stream.
+fn patch_tool(tool: &mut ToolCall, update: &ToolCallUpdate, new_row: bool) {
+    if update.fields.status == Some(ToolCallStatus::InProgress) {
+        let codemode = DemiMeta::read(update.meta.as_ref())
+            .codemode
+            .filter(|role| {
+                new_row
+                    || matches!(role, CodemodeRole::Parent(_))
+                        && tool.status == ToolCallStatus::Pending
+            });
+        let mut meta = DemiMeta::read(tool.meta.as_ref());
+        if meta.codemode != codemode {
+            meta.codemode = codemode;
+            meta.write(&mut tool.meta);
+        }
+    }
+    tool.update(update.fields.clone());
+}
+
 impl Transcript {
     pub fn entries(&self) -> &[TranscriptEntry] {
         &self.entries
@@ -74,7 +97,7 @@ impl Transcript {
                         if u.fields == Default::default() {
                             return None;
                         }
-                        t.update(u.fields.clone());
+                        patch_tool(t, u, false);
                         // A witness belongs to this return, not to every
                         // subsequent output on the same tool call ID.
                         // A sliced/orphan update cannot supply it either.
@@ -96,7 +119,7 @@ impl Transcript {
                     // An update for a call we never saw starts one.
                     None => {
                         let mut t = ToolCall::new(u.tool_call_id.clone(), "");
-                        t.update(u.fields.clone());
+                        patch_tool(&mut t, u, true);
                         Some(self.push(key, at, SessionUpdate::ToolCall(t)))
                     }
                 }
@@ -258,6 +281,45 @@ mod tests {
             },
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn a_reused_tool_id_cannot_retrofit_a_codemode_branch() {
+        use crate::meta::{CodemodeCall, CodemodeRole};
+        let role = CodemodeRole::Child(CodemodeCall {
+            launch: 1,
+            execution: 1,
+        });
+        let mut meta = None;
+        DemiMeta {
+            codemode: Some(role),
+            ..Default::default()
+        }
+        .write(&mut meta);
+        let child = SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(
+                "x",
+                ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
+            )
+            .meta(meta),
+        );
+        let mut transcript = Transcript::default();
+        transcript.apply(Timestamp(1), &child);
+        transcript.apply(
+            Timestamp(2),
+            &SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "x",
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            )),
+        );
+        transcript.apply(Timestamp(3), &chunk("interruption", "unrelated"));
+        // The reducer patches the old position. A new start cannot claim
+        // continuity through the intervening message.
+        assert_eq!(transcript.apply(Timestamp(4), &child), Some(0));
+        let SessionUpdate::ToolCall(t) = &transcript.entries()[0].update else {
+            panic!()
+        };
+        assert!(DemiMeta::read(t.meta.as_ref()).codemode.is_none());
     }
 
     #[test]

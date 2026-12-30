@@ -16,6 +16,7 @@ mod cli;
 mod cli_attach;
 mod cli_typed;
 mod client_timeouts;
+mod codemode;
 mod compaction;
 mod conversations;
 mod daemon;
