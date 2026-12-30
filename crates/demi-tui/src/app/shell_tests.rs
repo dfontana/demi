@@ -171,6 +171,37 @@ fn click_text(app: &mut App, text: &str, label: &str) {
 }
 
 #[test]
+fn updates_pill_keeps_its_colors_and_click_target_inline_compact_and_on_the_rule() {
+    for (width, height, y, label) in [
+        (120, 24, 0, "Updates 1"),
+        (54, 28, 0, "Updates 1"),
+        (44, 16, 0, "Upd 1"),
+        (40, 22, 3, "Updates 1"),
+    ] {
+        let (mut app, _) = phone_fixture(ProjectHandler::Director);
+        let buffer = paint(&mut app, width, height);
+        let line: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+        assert!(line.ends_with(label), "{width}×{height}: {line}");
+        let start = width - label.len() as u16;
+        for x in start..width {
+            let cell = &buffer[(x, y)];
+            // Reverse video displays the foreground as the fill and the background as ink.
+            assert_eq!(cell.fg, Color::Rgb(144, 122, 169));
+            assert_eq!(cell.bg, Color::Rgb(250, 244, 237));
+            assert_eq!(cell.modifier, Modifier::BOLD | Modifier::REVERSED);
+        }
+        for x in start - 2..start {
+            let gap = &buffer[(x, y)];
+            assert_eq!(gap.symbol(), " ");
+            assert_eq!((gap.fg, gap.bg), (Color::Reset, Color::Reset));
+            assert!(gap.modifier.is_empty());
+        }
+        app.mouse(MouseEventKind::Down(MouseButton::Left), width - 1, y);
+        assert!(app.desk_on_updates(), "{width}×{height}: {line}");
+    }
+}
+
+#[test]
 fn phone_header_keeps_mode_exact_address_metrics_and_distinct_count_hits() {
     for (width, height) in SIZES {
         let (mut app, _) = phone_fixture(ProjectHandler::Director);

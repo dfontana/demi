@@ -162,6 +162,7 @@ const PROJECT_PILL: Style = Style::new()
     .fg(Color::Rgb(40, 105, 131)) // Rosé Pine Dawn pine
     .bg(Color::Rgb(250, 244, 237)) // Dawn base, shown as text under reverse video
     .add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
+const UPDATES_PILL: Style = PROJECT_PILL.fg(Color::Rgb(144, 122, 169)); // Dawn iris
 
 impl Control {
     fn index(self) -> usize {
@@ -737,7 +738,7 @@ impl App {
             ));
         }
         if let Some(label) = update_label {
-            badges.push((Some(Badge::Updates), label, theme::ACCENT));
+            badges.push((Some(Badge::Updates), label, UPDATES_PILL));
         }
         let mut overflow = Vec::new();
         let mut overflow_width = 0;
