@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "demi"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "clap",
  "demi-daemon",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "demi-adapters"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "demi-protocol",
  "serde",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "demi-daemon"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "demi-it"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "demi",
  "demi-daemon",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "demi-protocol"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "agent-client-protocol-schema",
  "demi-protocol",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "demi-render"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "demi-protocol",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "demi-tui"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "crossterm",

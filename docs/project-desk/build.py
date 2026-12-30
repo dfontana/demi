@@ -382,7 +382,7 @@ def echo_png(cells):
     return b"".join(chunks)
 
 
-CURRENT_VERSION = "v0.1.9"
+CURRENT_VERSION = "v0.1.10"
 CURRENT_ILLUSTRATION = f"{CURRENT_VERSION} illustration"
 WORKING_ILLUSTRATION = "Current working-tree illustration · unreleased"
 
@@ -1167,7 +1167,7 @@ def design():
         "05 · Inbox, Updates & Issues",
         "<b>Inbox</b> holds decisions and unresolved blocked handoffs. Opening a lead does not dismiss its handoff. <b>Updates</b> contains the latest unacknowledged, verified complete report for each project; its badge counts reports. <b>Issues</b> holds local diagnostics and checks. None of them indicates who is working or promises a connection.",
         "A report is a successful direct-lead settlement whose exact first line is <code>Outcome: complete</code> and whose remaining body is nonblank. <code>Outcome: chat</code>, <code>Outcome: blocked</code>, malformed or unverifiable outcomes never become Updates. The verified header is hidden in the lead’s Quiet chat and report excerpts, but remains in All/raw and Pi’s transcript; delivered text is unchanged.",
-        "Open a report to its exact visible detail. <b>a</b> acknowledges only that detail and advances; frozen detail retains its original Turn N. <b>l Lead &amp; ack</b> or clicking the available <b>Lead &amp; ack</b> acknowledges only after navigation succeeds. Loading, unavailable or already-covered detail offers <b>l Lead</b> without acknowledgment. No bulk action is offered; a checkpoint does not mark chat read, acknowledge delivery, answer Inbox or change folds. "
+        "For manual acknowledgment, open a report to its exact visible detail. <b>a</b> acknowledges only that detail and advances; frozen detail retains its original Turn N. <b>l Lead &amp; ack</b> or clicking the available <b>Lead &amp; ack</b> acknowledges only after navigation succeeds. Loading, unavailable or already-covered detail offers <b>l Lead</b> without acknowledgment. A confirmed message or steer in a lead’s chat acknowledges that project’s earlier reports, not new arrivals. General and worker chats don’t clear Updates. No bulk action is offered; a checkpoint does not mark chat read, acknowledge delivery, answer Inbox or change folds. "
         + a("updates", "Try Updates →"),
         "The compatible headless bridge may request one formatting correction at Pi’s <code>agent_before_settle</code> hook when attribution is clear. Pi 1.10 documents that hook as a continuation request, not a veto; it cannot guarantee a reply or certify correctness. Older/unsupported bridges and interactive Attach without evidence do not guess. "
         + a("reportraw", "See the All/raw outcome line →"),
@@ -1217,7 +1217,7 @@ def plan():
         "3 · Desk & attention",
         "Keep General a conversation, not a feed. Use the exact chat and agent identity for drafts and actions; never infer routing or project provenance from titles or similar transcript text. Preserve independent states for progress, message folds, tool expansion and request answers. Legacy discussion metadata is passive source evidence, not active navigation.",
         "Use separate UI slots for active input, stash, known queue, held messages and unconfirmed operations. The Desk filter cannot pause or hide owner obligations. No replay on client restart.",
-        "Test acknowledgment against the exact displayed report ID and visible detail: advance only after confirmation, preserve the frozen Turn N when newer reports arrive, and leave decisions, transcript reads and delivery receipts unchanged. Loading, unavailable, stale or already-covered detail does not ack; Lead navigates without acknowledgment unless the exact visible detail is eligible. There is no bulk acknowledgment.",
+        "Test manual acknowledgment against the exact displayed report ID and visible detail: advance only after confirmation, preserve the frozen Turn N when newer reports arrive, and leave decisions, transcript reads and delivery receipts unchanged. Loading, unavailable, stale or already-covered detail does not ack; Lead navigates without acknowledgment unless the exact visible detail is eligible. There is no bulk acknowledgment.",
     )
     out += rule(
         "4 · Coordination authority",

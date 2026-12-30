@@ -33,7 +33,7 @@ Demi targets Linux and macOS as equal Unix platforms. Use cross-Unix APIs and XD
 
 The Rust types generate [`schema/demi-protocol.schema.json`](../schema/demi-protocol.schema.json) and the bridge's [`protocol.ts`](../bridge/src/protocol.ts). Treat both as generated artifacts: change Rust definitions and regenerate intentionally rather than hand-editing either output. The schema/codegen tests compare the generated snapshots; Rust readers may accept optional or future fields, so generated optionality is not a guarantee that writers omit a field. The bridge should add only narrow, explicitly scoped extensions where a connection-local Pi fact cannot be represented by the core RPC, and must not create a second protocol model.
 
-Protocol 10 removes the active project-discussion methods and capabilities; it retains `chat.state` and does not expose a compatibility alias. Protocol 9 clients cannot handshake with a Protocol 10 daemon, and Protocol 10 clients do not fall back to Protocol 9. Match daemon, CLI/TUI and the daemon-bundled bridge; relaunch Pi writers because a surviving process keeps its loaded extension. This wire change does not itself migrate or downgrade SQLite state. `writerReview.v1` and `project.mcp.v1` remain separately negotiated capabilities and do not verify installed Pi extensions. Blocked handoffs add owner data and actions, not native requests. The former TUI artifact revision route is gone; only browser feedback can request a revision.
+v0.1.10 switches from Protocol 9 to Protocol 10, removing the active Topics methods and capabilities for directors and projects. It retains `chat.state` and does not expose a compatibility alias. Protocol 9 clients cannot handshake with a Protocol 10 daemon, and Protocol 10 clients do not fall back to Protocol 9. Match daemon, CLI/TUI and the daemon-bundled bridge; relaunch Pi writers because a surviving process keeps its loaded extension. This wire change does not itself migrate or downgrade SQLite state. `writerReview.v1` and `project.mcp.v1` remain separately negotiated capabilities and do not verify installed Pi extensions. Blocked handoffs add owner data and actions, not native requests. The former TUI artifact revision route is gone; only browser feedback can request a revision.
 
 Unknown or incomplete harness records may remain visible as diagnostics, but they are never executable commands or proof of a source relationship. Preserve opaque IDs and identity boundaries. Do not reconstruct an ID from painted text, match provenance by similar content, or treat a valid JSON shape as proof that its producer had authority. Compatibility fallbacks that turn unknown outcomes into success, retry, or a different target are especially dangerous.
 
@@ -140,9 +140,12 @@ history reader. The protocol metadata decoder retains the exact legacy
 passive source evidence. This is not a compatibility route for creating,
 renaming, listing, reading or retrying a discussion.
 
-Historical Pi transcript text remains in its original session; protocol or
-registry opening does not delete it, copy it into a new destination, or infer
-missing provenance. Keep old director-origin evidence distinct from old
+Opening the registry preserves historical
+[Topics and submission rows](../crates/demi-daemon/src/registry/retired_topics.rs)
+without raising the Registry marker. Ordinary lifecycle cleanup still applies.
+Historical Pi transcript text remains in its original session; the upgrade
+does not copy it into a new destination or infer missing provenance.
+Keep old director-origin evidence distinct from old
 project-origin evidence. Do not create a title, row, project association or
 new attribution from text, a matching ID, a missing witness or a malformed or
 mixed record. Quiet may omit only rows linked by exact legacy evidence; All

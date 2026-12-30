@@ -310,26 +310,25 @@ In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or 
 
 ## Upgrade and rollback
 
-**Switching to Protocol 10:** Protocol 10 is the current wire contract; it is
-not the package release number or the SQLite Registry version. Protocol 9
-clients and bridges do not interoperate with Protocol 10, and Protocol 10
-clients do not fall back to Protocol 9. Switch the daemon, CLI/TUI and Pi
-writers together. A running Pi process keeps its old bundled bridge until that
+**v0.1.10 discontinues Topics and switches to Protocol 10.** The daemon
+rejects Protocol 9 clients and bridges (including v0.1.9); new clients
+don't fall back to Protocol 9. Switch the daemon, CLI/TUI and Pi writers
+together. A running Pi process keeps its old bundled bridge until that
 writer is relaunched; restarting only the daemon is not a complete upgrade.
 
 1. With the old runtime, let work settle and check queued and held input
-   before switching. Save any needed legacy discussion exchanges and their
-   exact operation IDs, plus local drafts and stashes, while that UI still
-   exists. Refused or unconfirmed text can exist only in that old TUI, not in
-   Pi; a missing history row is not proof of refusal. Resolve uncertain
-   operations without replaying them. Quit attached Pi sessions rather than
-   detaching, then close all TUIs.
+   before switching. Save any General or project Topics you need, including
+   exchanges and exact operation IDs, plus local drafts and stashes, while
+   the old UI is still available. Refused or unconfirmed text may exist only
+   in the old TUI, not in Pi; a missing history row is not proof of refusal.
+   Resolve uncertain operations without replaying them. Quit attached Pi
+   sessions rather than detaching, then close all TUIs.
 2. Use `demi agent ls` to identify live writers. Once idle, stop workers
    with `demi agent stop <worker>`. Directors can't park: use
    `demi agent stop --kill <director>` for each idle director you intend
    to stop. Then run `demi daemon stop`. Verify no old writers remain;
    daemon shutdown alone is not proof. If uncertain, stop here. Never
-   remove locks or proof files to force a start. The new [prior-boot
+   remove locks or proof files to force a start. The [prior-boot
    confirmation](#attach-and-writer-recovery) isn't available on v0.1.8.
 3. Make a consistent [backup of state and data](#configuration-and-state),
    including sessions, workspaces, the artifact database and review bundles.
@@ -337,17 +336,18 @@ writer is relaunched; restarting only the daemon is not a complete upgrade.
 4. If you plan to choose MCP servers in New project, check the
    [extension and tool allowlist](#project-mcp-requirements) first.
    Keep the same compatible extension for Resume and Attach.
-5. Replace the binaries with the matching Protocol 10 build. Verify
-   `demi --version`, run `demi repair doctor` on the [intended terminal
-   route](#terminal-features), start `demi daemon` in a dedicated terminal or
-   service, and reopen clients. Check `demi agent ls` and held input before using
+5. Replace the binaries with the matching v0.1.10 build. Verify
+   `demi --version` prints `demi 0.1.10`. Run `demi repair doctor` on the
+   [intended terminal route](#terminal-features), start `demi daemon` in a
+   dedicated terminal or service, and reopen clients. Check `demi agent ls`
+   and held input before using
    `demi agent resume <agent>` for each stopped writer you need.
    `--all` targets interrupted or rate-limited agents, not those you
    parked or deliberately stopped. Don't repeat an uncertain send.
 
 **Storage Registry 2–10.** The Registry marker describes SQLite storage,
-not the wire protocol. Protocol 10 accepts compatible Registry 2–9 and a
-valid Registry 10; a protocol upgrade alone does not advance the marker.
+not the wire protocol. As in v0.1.9, v0.1.10 accepts compatible Registry 2–9
+and a valid Registry 10. Upgrading alone does not advance the marker.
 Opening the daemon, inspecting the MCP picker or keeping defaults doesn't
 activate Registry 10. The first committed New project with an explicit MCP
 choice (including all off) does, even if the writer later fails to start.
@@ -355,17 +355,16 @@ Deleting the lead doesn't undo the upgrade. Registry 10 must have its
 matching MCP creation ledger and receipt count. Demi refuses conflicting
 ledger formats or operations; use matching software or restore a backup.
 
-**Legacy discussion history.** Protocol 10 removes the active discussion API,
-capabilities and navigation; it does not delete Pi transcript files or turn
-old records into new conversations. When legacy metadata survives ordinary
-lifecycle cleanup, it is passive owner-side decode evidence, not an immutable
-archive. Reparenting still removes old project metadata and clears the linked
-lead. Surviving metadata cannot supply a title, list row, history reader,
-destination, retry path or new project attribution. Old director-origin records
-do not become project-origin, and missing, malformed or mixed evidence must
-not be guessed or repaired. Previously linked entries can remain visible in
-All/raw source history while Quiet omits only rows proven linked by exact
-legacy metadata. This is not a migration to replay or a reason to resend.
+**Topics history.** Protocol 10 removes the Topics API, capabilities and
+navigation. Upgrading retains historical topic and submission rows in the
+registry and leaves Pi transcripts in their original sessions. It does not
+move messages into new chats. The retained rows help identify old exchanges;
+they are not an immutable archive. Reparenting still removes old project
+metadata and clears the linked lead. In General, use `Space v` to check
+**All** for the original transcript. **Quiet** can omit exchanges linked by
+exact legacy records. There is no Topics list, history reader or retry path.
+Demi doesn't turn old director discussions into project messages or infer
+missing links. Don't resend a message just because it isn't in Quiet.
 
 **Reviews.** Opening the artifact database installs a guard against
 replacing frozen editions, including from older daemons. Save or copy
@@ -380,10 +379,12 @@ items return silently after restart. Check Inbox rather than relying on
 Existing alert settings apply to owner-needed project questions and
 handoffs too.
 
-**Rollback:** Quiesce again. Set aside the upgraded state and data, including
+**Rollback:** Even if the Registry version is unchanged, don't swap just
+the binary. Quiesce again. Set aside the upgraded state and data, including
 any later work. Restore the consistent pre-upgrade snapshot at the original
-paths and use its matching binary and writers. Don't point a relocated copy
-at the live files. Verify the registered checkouts and their jj stores;
+paths and use its matching daemon, CLI/TUI and relaunched Pi writers.
+Don't point a relocated copy at the live files. Verify the registered
+checkouts and their jj stores;
 copying directories can change identities used to verify writer locks,
 workspaces, caches and artifact staging. If verification fails, stop rather
 than forcing reuse. Never edit registry markers or strip ledger rows. In particular,
@@ -497,8 +498,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.9 -r main@origin
-   jj git push --remote origin --tag v0.1.9
+   jj tag set v0.1.10 -r main@origin
+   jj git push --remote origin --tag v0.1.10
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -509,7 +510,7 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-apple-darwin.tar.gz`
 
    Smoke-test that public version, e.g.
-   `mise exec github:dfontana/demi@0.1.9 -- demi --version` → `demi 0.1.9`.
+   `mise exec github:dfontana/demi@0.1.10 -- demi --version` → `demi 0.1.10`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 

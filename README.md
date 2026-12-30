@@ -4,11 +4,12 @@
 
 ## Install and start
 
-**Switching to Protocol 10?** Follow [Upgrade and rollback](docs/guide.md#upgrade-and-rollback)
-before switching. Stop the old runtime and writers, back up state and data
-(including reviews), then upgrade the daemon, CLI/TUI and Pi writers together.
-Protocol 10 is independent of the SQLite Registry version; explicit MCP
-selections can separately activate Registry 10.
+**Upgrading to v0.1.10?** [Save any Topics you need](docs/guide.md#upgrade-and-rollback)
+before switching. Topics are discontinued; the upgrade retains historical
+rows but removes the Topics view. Stop the old runtime and writers, back up
+state and data (including reviews), then switch the daemon, CLI/TUI and
+Pi writers together. Protocol 10 is incompatible with v0.1.9’s Protocol 9.
+The Registry version does not change just by upgrading.
 
 Put Pi on `PATH`, along with [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach.
 
