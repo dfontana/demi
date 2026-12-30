@@ -178,7 +178,7 @@ fn fixed_controller_and_style_sources_are_safe_for_exact_inline_hashes() {
 #[tokio::test]
 async fn unified_shell_starts_passive_and_only_embeds_its_exact_opaque_rendition() {
     let fixture = Fixture::new();
-    let item = fixture.publish(Fixture::prepared("draft"));
+    let item = fixture.publish(Fixture::prepared("draft &quot;' &amp;quot; 1349–1408"));
     let id = &item.id;
     let shell_url = format!("/r/{id}/");
     let alias_url = format!("/a/{id}/");
@@ -287,8 +287,14 @@ async fn unified_shell_starts_passive_and_only_embeds_its_exact_opaque_rendition
     let view = fixture.store.review(id, |_| true).unwrap().unwrap();
     assert!(metadata.contains(&view.notebook));
     let manifest = escape_html(&view.index.unwrap());
+    assert!(
+        manifest.contains(
+            r#"draft \&quot;&#39; &amp;quot; 1349–1408 &lt;/template&gt; &lt;script&gt;"#
+        )
+    );
+    assert!(!manifest.contains(['"', '\'', '<', '>']));
     assert!(document.text().ends_with(&format!(
-        "<template data-demi-manifest>{manifest}</template><script data-page=\"{}:entry\" data-edition=\"1\" data-origin=\"{ORIGIN}\">{FRAME_SCRIPT}</script></body></html>",
+        "<template data-demi-manifest=\"{manifest}\"></template><script data-page=\"{}:entry\" data-edition=\"1\" data-origin=\"{ORIGIN}\">{FRAME_SCRIPT}</script></body></html>",
         view.notebook,
     )));
     assert!(!document.text().contains(id));

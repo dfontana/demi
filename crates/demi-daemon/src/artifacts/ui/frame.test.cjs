@@ -84,9 +84,10 @@ function fixture(options = {}) {
   if (options.badRecordText) records[0].text = null;
   if (options.badLineMark) lines[0].setAttribute("data-demi-line", "private line");
   if (options.badText) records[0].text += "missing";
-  const template = Object.assign(element("template", body, { "data-demi-manifest": "" }), options.templateProps);
   const raw = options.manifestText ?? JSON.stringify(records);
-  const childNodes = options.manifestChildren?.(raw) ?? [textNode(raw)];
+  const template = Object.assign(element("template", body, { "data-demi-manifest": raw }),
+    { childNodes: [] }, options.templateProps);
+  const childNodes = options.manifestChildren?.(raw) ?? [];
   template.content = { childNodes, firstChild: childNodes[0] ?? null };
   const bootstrap = [];
   const replies = [];
@@ -150,7 +151,7 @@ function fixture(options = {}) {
     el.blur = () => { if (document.activeElement === el) document.activeElement = body; };
   }
   const port = emitter({ postMessage: reply => replies.push(JSON.parse(JSON.stringify(reply))), close() { this.closed = true; } });
-  runInNewContext(src, { document, window, URL, Node: { TEXT_NODE: 3 }, NodeFilter: { SHOW_ALL: 0xffffffff },
+  runInNewContext(src, { document, window, URL, TextEncoder, Node: { TEXT_NODE: 3 }, NodeFilter: { SHOW_ALL: 0xffffffff },
     ...(options.noSegmenter ? { Intl: {} } : {}),
     performance: { now: () => now },
     setTimeout(fn, ms) { timeouts.set(++timer, { fn, ms }); return timer; },
@@ -260,26 +261,20 @@ test("manifest drift, a missing stylesheet, or outline-only marker fails closed"
   }
 });
 
-test("contiguous manifest text works across parser chunk and total-size boundaries", () => {
-  const chunkSize = 65_536;
-  const maxLength = 256 * 1024;
-  for (const [length, type] of [
-    [chunkSize - 1, "ready"], [chunkSize, "ready"], [chunkSize + 1, "ready"],
-    [maxLength - 1, "ready"], [maxLength, "ready"], [maxLength + 1, "unsupported"],
-  ]) {
-    const f = fixture({ manifestChildren: raw => {
-      const padded = raw.slice(0, -1).padEnd(length - 1) + "]";
-      return Array.from({ length: Math.ceil(length / chunkSize) }, (_, i) =>
-        textNode(padded.slice(i * chunkSize, (i + 1) * chunkSize)));
-    } });
-    assert.deepEqual(f.bootstrap.map(([message]) => message.type), [type], `${length} code units`);
-  }
+test("the manifest attribute is bounded in UTF-8 bytes, not UTF-16 code units", () => {
+  const text = "1349–1408 🐈‍⬛";
+  const raw = JSON.stringify([{ id: 1, line: 1, tag: "span", kind: "line", text, parent: null }]);
+  const limit = 256 * 1024;
+  const exact = raw + " ".repeat(limit - Buffer.byteLength(raw));
+  assert.ok(exact.length + 1 < limit);
+  const f = fixture({ lines: [text], manifestText: exact });
+  assert.deepEqual({ ...f.bootstrap[0][0] }, { type: "ready", ...identity });
+  const over = fixture({ lines: [text], manifestText: exact + " " });
+  assert.deepEqual({ ...over.bootstrap[0][0] }, { type: "unsupported", ...identity, reason: "INDEX-SIZE" });
+});
 
-  const f = fixture({ manifestChildren: raw => {
-    const split = raw.indexOf("🐈") + 1; // Inside a UTF-16 surrogate pair, inside a JSON string.
-    return [textNode(raw.slice(0, 1)), textNode(raw.slice(1, split)), textNode(raw.slice(split))];
-  } });
-  assert.equal(f.bootstrap[0][0].type, "ready");
+test("a multibyte manifest preserves UTF-16 selection offsets", () => {
+  const f = fixture();
   f.bind();
   f.select(11, 15); // Select that exact grapheme in the rendered paragraph.
   f.command("selectionNow", 1);
@@ -287,32 +282,33 @@ test("contiguous manifest text works across parser chunk and total-size boundari
   assert.deepEqual([node, start, end], [1, 11, 15]);
 });
 
-test("manifest still requires the marked HTML template and only text children", () => {
-  for (const options of [
-    { templateProps: { localName: "div" } },
-    { templateProps: { namespaceURI: "http://www.w3.org/2000/svg" } },
-    { templateProps: { hasAttribute: () => false } },
-    { manifestChildren: () => [] },
-    { manifestChildren: raw => [textNode(raw.slice(0, -1))] },
-    ...[1, 4, 8].map(nodeType => ({ manifestChildren: raw =>
-      [textNode(raw.slice(0, 1)), { nodeType, data: "" }, textNode(raw.slice(1))] })),
+test("only an empty, marked HTML template is accepted; never read a legacy subtree", () => {
+  for (const [options, reason] of [
+    [{ templateProps: { localName: "div" } }, "INDEX-TEMPLATE"],
+    [{ templateProps: { namespaceURI: "http://www.w3.org/2000/svg" } }, "INDEX-TEMPLATE"],
+    [{ templateProps: { hasAttribute: () => false } }, "INDEX-TEMPLATE"],
+    [{ templateProps: { childNodes: [textNode(" ")] } }, "INDEX-TEMPLATE"],
+    [{ manifestText: "" }, "INDEX-JSON"],
+    [{ manifestChildren: () => [textNode(" ")] }, "INDEX-TEMPLATE"],
+    [{ manifestChildren: raw => [textNode(raw)] }, "INDEX-TEMPLATE"],
+    [{ templateProps: { getAttribute: () => "" }, manifestChildren: raw => [textNode(raw)] }, "INDEX-TEMPLATE"],
+    ...[1, 4, 8].map(nodeType => [{ manifestChildren: () => [{ nodeType }] }, "INDEX-NONTEXT"]),
   ]) {
     const f = fixture(options);
-    assert.deepEqual(f.bootstrap.map(([message]) => message.type), ["unsupported"]);
+    assert.deepEqual(f.bootstrap.map(([message]) => ({ ...message })), [{ type: "unsupported", ...identity, reason }]);
     f.bind();
     assert.deepEqual(f.replies, []);
   }
 });
 
-test("chunking does not bypass the manifest record count or DOM checks", () => {
-  const manifestChildren = raw => [textNode(raw.slice(0, 7)), textNode(raw.slice(7))];
+test("the manifest attribute still requires bounded records matching the DOM", () => {
   for (const [options, type] of [
     [{ lines: Array(1_024).fill("line") }, "ready"],
     [{ lines: Array(1_025).fill("line") }, "unsupported"],
     [{ badParent: true }, "unsupported"],
     [{ badTag: true }, "unsupported"],
   ]) {
-    const f = fixture({ ...options, manifestChildren });
+    const f = fixture(options);
     assert.deepEqual(f.bootstrap.map(([message]) => message.type), [type]);
   }
 });
@@ -342,7 +338,7 @@ test("unsupported diagnostics identify the failed startup check without echoing 
     ["BOOT-ERROR", { bootError: true }],
     ["INDEX-TEMPLATE", { templateProps: { localName: "div" } }],
     ["INDEX-NONTEXT", { manifestChildren: raw => [textNode(raw), { nodeType: 1, data: "private input" }] }],
-    ["INDEX-SIZE", { manifestChildren: () => [textNode("x".repeat(256 * 1024 + 1))] }],
+    ["INDEX-SIZE", { manifestText: "x".repeat(256 * 1024 + 1) }],
     ["INDEX-JSON", { manifestText: "private invalid JSON" }],
     ["INDEX-RECORDS", { manifestText: "null" }],
     ["NODE-COUNT", { markedOverride: Array(1_027).fill(null) }, { actual: 1_025, expected: 3 }],

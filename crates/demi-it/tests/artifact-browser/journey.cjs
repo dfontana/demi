@@ -832,23 +832,20 @@ async function exercise(cdp) {
   }
 
   if (phase === 'markdown') {
-    // Probe the actual rendition response as a top-level opaque document first.
-    // Its fixed frame controller returns immediately when there is no parent,
-    // leaving Chromium's parsed manifest available even if the old controller
-    // later rejects the same split text node in the normal iframe journey.
-    await navigate(new URL(`/v/${bearer}/1/large.md`, read.origin));
-    const chunkStats = await until('large Markdown manifest parsed by Chromium', () => shell(`(() => {
-      const script = document.querySelector('script[data-page]');
-      const template = script?.previousElementSibling;
+    // Check the freshly served response both before and during frame binding.
+    const inspectManifest = `(() => {
+      const template = document.querySelector('script[data-page]')?.previousElementSibling;
       if (!template?.matches('template[data-demi-manifest]')) return false;
-      const parts = [...template.content.childNodes].filter(node => node.nodeType === Node.TEXT_NODE);
-      const raw = parts.map(node => node.data).join('');
-      return {chars:raw.length, lengths:parts.map(node => node.data.length), records:JSON.parse(raw).length};
-    })()`));
-    assert(chunkStats.chars > 65_536, `Markdown manifest was too short: ${JSON.stringify(chunkStats)}`);
-    assert(chunkStats.lengths.length > 1, `Chromium did not split the large manifest: ${JSON.stringify(chunkStats)}`);
-    assert(chunkStats.records > 100, `expected many Markdown records: ${JSON.stringify(chunkStats)}`);
-    console.log(`markdown manifest probe: ${chunkStats.chars} characters, text node lengths ${JSON.stringify(chunkStats.lengths)}`);
+      const raw = template.getAttribute('data-demi-manifest');
+      const records = JSON.parse(raw);
+      return {children:template.content.childNodes.length, bytes:new TextEncoder().encode(raw).length,
+        records:records.length, escaped:records.some(r => r.text.includes('1349–1408, "quotes" & café'))};
+    })()`;
+    await navigate(new URL(`/v/${bearer}/1/large.md`, read.origin));
+    const probe = await until('large Markdown manifest parsed by Chromium', () => shell(inspectManifest));
+    assert.equal(probe.children, 0, 'the template must not expose any index text to browser annotations');
+    assert(probe.bytes > 240 * 1024 && probe.bytes <= 256 * 1024, `expected near-limit manifest: ${JSON.stringify(probe)}`);
+    assert(probe.records > 100 && probe.escaped, 'expected many Markdown records with exact quoted Unicode text');
 
     await navigate(read);
     await waitText('Large Markdown review');
@@ -864,18 +861,8 @@ async function exercise(cdp) {
     })()`));
     assert.equal(modeState, 'ready', 'the large Markdown index must leave visible Comment mode active');
 
-    const manifest = await until('large Chromium-chunked Markdown manifest', inFrame('/v/', `(() => {
-      const script = document.querySelector('script[data-page]');
-      const template = script?.previousElementSibling;
-      if (!template?.matches('template[data-demi-manifest]')) return false;
-      const chunks = [...template.content.childNodes].filter(node => node.nodeType === Node.TEXT_NODE);
-      const raw = chunks.map(node => node.data).join('');
-      return {chars:raw.length, lengths:chunks.map(node => node.data.length), records:JSON.parse(raw).length};
-    })()`));
-    assert(manifest.chars > 65_536, `Markdown manifest was too short: ${JSON.stringify(manifest)}`);
-    assert(manifest.lengths.length > 1, `Chromium did not split the large manifest text: ${JSON.stringify(manifest)}`);
-    assert(manifest.records > 100, `expected many Markdown records: ${JSON.stringify(manifest)}`);
-    assert.deepEqual(manifest.lengths, chunkStats.lengths, 'same Markdown response has same Chromium text-node chunks in the rendition');
+    const manifest = await until('large Markdown manifest in Comment mode', inFrame('/v/', inspectManifest));
+    assert.deepEqual(manifest, probe, 'same empty marker and decoded index in the bound rendition');
     await until('large Markdown targets indexed and frame bound', inFrame('/v/', `
       document.querySelector('main p[data-demi-node]')?.getAttribute('tabindex') === '0'`));
 
@@ -899,7 +886,7 @@ async function exercise(cdp) {
     assert.equal(notebooks[0].notes[0].anchor.source, 'rendered');
     assert.equal(notebooks[0].notes[0].request, comment);
     assert.deepEqual(requestProblems, [], 'the journey must not submit feedback or contact another origin');
-    console.log(`markdown: visible Comment mode; ${manifest.chars} manifest characters in ${manifest.lengths.length} Chromium text chunks; trusted selection saved only to browser-local notebook`);
+    console.log(`markdown: visible Comment mode; ${manifest.bytes} UTF-8 manifest bytes on an empty template; trusted selection saved only to browser-local notebook`);
     return;
   }
 

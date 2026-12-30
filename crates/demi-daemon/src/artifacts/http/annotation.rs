@@ -225,7 +225,7 @@ fn frame_page(
     let index = escape_html(index);
     let origin = escape_html(origin);
     Some(format!(
-        "{body}<template data-demi-manifest>{index}</template>\
+        "{body}<template data-demi-manifest=\"{index}\"></template>\
          <script data-page=\"{page}\" data-edition=\"{edition}\" data-origin=\"{origin}\">{FRAME_SCRIPT}</script>{END}",
     ))
 }

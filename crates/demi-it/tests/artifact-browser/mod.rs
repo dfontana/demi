@@ -226,7 +226,7 @@ pub(super) fn markdown_journey() {
     let (id, stage) = launch(&world, "markdown-reporter", None);
     let inputs = stage.join(MARKDOWN_KEY);
     fs::create_dir_all(&inputs).unwrap();
-    let prose = "This realistic synthetic Markdown paragraph stresses a long manifest without adding unusual markup. ".repeat(5);
+    let prose = r#"This realistic synthetic Markdown paragraph stresses a long manifest with 1349–1408, "quotes" & café. "#.repeat(14);
     let paragraphs = (0..160)
         .map(|line| {
             if line == 0 {
@@ -253,6 +253,9 @@ pub(super) fn markdown_journey() {
     );
     let url = published["receipt"]["url"].as_str().unwrap();
     assert!(shelf.path(url).starts_with("/r/"));
+    // Serve the stored edition with a fresh frame; don't regenerate the projection.
+    world.check_script_exit("markdown-reporter");
+    world.restart();
 
     let browser_dir = world.path("browser");
     fs::create_dir(&browser_dir).unwrap();
@@ -266,7 +269,6 @@ pub(super) fn markdown_journey() {
         &adapter_port,
         None,
     );
-    world.check_script_exit("markdown-reporter");
     world.stop_daemon();
 }
 

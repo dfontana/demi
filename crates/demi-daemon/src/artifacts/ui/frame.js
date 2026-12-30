@@ -59,13 +59,18 @@
     // The only handle is the trusted current script's immediately preceding template.
     const template = current.previousElementSibling;
     if (!template || template.localName !== "template" || template.namespaceURI !== "http://www.w3.org/1999/xhtml"
-      || !template.hasAttribute("data-demi-manifest")) return { reason: "INDEX-TEMPLATE" };
-    // HTML parsers can split long template text into adjacent Text nodes.
-    let raw = "";
-    for (const chunk of template.content.childNodes) {
-      if (chunk.nodeType !== Node.TEXT_NODE) return { reason: "INDEX-NONTEXT" };
-      if (raw.length + chunk.data.length > 256 * 1024) return { reason: "INDEX-SIZE" };
-      raw += chunk.data;
+      || template.childNodes.length || !template.hasAttribute("data-demi-manifest")) return { reason: "INDEX-TEMPLATE" };
+    // Keep the index out of text nodes that browsers may split or annotate.
+    // Never recover it from a modified or legacy template subtree.
+    if (template.content.childNodes.length) {
+      for (const child of template.content.childNodes) {
+        if (child.nodeType !== Node.TEXT_NODE) return { reason: "INDEX-NONTEXT" };
+      }
+      return { reason: "INDEX-TEMPLATE" };
+    }
+    const raw = template.getAttribute("data-demi-manifest");
+    if (raw.length > 256 * 1024 || new TextEncoder().encode(raw).length > 256 * 1024) {
+      return { reason: "INDEX-SIZE" };
     }
     let records;
     try { records = JSON.parse(raw); } catch { return { reason: "INDEX-JSON" }; }
