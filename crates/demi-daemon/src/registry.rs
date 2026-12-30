@@ -1765,14 +1765,20 @@ impl Registry {
         )
     }
 
-    /// Fence child registration before checking children or touching files.
-    /// A dispatch that already passed the fence holds the registry transaction,
-    /// so the child check will see it. A later one must still prove its parent.
+    /// Fence child registration and project note claims before checking
+    /// children or touching files. A dispatch or claim that already passed
+    /// the fence holds the registry transaction, so the checks will see it.
     pub(crate) fn begin_removal<'a>(&'a self, id: &'a AgentId) -> Result<Removal<'a>> {
         if !self.removing.lock().unwrap().insert(id.clone()) {
             return Err("agent removal already in progress".into());
         }
-        Ok(Removal { registry: self, id })
+        // Do not hold the removing mutex while reading the registry: claims
+        // and child registration take those locks in the opposite order.
+        let removal = Removal { registry: self, id };
+        if self.pending_project_note(id)?.is_some() {
+            return Err(authority::PROJECT_DELIVERY_PENDING.into());
+        }
+        Ok(removal)
     }
 
     /// Delete only registry metadata. Harness sessions and workspaces are separate.

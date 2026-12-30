@@ -278,15 +278,28 @@ async fn a_dispatch_and_delete_cannot_commit_an_orphan_in_either_order() {
     assert!(!reg.agent_exists(&t.worker.id).unwrap());
 }
 
+fn launch_log(d: &Daemon, id: &AgentId) -> std::path::PathBuf {
+    let dir = d.cfg.paths.agent_dir(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    d.reg.insert_launch(id, 1).unwrap();
+    let log = dir.join(crate::paths::events_log(1));
+    std::fs::write(&log, "retained turn").unwrap();
+    log
+}
+
 #[tokio::test]
-async fn delete_rechecks_attempting_relay_and_retires_only_unsent_mail() {
+async fn relay_claim_after_delete_admission_refuses_before_pruning_logs() {
+    use crate::delivery::tests::{attach_parent, pump_once};
+
     let (_tmp, d) = scratch_daemon();
     let t = tree(&d);
     d.reg.remove_agent(&t.worker.id).unwrap();
     let id = &t.lead.id;
     let remove = json!({"id":id});
+    let log = launch_log(&d, id);
+    attach_parent(&d, &t.root);
+    let (_bridge, mut deliveries, _) = crate::delivery::bridge(d.clone(), t.root.id.clone());
     answer(&d, id, "before");
-    let [note] = d.reg.queued_returns().unwrap().try_into().unwrap();
     let permits = admit_rpc(
         &d,
         rpc_method::AGENTS_REMOVE,
@@ -295,19 +308,119 @@ async fn delete_rechecks_attempting_relay_and_retires_only_unsent_mail() {
         Some(ClientKind::Cli),
     )
     .unwrap();
-    assert!(d.reg.begin_return_note(&note).unwrap());
+
+    pump_once(&d);
+    let relay = deliveries.try_recv().unwrap();
+    let failure = call(
+        &d,
+        rpc_method::AGENTS_REMOVE,
+        remove.clone(),
+        None,
+        Some(ClientKind::Cli),
+    )
+    .await
+    .unwrap_err();
+    assert!(failure.message.contains("delivery pending"));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "retained turn");
+    assert!(d.reg.agent_exists(id).unwrap());
+    // The registry-only deletion path must still enforce the durable fence.
     assert!(
         d.reg
             .remove_agent(id)
             .unwrap_err()
             .contains("delivery pending")
     );
+    relay.accept();
     drop(permits);
-    d.reg.finish_return_note(&note, true).unwrap();
-    answer(&d, id, "queued");
-    let [unsent] = d.reg.queued_returns().unwrap().try_into().unwrap();
     let mut owner = Peer::new(&d, "cli", None).await;
     let _: Value = owner.result(rpc_method::AGENTS_REMOVE, remove).await;
-    assert!(d.reg.queued_returns().unwrap().is_empty());
-    assert!(!d.reg.begin_return_note(&unsent).unwrap());
+    assert!(!log.exists());
+}
+
+fn delete_with_queued_relay(fail_commit: bool) {
+    use crate::delivery::tests::{attach_parent, pump_once};
+    use tokio::sync::{mpsc::error::TryRecvError, oneshot};
+
+    // Occupy the blocking thread so Remove cannot pass attachment cleanup
+    // on its first poll, even if that job would otherwise finish immediately.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (_tmp, d) = scratch_daemon();
+            let t = tree(&d);
+            d.reg.remove_agent(&t.worker.id).unwrap();
+            let id = &t.lead.id;
+            let log = launch_log(&d, id);
+            attach_parent(&d, &t.root);
+            let (_bridge, mut deliveries, _) = crate::delivery::bridge(d.clone(), t.root.id);
+            answer(&d, id, "queued");
+            let [queued] = d.reg.queued_returns().unwrap().try_into().unwrap();
+            if fail_commit {
+                let db = rusqlite::Connection::open(d.cfg.paths.db()).unwrap();
+                db.execute_batch("CREATE TRIGGER fail_delete BEFORE DELETE ON agents BEGIN SELECT RAISE(ABORT,'test rollback'); END").unwrap();
+            }
+            let permits = admit_rpc(
+                &d,
+                rpc_method::AGENTS_REMOVE,
+                &json!({"id":id}),
+                None,
+                Some(ClientKind::Cli),
+            )
+            .unwrap();
+            let (started_tx, started) = oneshot::channel();
+            let (release, release_rx) = oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.blocking_recv();
+            });
+            started.await.unwrap();
+            let mut removing = Box::pin(d.remove(id, RemoveWorkspace::Keep));
+            tokio::select! {
+                biased;
+                result = &mut removing => panic!("expected cleanup to be blocked; got {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(log.exists());
+            pump_once(&d);
+            assert!(matches!(deliveries.try_recv(), Err(TryRecvError::Empty)));
+            assert!(d.reg.pending_project_note(id).unwrap().is_none());
+            let [deferred] = d.reg.queued_returns().unwrap().try_into().unwrap();
+            assert_eq!(deferred.operation, queued.operation);
+            assert_eq!(deferred.text, queued.text);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            let result = removing.await;
+            drop(permits);
+
+            pump_once(&d);
+            if fail_commit {
+                assert!(result.unwrap_err().contains("test rollback"));
+                assert!(d.reg.agent_exists(id).unwrap());
+                let mut relay = deliveries.try_recv().unwrap();
+                let claim = relay.admit(&d, "relay-after-refusal".into()).unwrap().unwrap();
+                assert_eq!(claim.kind, BridgeClaimKind::OwnerDecision);
+                assert_eq!(claim.text, queued.text);
+                relay.accept();
+                assert!(d.reg.pending_project_note(id).unwrap().is_none());
+            } else {
+                result.unwrap();
+                assert!(!d.reg.agent_exists(id).unwrap() && !log.exists());
+                assert!(matches!(deliveries.try_recv(), Err(TryRecvError::Empty)));
+                assert!(!d.reg.begin_return_note(&queued).unwrap());
+            }
+            assert!(d.reg.queued_returns().unwrap().is_empty());
+        });
+}
+
+#[test]
+fn delete_defers_relay_during_cleanup_and_retires_it_on_commit() {
+    delete_with_queued_relay(false);
+}
+
+#[test]
+fn a_relay_deferred_during_failed_delete_is_delivered_later() {
+    delete_with_queued_relay(true);
 }

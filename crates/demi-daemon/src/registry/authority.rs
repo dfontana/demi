@@ -647,6 +647,10 @@ impl Registry {
 
     pub(crate) fn begin_return_note(&self, note: &ReturnNote) -> Result<bool> {
         self.with_tx(|tx| {
+            // Leave the note queued until removal commits or its guard drops.
+            if self.removing.lock().unwrap().contains(&note.lead) {
+                return Ok(false);
+            }
             let current = authority_on(tx, &note.lead).map_err(TxError::Refused)?;
             let eligible = if note.decision {
                 let revision = tx
@@ -716,15 +720,15 @@ impl Registry {
     }
 }
 
+pub(super) const PROJECT_DELIVERY_PENDING: &str =
+    "project delivery pending; wait for it to settle before removing the lead";
+
 /// Retire the exact lead in the agent deletion transaction, not by handing
 /// it back. The outcome belongs to the hold; operation receipts outlive it.
 pub(super) fn retire_lead_on(c: &Connection, lead: &AgentId) -> std::result::Result<(), TxError> {
-    // An Answer Once relay can move from queued to attempting after RPC
-    // admission. Once attempting, it owns the same fence as a return note.
+    // Keep the durable fence even for registry-only removal.
     if pending_project_note_on(c, lead, false)?.is_some() {
-        return Err(
-            "project delivery pending; wait for it to settle before removing the lead".into(),
-        );
+        return Err(PROJECT_DELIVERY_PENDING.into());
     }
     c.execute(
         "UPDATE project_answer_notes SET note_state='unconfirmed',note=NULL
