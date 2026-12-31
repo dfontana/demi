@@ -543,7 +543,12 @@ Review the exact scope and clear blockers before applying:
 demi repair cache prune "$scope_id" --apply
 ```
 
-Prune preserves source, sessions and durable state. Stop live/queued users, return attach leases and ensure no out-of-band build uses the scope; idle Pi blocks prune, and external checkouts require clearing dormant claims. The next scoped launch starts cold. A cache left by `--keep-workspace` can be pruned separately; default eligible-creator removal also attempts it. If partial, resolve the obstruction and retry that scope with `--apply`. Never remove proof files or mount other storage into a scope; Demi refuses substituted paths and unmanaged directories.
+Prune preserves source, sessions and durable state. Stop live/queued users, return attach leases and ensure no out-of-band build uses the scope; idle Pi blocks prune, and external checkouts require clearing dormant claims. The next scoped launch starts cold. A cache left by `--keep-workspace` can be pruned separately; default eligible-creator removal also attempts it. Never remove proof files or mount other storage into a scope; Demi refuses substituted paths and unmanaged directories.
+
+If source removal succeeds but cache cleanup does not, preview the exact scope above. A changed cache root or namespace requires the original directories at the recorded paths, with their original filesystem identities. A copy, even with the same generation marker, does not qualify. If those directories are unavailable, Demi cannot prune the copy. With the source gone, the owner can still run `demi agent remove <agent> --keep-workspace` to finish removing the retained agent while leaving the workspace cache and its registry entry untouched.
+
+- **No pending forget:** if the parent check failed before cache deletion started, repeating agent removal cannot delete the cache. Once the original directories are available and the preview shows no blockers, prune that scope explicitly with `--apply`, then finish removing the retained agent.
+- **Pending:** a delete was recorded, not necessarily completed. Resolve blockers before retrying. For interrupted combined removal, repeat that removal with the source path still absent. The owner can also retry the exact scope with `--apply`, even if the cache leaf is already gone under the verified parent.
 
 ## Phone notifications
 

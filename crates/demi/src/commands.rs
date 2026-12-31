@@ -206,13 +206,17 @@ fn cache_prune(c: &mut Client, scope_id: String, apply: bool, json: bool) -> Res
             result.entry.scope_id
         );
     }
-    outln!("  checkout (kept): {}", result.entry.source_root.display());
+    outln!("  recorded source: {}", result.entry.source_root.display());
     Ok(())
 }
 
 fn print_cache_conditions(entry: &CacheEntry) {
     if entry.pending {
-        outln!("  prune intent is pending; retry with --apply to finish it");
+        if entry.blockers.is_empty() {
+            outln!("  cache deletion pending; retry with --apply to finish it");
+        } else {
+            outln!("  cache deletion pending; resolve blockers before retrying");
+        }
     }
     for blocker in &entry.blockers {
         outln!("  blocked: {blocker}");

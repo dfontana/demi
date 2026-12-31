@@ -1841,7 +1841,7 @@ fn workspace_forget_reports_cache_delete_failure_without_failing() {
     );
     let warning = result["cacheWarning"].as_str().unwrap();
     assert!(
-        warning.contains("cache directory not deleted")
+        warning.contains("cache cleanup incomplete")
             && warning.contains(&stuck_cache.display().to_string()),
         "{warning}"
     );
@@ -1854,6 +1854,110 @@ fn workspace_forget_reports_cache_delete_failure_without_failing() {
     world.restart();
     world.ok(&["repair", "cache", "prune", cache_scope_id, "--apply"]);
     assert!(!stuck_cache.exists());
+}
+
+#[test]
+fn copied_cache_parents_block_new_forget_intent_even_with_the_same_marker() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for (replace_base, reason) in [
+        (true, "cache root identity changed"),
+        (false, "cache namespace workspace identity changed"),
+    ] {
+        let mut world = World::for_workspace_api();
+        record_launch_env(&mut world);
+        let repo = world.bookmarked_repo("cache-copy");
+        dispatch_isolated(&world, &repo, "lead");
+        let lead = world.row("lead");
+        let source = PathBuf::from(lead["cwd"].as_str().unwrap());
+        let scope = format!("workspace:{}", lead["workspaceId"].as_str().unwrap());
+        let cache = PathBuf::from(agent_env(&world, "lead", "DEMI_CACHE_DIR"));
+        fs::write(cache.join("output"), "keep").unwrap();
+        world.ok(&["agent", "stop", "lead"]);
+        world.until("lead", "park", |row| row["lifecycle"]["state"] == "parked");
+        world.restart();
+        assert!(source.is_dir() && cache.join("output").exists());
+
+        // Replace either the entire base or just the workspace namespace
+        // with private directories at the same path, copying even the proof.
+        let base = canonical_path(world.path("home/.cache/demi"));
+        let parent = if replace_base {
+            &base
+        } else {
+            cache.parent().unwrap()
+        };
+        let saved = world.path("saved");
+        let original = saved.join(cache.strip_prefix(parent).unwrap());
+        fs::rename(parent, &saved).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cache)
+            .unwrap();
+        for file in [".demi-cache-generation", "output"] {
+            fs::copy(original.join(file), cache.join(file)).unwrap();
+        }
+        let remove = ["agent", "remove", "lead"];
+        let failed = world.demi(&remove);
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success() && !source.exists(), "{failed:?}");
+        assert!(world.row("lead")["jjWorkspace"].is_null());
+        assert_eq!(
+            sql(&world, "SELECT state, pending_intent FROM cache_scopes"),
+            json!([["ready", null]]),
+            "{error}"
+        );
+        for text in [
+            reason,
+            "agent kept",
+            "no pending forget",
+            "--keep-workspace",
+            &format!("demi repair cache prune {scope}"),
+        ] {
+            assert!(error.contains(text), "{error}");
+        }
+        assert!(!error.contains("retry removal"), "{error}");
+        let preview = world.ok(&["repair", "cache", "prune", &scope]);
+        assert!(
+            preview.contains(reason) && preview.contains("copied"),
+            "{preview}"
+        );
+        assert!(
+            !preview.contains("--apply") && !preview.contains("checkout (kept)"),
+            "{preview}"
+        );
+        assert!(
+            !world
+                .demi(&["repair", "cache", "prune", &scope, "--apply"])
+                .status
+                .success()
+        );
+        assert!(cache.join("output").exists() && original.join("output").exists());
+
+        if replace_base {
+            // The original may never return. The owner can still remove the
+            // agent without dropping the cache record or deleting the copy.
+            world.ok(&["agent", "remove", "lead", "--keep-workspace"]);
+            assert!(cache.join("output").exists() && original.join("output").exists());
+            assert_eq!(
+                sql(&world, "SELECT state, pending_intent FROM cache_scopes"),
+                json!([["ready", null]])
+            );
+            continue;
+        }
+
+        // Restoration alone cannot turn Ready into authority for combined
+        // retry. Only explicit owner prune can now delete the original.
+        fs::rename(parent, world.path("copy")).unwrap();
+        fs::rename(saved, parent).unwrap();
+        world.restart();
+        let retry = world.demi(&remove);
+        assert!(!retry.status.success() && cache.join("output").exists());
+        assert!(String::from_utf8_lossy(&retry.stderr).contains("no pending forget"));
+        world.ok(&["repair", "cache", "prune", &scope, "--apply"]);
+        assert!(!cache.exists());
+        world.ok(&remove);
+    }
 }
 
 #[test]
@@ -1871,14 +1975,82 @@ fn combined_remove_retries_only_its_own_pending_cache_after_source_is_gone() {
     let remove = ["agent", "remove", "lead"];
     let first = world.demi(&remove);
     assert!(!first.status.success());
-    assert!(String::from_utf8_lossy(&first.stderr).contains("agent kept"));
+    let warning = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        warning.contains("agent kept") && warning.contains("retry removal"),
+        "{warning}"
+    );
     assert!(!source.exists());
     fs::remove_file(&cache).unwrap();
     fs::rename(original, &cache).unwrap();
+    // A later namespace replacement cannot retire the existing intent,
+    // even if the leaf appears absent. Restore it to finish the same retry.
+    let scope = format!("workspace:{}", cache.file_name().unwrap().to_str().unwrap());
+    let namespace = cache.parent().unwrap();
+    let saved = world.path("original-namespace");
+    fs::rename(namespace, &saved).unwrap();
+    fs::create_dir(namespace).unwrap();
+    fs::set_permissions(namespace, fs::metadata(&saved).unwrap().permissions()).unwrap();
     world.restart();
+    let blocked = world.demi(&remove);
+    assert!(!blocked.status.success());
+    let list = world.ok(&["repair", "cache", "ls"]);
+    assert!(
+        list.contains("pending") && list.contains("identity changed"),
+        "{list}"
+    );
+    assert!(!list.contains("--apply"), "{list}");
+    let preview = world.ok(&["repair", "cache", "prune", &scope]);
+    assert!(
+        preview.contains("pending") && !preview.contains("--apply"),
+        "{preview}"
+    );
+    assert_eq!(
+        sql(&world, "SELECT state, pending_intent FROM cache_scopes"),
+        json!([["pending-delete", "workspace-forget"]])
+    );
+    fs::remove_dir(namespace).unwrap();
+    fs::rename(saved, namespace).unwrap();
     world.ok(&remove);
     assert!(!cache.exists() && !source.exists());
     assert!(!world.rows().iter().any(|row| row["name"] == "lead"));
+}
+
+#[test]
+fn interrupted_cache_retirement_retries_after_leaf_removal() {
+    let mut world = World::for_workspace_api();
+    record_launch_env(&mut world);
+    let repo = world.bookmarked_repo("cache-retire");
+    dispatch_isolated(&world, &repo, "lead");
+    let cache = PathBuf::from(agent_env(&world, "lead", "DEMI_CACHE_DIR"));
+    let source = PathBuf::from(world.row("lead")["cwd"].as_str().unwrap());
+    world.ok(&["agent", "stop", "lead", "--kill"]);
+    // Fail the final registry write, not the filesystem delete.
+    sql(
+        &world,
+        "CREATE TRIGGER interrupt_retirement BEFORE DELETE ON cache_scopes
+        BEGIN SELECT RAISE(ABORT, 'retirement interrupted'); END",
+    );
+    let remove = ["agent", "remove", "lead"];
+    let failed = world.demi(&remove);
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success() && !cache.exists() && !source.exists());
+    assert!(
+        error.contains("retirement interrupted") && error.contains("agent kept"),
+        "{error}"
+    );
+    assert!(
+        error.contains("retry removal") && !error.contains("cache directory not deleted"),
+        "{error}"
+    );
+    sql(&world, "DROP TRIGGER interrupt_retirement");
+    world.restart();
+    assert_eq!(
+        sql(&world, "SELECT state, pending_intent FROM cache_scopes"),
+        json!([["pending-delete", "workspace-forget"]])
+    );
+    world.ok(&remove);
+    assert_eq!(sql(&world, "SELECT state FROM cache_scopes"), json!([]));
 }
 
 #[test]

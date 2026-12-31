@@ -356,7 +356,7 @@ impl Daemon {
             let delete_dir = workspace == RemoveWorkspace::Forget;
             if let Some(warning) = self.forget_workspace(ws, delete_dir, Some(id)).await? {
                 return Err(format!(
-                    "workspace forgotten and its directory deleted, but {warning}; agent kept; retry the removal after fixing it"
+                    "workspace forgotten; directory removed or already absent; agent kept; {warning}. To leave the cache registered, the owner can remove the agent with --keep-workspace"
                 ));
             }
         }
@@ -433,6 +433,8 @@ impl Daemon {
                 users.join(", ")
             ));
         }
+        let cache_warning =
+            |error| crate::cache::forget_warning(self, &ws.id, except.is_some(), error);
         if ws.state == WorkspaceState::Forgotten {
             // A kept or replaced workspace can reuse the old path, name and
             // store: none of that restores source authority. Never invoke jj
@@ -461,7 +463,7 @@ impl Daemon {
             let cache_warning = crate::cache::retry_forget(self, &ws.id)
                 .await
                 .err()
-                .map(|error| format!("cache directory not deleted: {error}"));
+                .map(cache_warning);
             return Ok(cache_warning);
         }
         let plan = crate::workspace::Plan::from(ws);
@@ -501,7 +503,7 @@ impl Daemon {
         // Source ownership alone does not authorize cache deletion.
         let cache_warning = if delete_dir && !interrupted_create {
             crate::cache::forget(self, &ws.id).await.err().map(|e| {
-                let msg = format!("cache directory not deleted: {e}");
+                let msg = cache_warning(e);
                 eprintln!("demid: workspace {}: {msg}", ws.id);
                 msg
             })

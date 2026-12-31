@@ -217,6 +217,8 @@ fn open_scope_parent(
     kind: CacheKind,
     record: Option<&CacheScopeRecord>,
 ) -> Result<(OwnedFd, fs::Identity)> {
+    const IDENTITY_HINT: &str =
+        "the original filesystem identity is required; a copied generation marker is not enough";
     let create = record.is_none();
     let base = fs::open_dir_path(base_path, create, None)?;
     fs::verify_cache_base(&base, "Demi cache root")?;
@@ -225,7 +227,7 @@ fn open_scope_parent(
         && base_identity != record.base_identity
     {
         return Err(format!(
-            "cache root identity changed for {}",
+            "cache root identity changed for {}; {IDENTITY_HINT}",
             record.scope_id
         ));
     }
@@ -237,7 +239,7 @@ fn open_scope_parent(
         && fs::identity(&root)? != record.root_identity
     {
         return Err(format!(
-            "cache namespace {} identity changed; refusing access",
+            "cache namespace {} identity changed; {IDENTITY_HINT}",
             kind_dir(kind)
         ));
     }
@@ -597,6 +599,37 @@ fn workspace_id_for_scope(record: &CacheScopeRecord) -> Result<WorkspaceId> {
     Ok(WorkspaceId(id.to_owned()))
 }
 
+const NO_PENDING_FORGET: &str =
+    "no pending forget; only an explicit owner prune can delete this cache";
+
+fn pending_forget(record: &CacheScopeRecord) -> bool {
+    record.kind == CacheKind::Workspace
+        && record.state == CacheScopeState::PendingDelete
+        && record.pending_intent == Some(CacheDeleteIntent::WorkspaceForget)
+}
+
+/// A failed final registry write can follow a successful rmdir. Report the
+/// exact retry only if still recorded; don't infer it from the filesystem.
+pub(crate) fn forget_warning(
+    d: &Daemon,
+    workspace_id: &WorkspaceId,
+    combined: bool,
+    error: String,
+) -> String {
+    let scope_id = workspace_scope_id(workspace_id);
+    let retry = if combined
+        && let Ok(Some(record)) = d.reg.cache_scope(&scope_id)
+        && pending_forget(&record)
+    {
+        "; cache deletion pending; once unblocked, retry removal with the source path still absent"
+    } else {
+        ""
+    };
+    format!(
+        "cache cleanup incomplete: {error}{retry}; owner preview: `demi repair cache prune {scope_id}`"
+    )
+}
+
 /// Called only after jj and the managed workspace directory have been
 /// successfully forgotten while the caller holds that repository's gate.
 /// No registry scope means no disposable cache to delete.
@@ -631,6 +664,13 @@ pub(crate) async fn forget(d: &Daemon, workspace_id: &WorkspaceId) -> Result<()>
             "workspace {workspace_id} has not been verified forgotten and removed; cache retained"
         ));
     }
+    // A matching path alone cannot authorize a new intent under a copied
+    // base or namespace. Leave Ready untouched on failure. Leaf failures
+    // remain retryable: remove_record_path reopens the parent and verifies
+    // the leaf and generation only after recording the intent.
+    if record.state == CacheScopeState::Ready {
+        open_record_parent(&record).map_err(|error| format!("{error}; {NO_PENDING_FORGET}"))?;
+    }
     remove_scope(
         d,
         record,
@@ -652,13 +692,8 @@ pub(crate) async fn retry_forget(d: &Daemon, workspace_id: &WorkspaceId) -> Resu
         return Ok(());
     };
     validate_record(&record)?;
-    if record.kind != CacheKind::Workspace
-        || record.state != CacheScopeState::PendingDelete
-        || record.pending_intent != Some(CacheDeleteIntent::WorkspaceForget)
-    {
-        return Err(format!(
-            "workspace cache scope {scope_id} has no verified pending forget; use `demi repair cache prune {scope_id} --apply`"
-        ));
+    if !pending_forget(&record) {
+        return Err(NO_PENDING_FORGET.into());
     }
     let configured_root = configured_cache_base(d)?;
     if record.base_path != configured_root {
