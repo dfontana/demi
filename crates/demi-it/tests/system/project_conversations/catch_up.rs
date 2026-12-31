@@ -263,10 +263,11 @@ fn lightweight_refusal_keeps_the_report_until_a_shared_busy_steer_is_accepted() 
     // A director message isn't catch-up. The owner's explicit retry steers
     // this busy lead. Hold the correlated prompt reply after queue publication.
     let task = "Work on the shared plan";
+    let shared_reply = "Shared result.";
     let busy = gate_before_assistant(
         &world,
         "worker",
-        pi_text_exchange(&delegated_input(&root, task), "Shared result."),
+        pi_text_exchange(&delegated_input(&root, task), shared_reply),
     );
     let accepted = world.pi_gate("before native steer receipt");
     world.expect_case(
@@ -304,6 +305,12 @@ fn lightweight_refusal_keeps_the_report_until_a_shared_busy_steer_is_accepted() 
             .count(),
         1
     );
+    // The shared turn reports to the director; the private turns do not.
+    let shared_result = result_prompt(lead, TITLE, 4, shared_reply);
+    let summary = "Noted the shared result.";
+    declare_push(&world, &shared_result, summary, None);
     finish_busy.release();
+    settled_reply(&mut owner, &root, summary);
+    assert_eq!(prompt_inputs(&world, &root, 1), [shared_result]);
     tui.quit();
 }
